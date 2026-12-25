@@ -107,10 +107,21 @@ jobs:
           ls -la /tmp/blood | head -8
           echo "/tmp/blood" >> "$GITHUB_PATH"
 
-      - name: Configure BLOOD_CC (wrapper re-enables GNU inline asm for the pkg/ui Linux host)
+      - name: Configure BLOOD_CC (drop -fno-gnu-inline-asm so the pkg/ui Linux host compiles)
         run: |
           CLANG=$(command -v clang)
-          printf '#!/bin/sh\nexec "%s" "$@" -fgnu-inline-asm\n' "$CLANG" > /tmp/blood-cc
+          cat > /tmp/blood-cc <<EOF
+          #!/bin/sh
+          # Blood 0.0.23 passes -fno-gnu-inline-asm to clang; pkg/ui's Linux host uses __asm__
+          # (.deplibs sections), so strip that flag before invoking clang.
+          i=1; n=\$#
+          while [ \$i -le \$n ]; do
+            a=\$1; shift
+            if [ "\$a" != "-fno-gnu-inline-asm" ]; then set -- "\$@" "\$a"; fi
+            i=\$((i+1))
+          done
+          exec "$CLANG" "\$@"
+          EOF
           chmod +x /tmp/blood-cc
           cat /tmp/blood-cc
           echo "BLOOD_CC=/tmp/blood-cc" >> "$GITHUB_ENV"
