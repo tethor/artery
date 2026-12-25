@@ -143,7 +143,11 @@ pub fn parse_content_range_total(cr: str) -> u64 {
 
 pub fn join_path(dir: str, name: str) -> str {
     let d = std.text.trim_end(dir)
-    let sep = if d.ends_with("\\") || d.ends_with("/") { "" } else { "\\" }
+    let sep = if std.os.target() is .Windows {
+        if d.ends_with("\\") || d.ends_with("/") { "" } else { "\\" }
+    } else {
+        if d.ends_with("/") { "" } else { "/" }
+    }
     "$d$sep$name"
 }
 

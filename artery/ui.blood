@@ -2,10 +2,31 @@
 /// and command queue into the pure `artery.ui_screen` state machine, and handles OS reveals.
 namespace artery.ui
 
-/// Opens Explorer with the given file or folder selected (no shell string, args passed directly).
+/// Reveals a file or folder in the platform file manager (args passed directly, no shell string).
+/// Windows: `explorer.exe /select,<path>`; macOS: `open -R <path>`; Linux: `xdg-open <parent dir>`.
 fn reveal(path: str) needs { std.sys.Process } {
-    let cmd = std.sys.command("explorer.exe")
-    if path.len() > 0 { std.sys.arg(mut cmd, "/select,$path") }
+    let is_win = std.os.target() is .Windows
+    let is_mac = std.os.target() is .MacOs
+    let cmd = if is_win {
+        std.sys.command("explorer.exe")
+    } else if is_mac {
+        std.sys.command("open")
+    } else {
+        std.sys.command("xdg-open")
+    }
+    if is_win {
+        if path.len() > 0 { std.sys.arg(mut cmd, "/select,$path") }
+    } else if is_mac {
+        std.sys.arg(mut cmd, "-R")
+        if path.len() > 0 { std.sys.arg(mut cmd, path) }
+    } else {
+        let dir = if path.len() > 0 { artery.engine.parent_dir(path) } else { "".clone() }
+        if dir.len() > 0 {
+            std.sys.arg(mut cmd, dir)
+        } else if path.len() > 0 {
+            std.sys.arg(mut cmd, path)
+        }
+    }
     match try std.sys.Process.run_status(cmd) { .Ok(_) => (), .Err(_) => () }
 }
 

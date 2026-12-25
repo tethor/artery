@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   release:
-    name: Build & publish release
+    name: Build & publish release (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -52,21 +52,48 @@ jobs:
           blood pkg lock
           blood build artery.main -o artery.exe
 
-      - name: Package
+      - name: Package Windows x64
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Compress-Archive -Path artery.exe,README.md,LICENSE -DestinationPath artery-windows-x64.zip -Force
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $zipName = "artery-$ver-windows-x64.zip"
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Compress-Archive -Path artery.exe,README.md,LICENSE,CONTRIBUTING.md,AGENTS.md -DestinationPath $zipName -Force
           $lines = @()
-          foreach ($f in @("artery.exe", "artery-windows-x64.zip")) {
+          foreach ($f in @("artery.exe", $zipName)) {
             $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
             $lines += "$h  $f"
           }
           $lines | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
+
+      - name: Write release notes
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $zipName = "artery-$ver-windows-x64.zip"
+          $notes = @"
+          ## Artery ${{ github.ref_name }} — Windows x64
+
+          ### Download
+          - **$zipName** — portable package (`artery.exe` + README, LICENSE, CONTRIBUTING, AGENTS)
+          - **artery.exe** — standalone executable (3.4 MB, no installer, no runtime)
+          - **SHA256SUMS.txt** — checksums for both files
+
+          ### Platforms
+          | Platform | Status |
+          | --- | --- |
+          | Windows x64 (10/11, Direct3D 12) | ✅ Available in this release |
+          | Linux x86_64 | 🚧 Coming soon — build from source today |
+          | macOS arm64 | 🚧 Coming soon — build from source today |
+
+          Unzip and run `artery.exe`. Downloads are saved to `%USERPROFILE%\Downloads\Artery` by default and the queue is persisted to `%LOCALAPPDATA%\Artery\state.json`.
+          "@
+          $notes | Out-File -FilePath RELEASE_NOTES.md -Encoding utf8
 
       - name: Publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" artery.exe artery-windows-x64.zip SHA256SUMS.txt --title "Artery ${{ github.ref_name }}" --generate-notes
+          gh release create "${{ github.ref_name }}" artery.exe "$env:ZIP_NAME" SHA256SUMS.txt --title "Artery ${{ github.ref_name }} · Windows x64" --notes-file RELEASE_NOTES.md

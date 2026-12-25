@@ -34,7 +34,7 @@ Blood v0.0.23 language gotchas we hit, and the definition of done.
 | Persistence | `artery/engine.blood` (`PersistState`) | schema version field + migrations, crash-safe journaling, export/import of the queue |
 | Benchmarks | `artery/bench.blood` | parallel host matrix, CSV output, automated comparison against `curl` |
 | Docs | `README.md`, `AGENTS.md` | more screenshots, GIFs, a comparison table vs other download managers |
-| Platform | `artery/ui.blood`, `artery/main.blood` | Linux/macOS reveal commands (`xdg-open`, `open -R`), non-Windows default paths, cross-platform CI |
+| Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** cross-platform CI matrix, Linux/macOS release artifacts, platform test pass, native file-manager reveal verification |
 | Packaging | `.github/workflows/release.yml` | winget/scoop manifest, checksum file, zip bundle with README |
 
 If you are not sure where to start, open an issue with the **Feature request** template or comment on
@@ -83,9 +83,10 @@ an existing one — the autopilot will label it and help scope it.
 
 1. Make sure `main` is green (`CI` workflow) and `package.blood` version is bumped if needed.
 2. Tag and push: `git tag v0.1.1 && git push origin v0.1.1`.
-3. `release.yml` builds `artery.exe` on Windows, packages `artery-windows-x64.zip` with
-   `README.md` + `LICENSE`, writes `SHA256SUMS.txt`, and publishes the GitHub release with
-   generated notes. Verify the checksums locally with `Get-FileHash artery.exe -Algorithm SHA256`.
+3. `release.yml` builds `artery.exe` on Windows, packages `artery-<version>-windows-x64.zip` with
+   `README.md` + `LICENSE` + `CONTRIBUTING.md` + `AGENTS.md`, writes `SHA256SUMS.txt`, and publishes
+   the GitHub release with platform notes (Windows available, Linux/macOS coming soon). Verify the
+   checksums locally with `Get-FileHash artery.exe -Algorithm SHA256`.
 
 ## Security & secrets
 

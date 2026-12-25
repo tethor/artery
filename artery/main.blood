@@ -4,14 +4,20 @@ namespace artery
 fn default_download_dir() -> str needs { std.sys.Env } {
     match std.sys.Env.var("USERPROFILE") {
         .Some(p) => "${p}\\Downloads\\Artery",
-        .None => "C:\\Artery".clone(),
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => "${h}/Downloads/Artery",
+            .None => "artery-downloads".clone(),
+        },
     }
 }
 
 fn state_dir() -> str needs { std.sys.Env } {
     match std.sys.Env.var("LOCALAPPDATA") {
         .Some(p) => "${p}\\Artery",
-        .None => "C:\\Artery".clone(),
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => "${h}/.artery",
+            .None => ".artery".clone(),
+        },
     }
 }
 
@@ -21,7 +27,7 @@ pub fn main() -> u8 {
         let sdir = state_dir()
         let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
         let _ = std.sys.Fs.make_dir_all(sdir) catch { _ => () }
-        let state_path = "${sdir}\\state.json"
+        let state_path = artery.engine.join_path(sdir, "state.json")
         let settings = artery.model.Settings { max_active: 3u64, connections: 8u64, dir: dir.clone(), dark: true, notify: true }
         let snap = std.sync.Shared.new_mutex(artery.model.Snapshot {
             downloads: [],

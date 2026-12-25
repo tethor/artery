@@ -21,10 +21,31 @@ desktop interface on Blood's own retained UI toolkit (`pkg/ui` + `ui.kit`).
   with per-connection progress, New Download / Settings dialogs, toasts, status bar, dark + light
   themes, keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Esc`, `Space`, `Delete`).
 
+[![Release](https://img.shields.io/github/v/release/tethor/artery?label=release&color=c81e32)](https://github.com/tethor/artery/releases/latest)
+[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078d4)](#download)
+[![Linux · macOS: coming soon](https://img.shields.io/badge/Linux%20%C2%B7%20macOS-coming%20soon-6b7280)](#download)
 [![CI](https://github.com/tethor/artery/actions/workflows/ci.yml/badge.svg)](https://github.com/tethor/artery/actions/workflows/ci.yml)
 [![AI Review](https://github.com/tethor/artery/actions/workflows/ai-review.yml/badge.svg)](https://github.com/tethor/artery/actions/workflows/ai-review.yml)
 [![License: MITNC-1.1](https://img.shields.io/badge/license-MITNC--1.1-c81e32)](LICENSE)
 [![Blood v0.0.23](https://img.shields.io/badge/Blood-v0.0.23-18181b)](https://github.com/anomalyco/blood)
+
+## Download
+
+| Platform | Status | Package |
+| --- | --- | --- |
+| **Windows x64** (10/11, Direct3D 12) | ✅ **Available — v0.1.0** | [`artery-0.1.0-windows-x64.zip`](https://github.com/tethor/artery/releases/download/v0.1.0/artery-0.1.0-windows-x64.zip) — portable package (`artery.exe` + docs) · [`artery.exe`](https://github.com/tethor/artery/releases/download/v0.1.0/artery.exe) · [`SHA256SUMS.txt`](https://github.com/tethor/artery/releases/download/v0.1.0/SHA256SUMS.txt) |
+| **Linux x86_64** | 🚧 **Coming soon** | Build from source today (see [Build & run](#build--run)) |
+| **macOS arm64** | 🚧 **Coming soon** | Build from source today (see [Build & run](#build--run)) |
+
+**Windows x64** is the current release: a single 3.4 MB native executable, no installer, no runtime
+dependencies — unzip and run `artery.exe`. Verify the download with `SHA256SUMS.txt`
+(`Get-FileHash artery.exe -Algorithm SHA256`).
+
+**Linux and macOS packages are coming soon.** The engine and UI are portable Blood (`pkg/ui` ships
+Wayland/X11 and Metal hosts) and already compile from source; paths and reveal-in-folder have
+non-Windows fallbacks (`$HOME/.artery`, `$HOME/Downloads/Artery`, `xdg-open`, `open -R`). Track
+progress in the [Platform issues](https://github.com/tethor/artery/issues?q=label%3Aplatform) or
+help with the [Roadmap](#roadmap--where-to-help).
 
 ![Artery — main window](preview.png)
 ![Artery — light theme](preview_light.png)
@@ -318,8 +339,9 @@ the full license text.
 
 ## Known limitations
 
-- Windows is the tested target (paths, `explorer.exe` reveal, D3D12 host). The engine and UI are
-  portable Blood, but the reveal command and default paths are Windows-specific.
+- **Platform support:** Windows x64 is the tested, packaged target (v0.1.0). Linux x86_64 and
+  macOS arm64 builds are coming soon — the code is portable Blood and the reveal/default-path
+  fallbacks are in place, but CI, packaging and a platform test pass are not done yet.
 - No HTTP/2 multiplexing (one TCP+TLS connection per segment, as IDM does), no proxy/auth/headers
   UI, no scheduling, no browser-extension integration.
 - Resume assumes the remote file did not change (`ETag`/`Last-Modified` are not sent as `If-Range`;
