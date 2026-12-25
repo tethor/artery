@@ -107,8 +107,13 @@ jobs:
           ls -la /tmp/blood | head -8
           echo "/tmp/blood" >> "$GITHUB_PATH"
 
-      - name: Configure BLOOD_CC
-        run: echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+      - name: Configure BLOOD_CC (wrapper re-enables GNU inline asm for the pkg/ui Linux host)
+        run: |
+          CLANG=$(command -v clang)
+          printf '#!/bin/sh\nexec "%s" "$@" -fgnu-inline-asm\n' "$CLANG" > /tmp/blood-cc
+          chmod +x /tmp/blood-cc
+          cat /tmp/blood-cc
+          echo "BLOOD_CC=/tmp/blood-cc" >> "$GITHUB_ENV"
 
       - name: Lock packages
         run: blood pkg lock
