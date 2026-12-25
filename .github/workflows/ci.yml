@@ -75,14 +75,14 @@ jobs:
         run: .\artery.exe --headless-render ci-shot.png --frames 12
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: artery-windows-x64
           path: artery.exe
           if-no-files-found: error
 
       - name: Upload headless screenshot
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ci-shot
           path: ci-shot.png
