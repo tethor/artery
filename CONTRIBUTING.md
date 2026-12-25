@@ -64,7 +64,9 @@ an existing one — the autopilot will label it and help scope it.
 | `automerge` | squash-merge automatically when CI is green |
 | `needs-changes` | set when a review requests changes; blocks auto-merge |
 | `do-not-merge` | hard block for auto-merge |
+| `needs-manual-merge` | auto-merge could not proceed (e.g. workflow-file PR without `AUTOMERGE_TOKEN`) |
 | `agent-fix` | an `/agent fix` run pushed commits to this PR |
+| `dependencies` | Dependabot / dependency updates |
 
 ## Testing expectations
 

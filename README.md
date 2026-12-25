@@ -279,6 +279,12 @@ repository secret). Without it, CI, triage, labels and `/merge` still work; `/ag
 agent is not configured. The reviewer is the official `openai/codex-action@v1`; swap in any other
 agent action (Gemini CLI, Copilot, etc.) in `ai-review.yml` / `agent-commands.yml` if you prefer.
 
+> **Workflow-file PRs:** `GITHUB_TOKEN` cannot merge a PR that modifies `.github/workflows/*`
+> (GitHub App restriction). When that happens the automerge job comments the reason and adds
+> `needs-manual-merge` instead of failing silently. To let it merge those PRs automatically, add an
+> optional `AUTOMERGE_TOKEN` secret — a fine-grained PAT with **Contents**, **Pull requests** and
+> **Workflows** write access. Dependabot PRs can also be merged with `@dependabot merge` in a comment.
+
 > **Note for forks:** since December 2026 GitHub blocks `pull_request_target` in public repositories
 > by default, which makes `pr-autopilot.yml` fail at startup with `startup_failure`. This repository
 > has a repository Actions policy allowing the event (Settings → Actions → Policies, or
