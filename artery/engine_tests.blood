@@ -36,12 +36,20 @@ test "content-range total parsing" {
     assert artery.engine.parse_content_range_total("garbage") == 0u64
 }
 
-test "join_path and path helpers handle Windows separators" {
-    assert artery.engine.join_path("C:\\Users\\me\\Downloads", "file.zip") == "C:\\Users\\me\\Downloads\\file.zip"
-    assert artery.engine.join_path("C:\\Users\\me\\Downloads\\", "file.zip") == "C:\\Users\\me\\Downloads\\file.zip"
-    assert artery.engine.base_name("C:\\Users\\me\\Downloads\\file.zip") == "file.zip"
+test "join_path and path helpers handle host separators" {
+    if std.os.target() is .Windows {
+        assert artery.engine.join_path("C:\\Users\\me\\Downloads", "file.zip") == "C:\\Users\\me\\Downloads\\file.zip"
+        assert artery.engine.join_path("C:\\Users\\me\\Downloads\\", "file.zip") == "C:\\Users\\me\\Downloads\\file.zip"
+        assert artery.engine.base_name("C:\\Users\\me\\Downloads\\file.zip") == "file.zip"
+        assert artery.engine.parent_dir("C:\\Users\\me\\Downloads\\file.zip") == "C:\\Users\\me\\Downloads"
+    } else {
+        assert artery.engine.join_path("/home/me/Downloads", "file.zip") == "/home/me/Downloads/file.zip"
+        assert artery.engine.join_path("/home/me/Downloads/", "file.zip") == "/home/me/Downloads/file.zip"
+        assert artery.engine.base_name("/home/me/Downloads/file.zip") == "file.zip"
+        assert artery.engine.parent_dir("/home/me/Downloads/file.zip") == "/home/me/Downloads"
+    }
     assert artery.engine.base_name("plain.bin") == "plain.bin"
-    assert artery.engine.parent_dir("C:\\Users\\me\\Downloads\\file.zip") == "C:\\Users\\me\\Downloads"
+    assert artery.engine.parent_dir("plain.bin") == ""
 }
 
 test "plan_segments splits a resumable file evenly across connections" {

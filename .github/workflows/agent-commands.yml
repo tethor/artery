@@ -54,7 +54,7 @@ jobs:
           set -euo pipefail
           curl -sSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
           mkdir -p /tmp/blood && tar -xzf /tmp/blood.tar.gz -C /tmp/blood
-          echo "/tmp/blood/bin" >> "$GITHUB_PATH"
+          echo "/tmp/blood" >> "$GITHUB_PATH"
 
       - name: Resolve PR refs, command and prompt
         id: cmd

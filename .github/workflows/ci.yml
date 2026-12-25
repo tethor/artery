@@ -87,3 +87,63 @@ jobs:
           name: ci-shot
           path: ci-shot.png
           if-no-files-found: error
+
+  linux:
+    name: Linux build & tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system libraries for the Blood UI host
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang libwayland-dev libxkbcommon-dev libx11-dev             libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev             libdbus-1-dev libvulkan-dev
+
+      - name: Install Blood 0.0.23 (Linux)
+        run: |
+          curl -sSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          mkdir -p /tmp/blood && tar -xzf /tmp/blood.tar.gz -C /tmp/blood
+          ls -la /tmp/blood | head -8
+          echo "/tmp/blood" >> "$GITHUB_PATH"
+
+      - name: Configure BLOOD_CC (drop -fno-gnu-inline-asm so the pkg/ui Linux host compiles)
+        run: |
+          CLANG=$(command -v clang)
+          cat > /tmp/blood-cc <<EOF
+          #!/bin/sh
+          # Blood 0.0.23 passes -fno-gnu-inline-asm to clang; pkg/ui's Linux host uses __asm__
+          # (.deplibs sections), so strip that flag before invoking clang.
+          i=1; n=\$#
+          while [ \$i -le \$n ]; do
+            a=\$1; shift
+            if [ "\$a" != "-fno-gnu-inline-asm" ]; then set -- "\$@" "\$a"; fi
+            i=\$((i+1))
+          done
+          exec "$CLANG" "\$@"
+          EOF
+          chmod +x /tmp/blood-cc
+          cat /tmp/blood-cc
+          echo "BLOOD_CC=/tmp/blood-cc" >> "$GITHUB_ENV"
+
+      - name: Lock packages
+        run: blood pkg lock
+
+      - name: Engine unit tests
+        run: blood test artery/engine_tests.blood
+
+      - name: UI interaction tests
+        run: blood test artery/ui_tests.blood
+
+      - name: Type-check app
+        run: blood check artery/main.blood
+
+      - name: Build app
+        run: blood build artery.main -o artery-linux
+
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: artery-linux-x64
+          path: artery-linux
+          if-no-files-found: error
