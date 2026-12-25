@@ -29,9 +29,17 @@ jobs:
 
             async function ciGreen(sha) {
               const checks = await github.rest.checks.listForRef({ owner, repo, ref: sha, per_page: 100 });
-              const runs = checks.data.check_runs.filter((c) => c.name !== 'Automerge');
-              if (runs.length === 0) return false;
-              return runs.every((c) => c.status === 'completed' && ['success', 'skipped', 'neutral'].includes(c.conclusion));
+              const ignore = new Set(['Automerge', 'Auto-merge eligible PRs']);
+              // Only the newest run of each check counts: a superseded (cancelled) attempt from an
+              // earlier push must not block a later green run on the same commit.
+              const latest = new Map();
+              for (const c of checks.data.check_runs) {
+                if (ignore.has(c.name)) continue;
+                const prev = latest.get(c.name);
+                if (!prev || c.id > prev.id) latest.set(c.name, c);
+              }
+              if (!latest.has('Windows build & tests')) return false;
+              return [...latest.values()].every((c) => c.status === 'completed' && ['success', 'skipped', 'neutral'].includes(c.conclusion));
             }
 
             async function mergePr(pr, trigger) {
@@ -65,9 +73,10 @@ jobs:
             if (context.eventName === 'workflow_run') {
               const run = context.payload.workflow_run;
               if (run.conclusion !== 'success') { core.info(`CI concluded ${run.conclusion}; nothing to merge`); return; }
+              const nums = new Set((run.pull_requests || []).map((p) => p.number));
               const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
               for (const pr of prs) {
-                if (pr.head.sha === run.head_sha) await mergePr(pr, 'ci');
+                if (nums.has(pr.number) || pr.head.sha === run.head_sha) await mergePr(pr, 'ci');
               }
               return;
             }
