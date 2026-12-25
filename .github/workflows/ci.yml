@@ -141,9 +141,104 @@ jobs:
       - name: Build app
         run: blood build artery.main -o artery-linux
 
+      - name: Headless UI render (xvfb + software Vulkan, best effort, 45 s cap)
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y -qq xvfb mesa-vulkan-drivers libvulkan1
+          set +e
+          # Run in its own session/process group and log to a file, so a stuck Xvfb or child
+          # cannot keep the step's stdout pipe open after the cap kills the group.
+          setsid xvfb-run -a ./artery-linux --headless-render ci-shot-linux.png --frames 8 > render.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 45); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          kill -TERM -"$pid" 2>/dev/null || true
+          sleep 2
+          kill -KILL -"$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null
+          echo "--- render.log ---"
+          cat render.log 2>/dev/null || true
+          echo "--- artifacts ---"
+          ls -la ci-shot-linux.png 2>&1 || true
+
+      - name: Engine smoke, real download (best effort, 90 s cap)
+        continue-on-error: true
+        run: |
+          blood build artery.smoke.main -o smoke-linux
+          set +e
+          timeout --kill-after=5s 90s ./smoke-linux https://proof.ovh.net/files/10Mb.dat 4
+          echo "smoke exit: $?"
+
       - name: Upload Linux binary
         uses: actions/upload-artifact@v7
         with:
           name: artery-linux-x64
           path: artery-linux
           if-no-files-found: error
+
+      - name: Upload Linux headless screenshot
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-shot-linux
+          path: ci-shot-linux.png
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS build & tests
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Blood 0.0.23 (macOS arm64)
+        run: |
+          curl -sSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
+          mkdir -p /tmp/blood && tar -xzf /tmp/blood.tar.gz -C /tmp/blood
+          ls -la /tmp/blood | head -8
+          echo "/tmp/blood" >> "$GITHUB_PATH"
+
+      - name: Configure BLOOD_CC
+        run: echo "BLOOD_CC=$(xcrun --find clang)" >> "$GITHUB_ENV"
+
+      - name: Lock packages
+        run: blood pkg lock
+
+      - name: Engine unit tests
+        run: blood test artery/engine_tests.blood
+
+      - name: UI interaction tests
+        run: blood test artery/ui_tests.blood
+
+      - name: Type-check app
+        run: blood check artery/main.blood
+
+      - name: Build app
+        run: blood build artery.main -o artery-macos
+
+      - name: Headless UI render (best effort, 45 s cap)
+        continue-on-error: true
+        run: |
+          set +e
+          perl -e 'alarm shift; exec @ARGV' 45 ./artery-macos --headless-render ci-shot-macos.png --frames 8
+          echo "render exit: $?"
+          ls -la ci-shot-macos.png 2>&1 || true
+
+      - name: Upload macOS binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: artery-macos-arm64
+          path: artery-macos
+          if-no-files-found: error
+
+      - name: Upload macOS headless screenshot
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-shot-macos
+          path: ci-shot-macos.png
+          if-no-files-found: ignore
