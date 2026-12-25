@@ -76,7 +76,7 @@ jobs:
           ## Artery ${{ github.ref_name }} — Windows x64
 
           ### Download
-          - **$zipName** — portable package (`artery.exe` + README, LICENSE, CONTRIBUTING, AGENTS)
+          - **$zipName** — portable package (artery.exe + README, LICENSE, CONTRIBUTING, AGENTS)
           - **artery.exe** — standalone executable (3.4 MB, no installer, no runtime)
           - **SHA256SUMS.txt** — checksums for both files
 
@@ -84,10 +84,10 @@ jobs:
           | Platform | Status |
           | --- | --- |
           | Windows x64 (10/11, Direct3D 12) | ✅ Available in this release |
-          | Linux x86_64 | 🚧 Coming soon — build from source today |
-          | macOS arm64 | 🚧 Coming soon — build from source today |
+          | Linux x86_64 | 🚧 Coming soon — compiles and passes tests in CI; build from source today |
+          | macOS arm64 | 🚧 Coming soon — not verified yet |
 
-          Unzip and run `artery.exe`. Downloads are saved to `%USERPROFILE%\Downloads\Artery` by default and the queue is persisted to `%LOCALAPPDATA%\Artery\state.json`.
+          Unzip and run artery.exe. Downloads are saved to %USERPROFILE%\Downloads\Artery by default and the queue is persisted to %LOCALAPPDATA%\Artery\state.json.
           "@
           $notes | Out-File -FilePath RELEASE_NOTES.md -Encoding utf8
 
