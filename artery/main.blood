@@ -22,7 +22,7 @@ fn state_dir() -> str needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, artery.picker.PickerSys, std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks } {
         let dir = default_download_dir()
         let sdir = state_dir()
         let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }

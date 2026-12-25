@@ -42,7 +42,7 @@ fn pull_snapshot(snap_s: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>)
 }
 
 pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap_s: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, move initial: artery.model.Snapshot) -> u8
-    needs { ui.WindowHost, std.sys.Process } {
+    needs { ui.WindowHost, std.sys.Process, artery.picker.PickerSys } {
     let r = ui.app.Runner.open<ui.app.Main, artery.ui_screen.Msg>()
     defer r.close()
     r.set_idle_wait_ms(50u64)
@@ -53,6 +53,11 @@ pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, s
         alive = r.next(mut state, { _s, mut sh => sh.window(ui.app.MAIN, "Artery", 1200.0, 780.0) }, { _id, s, mut v => artery.ui_screen.draw(s, mut v) }, artery.ui_screen.update)
         let pending = artery.ui_screen.take_commands(mut state)
         push_cmds(cmds_q, move pending)
+        if state.browse_request is .Some(_) {
+            let picked = artery.picker.pick_folder("Choose download folder")
+            artery.ui_screen.apply_browse(mut state, picked)
+            r.invalidate(ui.app.MAIN)
+        }
         if state.reveal_request is .Some(p) {
             let path = p.clone()
             reveal(path)

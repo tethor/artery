@@ -8,6 +8,10 @@ pub enum ViewFilter { All, Active, Completed, Failed }
 @derive(Eq, Show, Copy)
 pub enum DialogKind { None, NewDownload, Settings }
 
+/// Which dialog folder field an in-flight native folder picker will fill.
+@derive(Eq, Show, Copy)
+pub enum BrowseTarget { NewDir, SetDir }
+
 pub struct Toast {
     pub id: u64
     pub title: str
@@ -33,11 +37,13 @@ pub enum Msg {
     NewUrl(ui.FieldChange)
     NewName(ui.FieldChange)
     NewDir(ui.FieldChange)
+    BrowseNewDir
     NewConns(u64)
     SubmitNew
     SetMax(u64)
     SetConns(u64)
     SetDir(ui.FieldChange)
+    BrowseSetDir
     SetTheme(bool)
     SetNotify(bool)
     ApplySettings
@@ -72,6 +78,7 @@ pub struct UiState {
     pub new_url: ui.TextField
     pub new_name: ui.TextField
     pub new_dir: ui.TextField
+    pub browse_request: Option<BrowseTarget>
     pub new_conns: u64
     pub set_max: u64
     pub set_conns: u64
@@ -186,7 +193,11 @@ pub fn id_new_name() -> ui.Id {
 }
 
 pub fn id_new_dir() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_dir").child("dir")
+    dlg_new_root().child("center").child("panel").child("f_dir").child("dir_row").child("dir_in").child("dir")
+}
+
+pub fn id_new_browse() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("f_dir").child("dir_row").child("browse")
 }
 
 pub fn id_new_conns(label: str) -> ui.Id {
@@ -214,7 +225,11 @@ pub fn id_set_conns(label: str) -> ui.Id {
 }
 
 pub fn id_set_dir() -> ui.Id {
-    dlg_set_root().child("center").child("panel").child("f_dir").child("dir")
+    dlg_set_root().child("center").child("panel").child("f_dir").child("dir_row").child("dir_in").child("dir")
+}
+
+pub fn id_set_browse() -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("f_dir").child("dir_row").child("browse")
 }
 
 pub fn id_set_theme(label: str) -> ui.Id {
@@ -395,6 +410,7 @@ pub fn initial(move snap: artery.model.Snapshot) -> UiState {
         new_url: ui.TextField {}
         new_name: ui.TextField {}
         new_dir: ui.TextField {}
+        browse_request: .None
         new_conns: 2u64
         set_max: 2u64
         set_conns: 2u64
@@ -487,6 +503,22 @@ pub fn take_commands(mut s: UiState) -> Vec<artery.model.Command> {
     out
 }
 
+/// Completes an in-flight folder picker request: fills the target dialog field with `picked`
+/// (when a non-empty path was chosen) and clears the request. Called by `artery.ui` after the
+/// native folder chooser returns.
+pub fn apply_browse(mut s: UiState, picked: Option<str>) {
+    if picked is .Some(path) {
+        if path.len > 0u64 {
+            match s.browse_request {
+                .Some(.NewDir) => s.new_dir.set(path),
+                .Some(.SetDir) => s.set_dir.set(path),
+                .None => (),
+            }
+        }
+    }
+    s.browse_request = .None
+}
+
 fn schedule_tick(mut cmds: ui.Cmds<Msg>) {
     cmds.after(std.time.millis(450), Msg.Tick)
 }
@@ -533,7 +565,10 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.set_dark = s.dark
             s.set_notify = s.snap.settings.notify
         }
-        .CloseDialog => s.dialog = .None
+        .CloseDialog => {
+            s.dialog = .None
+            s.browse_request = .None
+        }
         .NewUrl(change) => {
             let _ = s.new_url.apply_change(change)
         }
@@ -543,6 +578,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .NewDir(change) => {
             let _ = s.new_dir.apply_change(change)
         }
+        .BrowseNewDir => s.browse_request = .Some(.NewDir)
         .NewConns(i) => s.new_conns = i
         .SubmitNew => {
             if url_valid(s.new_url.value) {
@@ -558,6 +594,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     file_name: name
                 })
                 s.dialog = .None
+                s.browse_request = .None
                 add_toast(mut s, "Added to queue", detail, .Ok)
                 schedule_tick(mut cmds)
             }
@@ -567,6 +604,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SetDir(change) => {
             let _ = s.set_dir.apply_change(change)
         }
+        .BrowseSetDir => s.browse_request = .Some(.SetDir)
         .SetTheme(light) => s.set_dark = !light
         .SetNotify(on) => s.set_notify = on
         .ApplySettings => {
@@ -582,6 +620,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.pending.push(artery.model.Command.UpdateSettings(settings))
             s.dark = s.set_dark
             s.dialog = .None
+            s.browse_request = .None
             add_toast(mut s, "Settings saved", "Preferences updated", .Ok)
             schedule_tick(mut cmds)
         }
@@ -647,6 +686,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Escape => {
             if s.dialog != .None {
                 s.dialog = .None
+                s.browse_request = .None
             } else if s.sel != .None {
                 s.sel = .None
             } else if s.search.value.len > 0u64 {
@@ -1417,7 +1457,12 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                 // Destination
                 v.col("f_dir", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     field_label(mut v, "Destination folder", p)
-                    artery.ui_theme.input(mut v, "dir", "Folder path", s.new_dir, p, |move c| Msg.NewDir(move c))
+                    v.row("dir_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.col("dir_in", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            artery.ui_theme.input(mut v, "dir", "Folder path", s.new_dir, p, |move c| Msg.NewDir(move c))
+                        })
+                        artery.ui_theme.button_icon(mut v, "browse", "Browse", .Folder, .Secondary, .Md, p, false, Msg.BrowseNewDir)
+                    })
                 })
                 // Connections
                 v.row("conns_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
@@ -1484,7 +1529,12 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                 })
                 v.col("f_dir", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     field_label(mut v, "Download folder", p)
-                    artery.ui_theme.input(mut v, "dir", "Folder path", s.set_dir, p, |move c| Msg.SetDir(move c))
+                    v.row("dir_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.col("dir_in", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            artery.ui_theme.input(mut v, "dir", "Folder path", s.set_dir, p, |move c| Msg.SetDir(move c))
+                        })
+                        artery.ui_theme.button_icon(mut v, "browse", "Browse", .Folder, .Secondary, .Md, p, false, Msg.BrowseSetDir)
+                    })
                 })
                 v.row("row_theme", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                     v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {

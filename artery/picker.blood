@@ -1,0 +1,53 @@
+/// Native folder picker used by the New Download and Settings dialogs.
+/// Windows: SHBrowseForFolderW; macOS: NSOpenPanel; Linux: zenity/kdialog via Process.
+namespace artery.picker
+
+pub extern service PickerSys {
+    fn pick_folder(title: [u8], mut out: [u8]) -> i32 = "blood_artery_pick_folder"
+}
+
+fn pick_folder_linux(title: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("zenity")
+    std.sys.arg(mut cmd, "--file-selection")
+    std.sys.arg(mut cmd, "--directory")
+    std.sys.arg(mut cmd, "--title")
+    std.sys.arg(mut cmd, title)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let p = std.text.trim(out.stdout)
+            if p.len() > 0u64 { return .Some(p) }
+        },
+        .Err(_) => (),
+    }
+    let cmd2 = std.sys.command("kdialog")
+    std.sys.arg(mut cmd2, "--getexistingdirectory")
+    std.sys.arg(mut cmd2, "")
+    std.sys.arg(mut cmd2, "--title")
+    std.sys.arg(mut cmd2, title)
+    match try std.sys.Process.run_status(cmd2) {
+        .Ok(out) => {
+            let p = std.text.trim(out.stdout)
+            if p.len() > 0u64 { return .Some(p) }
+        },
+        .Err(_) => (),
+    }
+    .None
+}
+
+/// Shows a modal folder chooser and returns the selected absolute path, or None if cancelled.
+pub fn pick_folder(title: str) -> Option<str> needs { PickerSys, std.sys.Process } {
+    if std.os.target() is .Linux { return pick_folder_linux(title) }
+    if std.os.target() is .Wasm { return .None }
+    provide { std.mem.Arena } {
+        let cap: u64 = 4096u64
+        let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+        let n: i32 = PickerSys.pick_folder(title, mut buf)
+        if n <= 0 { return .None }
+        let len = n.to_u64()
+        if len > cap { return .None }
+        match try std.text.from_utf8_slice(buf[0..len]) {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
+    }
+}

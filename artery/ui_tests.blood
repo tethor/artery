@@ -382,3 +382,42 @@ test "empty state renders its call to action and opens the dialog" {
     let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
     assert app.dialog is .NewDownload
 }
+
+test "browse buttons request the native folder picker and apply_browse fills the field" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    // New Download dialog: Browse requests the picker for the destination field.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_new_browse()) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_browse() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.browse_request is .Some(.NewDir)
+    artery.ui_screen.apply_browse(mut app, .Some("D:\\Picked Folder"))
+    assert app.browse_request is .None
+    assert app.new_dir.value == "D:\\Picked Folder"
+    // Cancelling the picker keeps the current value and clears the request.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_browse() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    artery.ui_screen.apply_browse(mut app, .None)
+    assert app.browse_request is .None
+    assert app.new_dir.value == "D:\\Picked Folder"
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_cancel() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+
+    // Settings dialog: Browse fills the default download folder.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_settings() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_set_browse()) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_browse() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.browse_request is .Some(.SetDir)
+    artery.ui_screen.apply_browse(mut app, .Some("E:\\Artery\\Downloads"))
+    assert app.browse_request is .None
+    assert app.set_dir.value == "E:\\Artery\\Downloads"
+}
