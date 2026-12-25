@@ -111,6 +111,10 @@ alignment or overflow before claiming the UI is done.
   "Reveal in folder" uses `explorer.exe /select,<path>` through `std.sys.Process`.
 - `HttpStream` does not follow redirects and does not decompress: send `Accept-Encoding: identity`
   and resolve `Location` yourself (`http.parse_url` + `http.resolve_location`).
+- **Linux builds:** Blood 0.0.23 passes `-fno-gnu-inline-asm` to clang, which breaks `pkg/ui`'s
+  Linux host (it uses `__asm__` for `.deplibs`). CI wraps clang in `BLOOD_CC` to strip that flag
+  (see the `linux` job in `.github/workflows/ci.yml`); reuse that wrapper locally. Blood's Linux
+  tarball extracts `blood`/`blood-dev` at the archive root (no `bin/` dir).
 
 ## Engineering rules
 

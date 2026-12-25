@@ -34,7 +34,7 @@ Blood v0.0.23 language gotchas we hit, and the definition of done.
 | Persistence | `artery/engine.blood` (`PersistState`) | schema version field + migrations, crash-safe journaling, export/import of the queue |
 | Benchmarks | `artery/bench.blood` | parallel host matrix, CSV output, automated comparison against `curl` |
 | Docs | `README.md`, `AGENTS.md` | more screenshots, GIFs, a comparison table vs other download managers |
-| Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** cross-platform CI matrix, Linux/macOS release artifacts, platform test pass, native file-manager reveal verification |
+| Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** Linux builds + tests are green in CI — remaining: `tar.gz` release artifact and a real Wayland/X11 + Vulkan GUI run; macOS is unverified (Metal host build, release artifact, `open -R` check) |
 | Packaging | `.github/workflows/release.yml` | winget/scoop manifest, checksum file, zip bundle with README |
 
 If you are not sure where to start, open an issue with the **Feature request** template or comment on

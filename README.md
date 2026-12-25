@@ -34,18 +34,23 @@ desktop interface on Blood's own retained UI toolkit (`pkg/ui` + `ui.kit`).
 | Platform | Status | Package |
 | --- | --- | --- |
 | **Windows x64** (10/11, Direct3D 12) | ✅ **Available — v0.1.0** | [`artery-0.1.0-windows-x64.zip`](https://github.com/tethor/artery/releases/download/v0.1.0/artery-0.1.0-windows-x64.zip) — portable package (`artery.exe` + docs) · [`artery.exe`](https://github.com/tethor/artery/releases/download/v0.1.0/artery.exe) · [`SHA256SUMS.txt`](https://github.com/tethor/artery/releases/download/v0.1.0/SHA256SUMS.txt) |
-| **Linux x86_64** | 🚧 **Coming soon** | Build from source today (see [Build & run](#build--run)) |
-| **macOS arm64** | 🚧 **Coming soon** | Build from source today (see [Build & run](#build--run)) |
+| **Linux x86_64** | 🚧 **Coming soon** — compiles and passes all tests in CI | Build from source today (see [Build & run](#build--run)); prebuilt package + GUI runtime check on Wayland/X11 pending |
+| **macOS arm64** | 🚧 **Coming soon** | Not verified yet — build from source with Blood 0.0.23 for macOS |
 
 **Windows x64** is the current release: a single 3.4 MB native executable, no installer, no runtime
 dependencies — unzip and run `artery.exe`. Verify the download with `SHA256SUMS.txt`
 (`Get-FileHash artery.exe -Algorithm SHA256`).
 
 **Linux and macOS packages are coming soon.** The engine and UI are portable Blood (`pkg/ui` ships
-Wayland/X11 and Metal hosts) and already compile from source; paths and reveal-in-folder have
-non-Windows fallbacks (`$HOME/.artery`, `$HOME/Downloads/Artery`, `xdg-open`, `open -R`). Track
-progress in the [Platform issues](https://github.com/tethor/artery/issues?q=label%3Aplatform) or
-help with the [Roadmap](#roadmap--where-to-help).
+Wayland/X11 and Metal hosts); paths and reveal-in-folder already have non-Windows fallbacks
+(`$HOME/.artery`, `$HOME/Downloads/Artery`, `xdg-open`, `open -R`).
+
+Current Linux status: the `Linux build & tests` CI job (`ubuntu-latest`) installs Blood 0.0.23 +
+clang + the UI host libraries, runs the 11 engine tests and 10 UI tests, type-checks the app and
+builds `artery-linux` — **all green**. Still missing for a Linux package: a release tarball and a
+real Wayland/X11 + Vulkan GUI run. macOS has not been verified yet. Track progress in the
+[Platform issues](https://github.com/tethor/artery/issues?q=label%3Aplatform) or help with the
+[Roadmap](#roadmap--where-to-help).
 
 ![Artery — main window](preview.png)
 ![Artery — light theme](preview_light.png)
@@ -66,6 +71,25 @@ $env:BLOOD_CC = "D:\Downloader\.toolchain\llvm\clang\bin\clang.exe"
 blood pkg lock
 blood build artery.main -o artery.exe
 .\artery.exe
+```
+
+**Building on Linux** (what CI does, see the `linux` job in `.github/workflows/ci.yml`):
+Blood 0.0.23's clang invocation passes `-fno-gnu-inline-asm`, but `pkg/ui`'s Linux host uses
+`__asm__` for its `.deplibs` section, so wrap clang in `BLOOD_CC` to strip that flag:
+
+```sh
+sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
+  libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev libdbus-1-dev libvulkan-dev
+curl -sSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz \
+  | tar -xz -C /tmp/blood && export PATH="/tmp/blood:$PATH"
+cat > /tmp/blood-cc <<'SH'
+#!/bin/sh
+i=1; n=$#
+while [ $i -le $n ]; do a=$1; shift; [ "$a" != "-fno-gnu-inline-asm" ] && set -- "$@" "$a"; i=$((i+1)); done
+exec clang "$@"
+SH
+chmod +x /tmp/blood-cc && export BLOOD_CC=/tmp/blood-cc
+blood build artery.main -o artery-linux
 ```
 
 Other entry points:
@@ -323,13 +347,14 @@ agent action (Gemini CLI, Copilot, etc.) in `ai-review.yml` / `agent-commands.ym
   queue reordering, more file-type glyphs.
 - **Persistence**: schema version + migrations, crash-safe journaling, import/export of the queue.
 - **Platforms**:
-  - **Linux x86_64 (coming soon)** — cross-platform CI job, `tar.gz` release package, Wayland/X11
-    UI verification, `xdg-open` reveal check, default folders (`$HOME/Downloads/Artery`,
+  - **Linux x86_64 (coming soon)** — ✅ CI job (`ubuntu-latest`) already builds `artery-linux` and
+    passes `engine_tests` + `ui_tests`; remaining: `tar.gz` release package, real Wayland/X11 +
+    Vulkan GUI run, `xdg-open` reveal check, default folders (`$HOME/Downloads/Artery`,
     `$HOME/.artery`) verified on a real distro.
-  - **macOS arm64 (coming soon)** — Metal UI host verification, `open -R` reveal check, `.app`
-    bundle / zip release package, default folders (`~/Downloads/Artery`, `~/.artery`) verified on
+  - **macOS arm64 (coming soon)** — not verified yet: Metal UI host build, `open -R` reveal check,
+    `.app` bundle / zip release package, default folders (`~/Downloads/Artery`, `~/.artery`) on
     Apple Silicon.
-  - Cross-platform test pass (`engine_tests`, `ui_tests`, headless render) and packaging polish.
+  - Cross-platform packaging polish and platform-specific release notes.
 - **Benchmarks**: automated host matrix, CSV output, comparison harness against `curl`.
 - **Packaging**: winget/scoop manifests, portable zip with README, release notes automation.
 
