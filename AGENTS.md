@@ -7,8 +7,8 @@ same rules when reviewing.
 ## What this project is
 
 Artery is a native, multi-connection download manager (IDM-class) written 100% in
-[Blood](https://github.com/anomalyco/blood) `v0.0.23` with Blood's own retained UI toolkit (`pkg/ui` +
-`ui.kit`). One process: a worker-pool engine plus a 60 fps-capable D3D12 desktop UI.
+[Blood](https://github.com/anomalyco/blood) `v0.0.23` with Blood's own retained UI toolkit
+(`pkg/ui`). One process: a worker-pool engine plus a 60 fps-capable D3D12 desktop UI.
 
 ```
 artery/
@@ -103,8 +103,9 @@ alignment or overflow before claiming the UI is done.
 - `@derive(std.Json)` requires every nested field type to also implement `Json`; there is no skip
   attribute, so runtime-only fields are still serialized (reset them on load).
 - `std.text.show(x)` renders enum/struct values for debug output.
-- `ui.kit` widgets are optional: the UI uses `artery.ui_theme` primitives over `ui.View` directly
-  (`v.col`, `v.row`, `v.stack`, `v.style`, `v.canvas`, `v.text_box`, `v.on_click`, `v.key`, ...).
+- The UI does not use `ui.kit`; it builds its primitives directly over `ui.View` in
+  `artery.ui_theme` (`v.col`, `v.row`, `v.stack`, `v.style`, `v.canvas`, `v.text_box`, `v.on_click`,
+  `v.key`, ...).
 - UI dialogs use `overlay: true, blocks_input: false` with a click-absorbing backdrop because
   `blocks_input: true` overlays did not show in headless D3D12 captures.
 - `ui.desktop` fails to link on MSVC targets (`__asm__` in `desktop_win.c`); do not re-add it.

@@ -7,8 +7,7 @@ Contributions from humans and coding agents are equally welcome — the reposito
 ## Quick start
 
 ```powershell
-# 1. Blood 0.0.23 toolchain (release zip) + LLVM clang (BLOOD_CC)
-#    See README.md -> "Build & run" for the exact paths used on Windows.
+# 1. Blood v0.0.23 toolchain (release zip) + LLVM clang (BLOOD_CC)
 $env:PATH = "<blood>\bin;<llvm>\bin;$env:PATH"
 $env:BLOOD_CC = "<llvm>\bin\clang.exe"
 
@@ -24,17 +23,72 @@ blood build artery.main -o artery.exe
 If you are an AI agent, read [`AGENTS.md`](AGENTS.md) first: it contains the architecture map, the
 Blood v0.0.23 language gotchas we hit, and the definition of done.
 
-## Where to help (good first issues → deep cuts)
+## Build, test and run
+
+### Entry points
+
+| Entry | Purpose |
+| --- | --- |
+| `artery.main` | The app (engine + desktop UI) |
+| `artery.bench.main` | Engine CLI: `bench.exe <url> [conns] [dir] [plain\|pause\|restart] [pause_ms]` |
+| `artery.smoke.main` | Headless end-to-end: UI state machine → `Command.Add` → engine → completed row + toast |
+| `artery.ui_preview.main` (+ `.empty`, `.dialog`, `.dialog_empty`, `.settings`, `.light`, `.detail`, `.toast`) | UI previews with rich demo data (headless PNG renders) |
+
+Headless render of any UI entry:
+
+```powershell
+blood build artery.ui_preview.main -o preview.exe
+.\preview.exe --headless-render preview.png --frames 8
+```
+
+### Building on Linux
+
+The `linux` job in `.github/workflows/ci.yml` runs exactly this on `ubuntu-latest` (build + tests are
+green). Blood 0.0.23's clang invocation passes `-fno-gnu-inline-asm`, but `pkg/ui`'s Linux host uses
+`__asm__` for its `.deplibs` section, so wrap clang in `BLOOD_CC` to strip that flag. Blood's Linux
+tarball extracts `blood`/`blood-dev` at the archive root (no `bin/` directory).
+
+```sh
+sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
+  libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev libdbus-1-dev libvulkan-dev
+curl -sSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz \
+  | tar -xz -C /tmp/blood && export PATH="/tmp/blood:$PATH"
+cat > /tmp/blood-cc <<'SH'
+#!/bin/sh
+i=1; n=$#
+while [ $i -le $n ]; do a=$1; shift; [ "$a" != "-fno-gnu-inline-asm" ] && set -- "$@" "$a"; i=$((i+1)); done
+exec clang "$@"
+SH
+chmod +x /tmp/blood-cc && export BLOOD_CC=/tmp/blood-cc
+blood pkg lock && blood test artery/engine_tests.blood && blood build artery.main -o artery-linux
+```
+
+The Linux GUI runtime (Wayland/X11 + Vulkan) has not been verified yet — see the roadmap below.
+
+### Live checks (need internet; not part of CI)
+
+```powershell
+blood build artery.bench.main -o bench.exe
+.\bench.exe https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.11.tar.xz 16
+.\bench.exe <url> 8 .bench-out pause 2500     # pause/resume; prints BLAKE3
+.\bench.exe <url> 8 .bench-out restart 2500   # pause -> engine restart -> resume
+blood build artery.smoke.main -o smoke.exe
+.\smoke.exe https://proof.ovh.net/files/10Mb.dat 4
+```
+
+Results of the last full run are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+## Where to help
 
 | Area | Files | Ideas |
 | --- | --- | --- |
 | Engine | `artery/engine.blood` | `If-Range` / ETag validation on resume, per-job speed history, configurable retry policy, HTTP/1.1 keep-alive reuse across segments, proxy support, checksum verification (BLAKE3) after completion |
 | Engine tests | `artery/engine_tests.blood` | pure tests for retry classification, range parsing edge cases (`Content-Range: bytes */N`, `416`), state migration |
-| UI | `artery/ui_screen.blood`, `artery/ui_theme.blood` | column sorting, multi-select, drag-free reorder, per-row hover tooltips, keyboard navigation in the list, bulk pause/resume |
+| UI | `artery/ui_screen.blood`, `artery/ui_theme.blood` | column sorting, multi-select, per-row hover tooltips, keyboard navigation in the list, bulk pause/resume |
 | Persistence | `artery/engine.blood` (`PersistState`) | schema version field + migrations, crash-safe journaling, export/import of the queue |
-| Benchmarks | `artery/bench.blood` | parallel host matrix, CSV output, automated comparison against `curl` |
-| Docs | `README.md`, `AGENTS.md` | more screenshots, GIFs, a comparison table vs other download managers |
 | Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** Linux builds + tests are green in CI — remaining: `tar.gz` release artifact and a real Wayland/X11 + Vulkan GUI run; macOS is unverified (Metal host build, release artifact, `open -R` check) |
+| Benchmarks | `artery/bench.blood` | parallel host matrix, CSV output, automated comparison against `curl` |
+| Docs | `README.md`, `AGENTS.md`, `docs/` | more screenshots, GIFs, a comparison table vs other download managers |
 | Packaging | `.github/workflows/release.yml` | winget/scoop manifest, checksum file, zip bundle with README |
 
 If you are not sure where to start, open an issue with the **Feature request** template or comment on
@@ -44,7 +98,8 @@ an existing one — the autopilot will label it and help scope it.
 
 1. Fork (or branch from `main` if you have write access): `feat/…`, `fix/…`, `docs/…`.
 2. Keep one logical change per PR; follow Conventional Commits.
-3. Run the checks above. CI (`.github/workflows/ci.yml`) runs the same on `windows-latest`.
+3. Run the checks above. CI (`.github/workflows/ci.yml`) runs the same on `windows-latest` and
+   `ubuntu-latest`.
 4. Open the PR using the template. The autopilot will:
    - label it (`size/*`, `area/*`), welcome first-time contributors;
    - post an AI review when the `OPENAI_API_KEY` secret is configured;
@@ -60,7 +115,7 @@ an existing one — the autopilot will label it and help scope it.
 | Label | Meaning |
 | --- | --- |
 | `size/S` … `size/XL` | diff size (set by autopilot) |
-| `area/engine`, `area/ui`, `area/docs`, `area/ci`, `area/tests` | touched area |
+| `area/engine`, `area/ui`, `area/docs`, `area/ci`, `area/tests`, `area/core` | touched area |
 | `automerge` | squash-merge automatically when CI is green |
 | `needs-changes` | set when a review requests changes; blocks auto-merge |
 | `do-not-merge` | hard block for auto-merge |
@@ -71,13 +126,50 @@ an existing one — the autopilot will label it and help scope it.
 ## Testing expectations
 
 - **Pure tests** (`artery/engine_tests.blood`): no network, no filesystem, deterministic, fast.
-  `blood test artery/engine_tests.blood` must pass offline.
+  `blood test artery/engine_tests.blood` must pass offline (and on Windows + Linux).
 - **Headless UI tests** (`artery/ui_tests.blood`): drive `artery.ui_screen` with `ui.Scene` +
   `ui.FakeShell`, assert emitted `artery.model.Command`s and visible text.
 - **Live checks** (`bench.exe`, `smoke.exe`): optional, need internet; use them to verify real
   downloads, pause/resume, engine restart and BLAKE3 integrity. Do not put network calls in `blood test`.
 - **Visual checks**: `artery.ui_preview.*` entries render PNGs headlessly; inspect the image before
   and after UI changes.
+
+## PR automation: workflows & secrets
+
+No third-party app or paid bot is required — everything is in `.github/workflows/`:
+
+| Workflow | Trigger | What it does |
+| --- | --- | --- |
+| `ci.yml` | push to `main`, every PR, manual | Windows job: Blood 0.0.23 + clang → `pkg lock`, engine tests, UI tests, type-check, build, headless render, artifacts. Linux job: same checks + `artery-linux` build on `ubuntu-latest` |
+| `pr-autopilot.yml` | `pull_request_target`, review submitted | Path/size labels, one-time welcome comment for newcomers, marks owner PRs `automerge`; `changes_requested` review adds `needs-changes` (blocks auto-merge), `approved` clears it |
+| `ai-review.yml` | PR opened/synchronized, manual | Runs an AI reviewer (OpenAI Codex Action, read-only sandbox, `AGENTS.md` as contract), posts/updates one review comment with a verdict, sets/clears `needs-changes` |
+| `agent-commands.yml` | PR comment `/agent …` (owner/collaborator) | `/agent review`, `/agent explain`, `/agent tests` (installs Blood on Linux and runs the checks), `/agent fix` (edits the PR branch, verifies, commits and pushes), or any custom read-only instruction |
+| `automerge.yml` | CI completion, `/merge` comment | Squash-merges green PRs that are owner-authored or labeled `automerge`, with no `needs-changes` / `do-not-merge` labels and not drafts; deletes the branch and comments; `/merge` by a maintainer clears blockers and queues the merge |
+| `release.yml` | tag `v*` | Builds `artery.exe`, packages `artery-<version>-windows-x64.zip` + `SHA256SUMS.txt`, publishes the GitHub release with platform notes |
+| `dependabot.yml` | weekly | Updates GitHub Actions versions |
+
+The agent loop: a PR gets an AI review → `REQUEST_CHANGES` adds `needs-changes` → a maintainer
+comments `/agent fix` → the agent edits, runs the Blood checks, pushes a commit → CI and the review
+re-run → `APPROVE` clears the label → `automerge` merges when CI is green.
+
+Secrets:
+
+- **`OPENAI_API_KEY`** — enables the AI review (`ai-review.yml`) and `/agent` commands. Without it,
+  CI, triage, labels and `/merge` still work; `/agent` replies that the agent is not configured.
+  The reviewer is the official `openai/codex-action@v1`; swap in another agent action in
+  `ai-review.yml` / `agent-commands.yml` if you prefer.
+- **`AUTOMERGE_TOKEN`** (optional) — a fine-grained PAT with **Contents**, **Pull requests** and
+  **Workflows** write access. `GITHUB_TOKEN` cannot merge a PR that modifies `.github/workflows/*`
+  (GitHub App restriction); without the token the automerge job comments the reason and adds
+  `needs-manual-merge`. Dependabot PRs can also be merged with `@dependabot merge`.
+
+> **Note for forks:** since December 2026 GitHub blocks `pull_request_target` in public repositories
+> by default, which makes `pr-autopilot.yml` fail at startup with `startup_failure`. This repository
+> has a repository Actions policy allowing the event (Settings → Actions → Policies, or
+> `POST /repos/{owner}/{repo}/actions/policies` with a `restrict_action_events` rule that includes
+> `pull_request_target`). The triage job never checks out or executes PR code — it only reads PR
+> metadata through the API. If you fork Artery and do not want that policy, switch the triage
+> trigger to `workflow_run` on `CI` or drop the workflow; nothing else depends on it.
 
 ## Cutting a release
 
@@ -90,7 +182,7 @@ an existing one — the autopilot will label it and help scope it.
 
 ## Security & secrets
 
-- Never commit `OPENAI_API_KEY`, tokens, or `.toolchain/`.
+- Never commit `OPENAI_API_KEY`, `AUTOMERGE_TOKEN`, tokens, or `.toolchain/`.
 - The AI agent runs in a read-only sandbox for reviews/explanations; `/agent fix` runs with write
   access only for maintainers/collaborators on the PR branch and pushes commits authored by the bot.
 - Workflows use the least privilege: `pull_request_target` jobs only label/comment (they never check
