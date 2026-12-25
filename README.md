@@ -322,7 +322,14 @@ agent action (Gemini CLI, Copilot, etc.) in `ai-review.yml` / `agent-commands.ym
 - **UI**: column sorting, multi-select + bulk actions, keyboard list navigation, per-row tooltips,
   queue reordering, more file-type glyphs.
 - **Persistence**: schema version + migrations, crash-safe journaling, import/export of the queue.
-- **Platforms**: Linux/macOS reveal (`xdg-open`, `open -R`), default paths, cross-platform CI.
+- **Platforms**:
+  - **Linux x86_64 (coming soon)** — cross-platform CI job, `tar.gz` release package, Wayland/X11
+    UI verification, `xdg-open` reveal check, default folders (`$HOME/Downloads/Artery`,
+    `$HOME/.artery`) verified on a real distro.
+  - **macOS arm64 (coming soon)** — Metal UI host verification, `open -R` reveal check, `.app`
+    bundle / zip release package, default folders (`~/Downloads/Artery`, `~/.artery`) verified on
+    Apple Silicon.
+  - Cross-platform test pass (`engine_tests`, `ui_tests`, headless render) and packaging polish.
 - **Benchmarks**: automated host matrix, CSV output, comparison harness against `curl`.
 - **Packaging**: winget/scoop manifests, portable zip with README, release notes automation.
 
