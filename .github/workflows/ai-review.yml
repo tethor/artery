@@ -38,7 +38,7 @@ jobs:
         if: steps.key.outputs.present != 'true'
         run: echo "OPENAI_API_KEY secret not configured; skipping AI review (CI + triage still run)."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.key.outputs.present == 'true'
         with:
           fetch-depth: 0

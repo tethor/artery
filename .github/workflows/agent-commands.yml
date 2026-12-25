@@ -42,7 +42,7 @@ jobs:
         run: |
           gh pr comment "$PR_NUMBER" --body "The agent is not configured on this repository yet. Add an \`OPENAI_API_KEY\` secret under Settings → Secrets and variables → Actions to enable \`/agent\` commands and AI reviews."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.key.outputs.present == 'true'
         with:
           ref: refs/pull/${{ github.event.issue.number }}/head
