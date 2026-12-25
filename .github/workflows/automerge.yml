@@ -94,6 +94,7 @@ jobs:
             const labels = new Set(pr.labels.map((l) => l.name));
             labels.delete('needs-changes');
             labels.delete('do-not-merge');
+            labels.add('automerge');
             pr.labels = [...labels].map((name) => ({ name }));
             if (!(await ciGreen(pr.head.sha))) {
               await github.rest.issues.createComment({
