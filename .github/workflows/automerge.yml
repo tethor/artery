@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Merge green PRs (owner or automerge label, no blocking labels)
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           # Optional fine-grained PAT with Contents/Pull requests/Workflows write: GITHUB_TOKEN
           # cannot merge PRs that modify `.github/workflows/*` (GitHub App restriction).
