@@ -279,6 +279,14 @@ repository secret). Without it, CI, triage, labels and `/merge` still work; `/ag
 agent is not configured. The reviewer is the official `openai/codex-action@v1`; swap in any other
 agent action (Gemini CLI, Copilot, etc.) in `ai-review.yml` / `agent-commands.yml` if you prefer.
 
+> **Note for forks:** since December 2026 GitHub blocks `pull_request_target` in public repositories
+> by default, which makes `pr-autopilot.yml` fail at startup with `startup_failure`. This repository
+> has a repository Actions policy allowing the event (Settings → Actions → Policies, or
+> `POST /repos/{owner}/{repo}/actions/policies` with a `restrict_action_events` rule that includes
+> `pull_request_target`). The triage job never checks out or executes PR code — it only reads PR
+> metadata through the API. If you fork Artery and do not want that policy, switch the triage
+> trigger to `workflow_run` on `CI` or drop the workflow; nothing else depends on it.
+
 ### Roadmap — where to help
 
 - **Engine**: `If-Range`/ETag resume validation, keep-alive connection reuse, proxy support,
