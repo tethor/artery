@@ -146,8 +146,21 @@ jobs:
         run: |
           sudo apt-get install -y -qq xvfb mesa-vulkan-drivers libvulkan1
           set +e
-          timeout --kill-after=5s 45s xvfb-run -a ./artery-linux --headless-render ci-shot-linux.png --frames 8
-          echo "render exit: $?"
+          # Run in its own session/process group and log to a file, so a stuck Xvfb or child
+          # cannot keep the step's stdout pipe open after the cap kills the group.
+          setsid xvfb-run -a ./artery-linux --headless-render ci-shot-linux.png --frames 8 > render.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 45); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          kill -TERM -"$pid" 2>/dev/null || true
+          sleep 2
+          kill -KILL -"$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null
+          echo "--- render.log ---"
+          cat render.log 2>/dev/null || true
+          echo "--- artifacts ---"
           ls -la ci-shot-linux.png 2>&1 || true
 
       - name: Engine smoke, real download (best effort, 90 s cap)
