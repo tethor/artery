@@ -1,0 +1,1106 @@
+/// Artery download engine: probing, multi-connection ranged workers, retry/backoff,
+/// pause/resume/cancel, persistence, and speed metrics.
+///
+/// Architecture: a single engine loop owns the job table behind `Shared<Mutex<Core>>`.
+/// Each active job runs a supervisor fork (from the OS thread pool) that probes the URL
+/// and then fans out one fork per segment. Workers stream chunks with `HttpStream`,
+/// writing at absolute offsets (`write_at`), and report progress under the core mutex.
+/// Cancellation is cooperative: each job carries a `cancel_gen`; pause/cancel/remove bump
+/// it, and workers observe it on every chunk report (and on short idle timeouts), then
+/// close their streams and return. Partial segment progress is preserved for resume.
+namespace artery.engine
+
+// ───────────────────────────── errors & helpers ─────────────────────────────
+
+pub struct DlError { pub message: str, pub retryable: bool }
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { ns.to_u64() / 1_000_000 } else { 0 }
+}
+
+fn map_net_err(e: http.ClientError) -> DlError {
+    let retry = http.ClientError.is_retryable(e)
+    let msg = http.ClientError.describe(e)
+    DlError { message: msg, retryable: retry }
+}
+
+fn backoff_ms(attempt: u64) -> u64 {
+    if attempt <= 1 { 250 } else if attempt == 2 { 500 } else if attempt == 3 { 1_000 } else if attempt == 4 { 2_000 } else { 4_000 }
+}
+
+fn sleep_ms(ms: u64) needs { std.tasks.Tasks } {
+    let _ = std.tasks.sleep(std.time.millis(ms.to_i64())) catch { _ => () }
+}
+
+fn resolve_url(base: str, loc: str) -> str fails { DlError } {
+    let b = http.parse_url(base) catch { _ => fail DlError { message: "invalid base url", retryable: false } }
+    let u = http.resolve_location(b, loc) catch { _ => fail DlError { message: "invalid redirect location", retryable: false } }
+    http.url_text(u)
+}
+
+pub fn host_of(url: str) -> str {
+    let scheme = std.text.find(url, "://") catch { _ => url.len() }
+    let start = if scheme < url.len() { scheme + 3 } else { 0 }
+    let rest = url[start..url.len()]
+    let end = rest.len()
+    let slash = std.text.find(rest, "/") catch { _ => end }
+    let q = std.text.find(rest, "?") catch { _ => end }
+    let h = if slash < q { slash } else { q }
+    let hostport = rest[0..h]
+    let colon = std.text.find(hostport, ":") catch { _ => hostport.len() }
+    hostport[0..colon].clone()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    .None
+}
+
+pub fn percent_decode(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let bytes: [u8] = s
+    while i < s.len() {
+        let b = bytes[i]
+        if b == 37u8 && i + 2 < s.len() {
+            let hi = hex_val(bytes[i + 1])
+            let lo = hex_val(bytes[i + 2])
+            match (hi, lo) {
+                (.Some(a), .Some(c)) => {
+                    std.text.push_byte(mut out, a * 16u8 + c)
+                    i += 3
+                    continue
+                },
+                _ => (),
+            }
+        }
+        std.text.push_byte(mut out, b)
+        i += 1
+    }
+    out
+}
+
+pub fn sanitize_file_name(name: str) -> str {
+    let out = ""
+    let bytes: [u8] = name
+    for i in 0..name.len() {
+        let b = bytes[i]
+        let bad = b < 32u8 || b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8
+        std.text.push_byte(mut out, if bad { 95u8 } else { b })
+    }
+    let t = std.text.trim(out)
+    if t.len() == 0 || t == "." || t == ".." { return "download.bin" }
+    t
+}
+
+pub fn file_name_from_url(url: str) -> str {
+    let frag = std.text.find(url, "#") catch { _ => url.len() }
+    let no_frag = url[0..frag]
+    let qm = std.text.find(no_frag, "?") catch { _ => no_frag.len() }
+    let no_query = no_frag[0..qm]
+    let scheme = std.text.find(no_query, "://") catch { _ => no_query.len() }
+    let path_start = if scheme < no_query.len() { scheme + 3 } else { 0 }
+    let rest = no_query[path_start..no_query.len()]
+    let slash = std.text.rfind(rest, "/") catch { _ => return "download.bin" }
+    let raw = rest[slash + 1..rest.len()].clone()
+    if raw.len() == 0 { return "download.bin" }
+    sanitize_file_name(percent_decode(raw))
+}
+
+fn header_text_s(h: http.HttpStream, name: str) -> str {
+    match http.HttpStream.header(h, name) {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+pub fn file_name_from_disposition(cd: str) -> str {
+    if cd.len() == 0 { return "" }
+    let lower = std.text.replace(cd, "FILENAME=", "filename=")
+    let fpos = std.text.find(lower, "filename=") catch { _ => return "" }
+    let pos = fpos + 9
+    let rest = lower[pos..lower.len()]
+    let semi = std.text.find(rest, ";") catch { _ => rest.len() }
+    let raw = std.text.trim(rest[0..semi])
+    let unq = if raw.len() >= 2 && raw.byte(0) == 34u8 && raw.byte(raw.len() - 1) == 34u8 { raw[1..raw.len() - 1].clone() } else { raw }
+    if unq.len() == 0 { return "" }
+    sanitize_file_name(unq)
+}
+
+fn parse_u64_trim(s: str) -> u64 {
+    let t = std.text.trim(s)
+    if t.len() == 0 { return 0 }
+    std.text.parse_u64(t) catch { _ => 0 }
+}
+
+pub fn parse_content_range_total(cr: str) -> u64 {
+    let slash = std.text.find(cr, "/") catch { _ => return 0 }
+    parse_u64_trim(cr[slash + 1..cr.len()])
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    let d = std.text.trim_end(dir)
+    let sep = if d.ends_with("\\") || d.ends_with("/") { "" } else { "\\" }
+    "$d$sep$name"
+}
+
+pub fn base_name(path: str) -> str {
+    let len = path.len()
+    let bs = std.text.rfind(path, "\\") catch { _ => len }
+    let fs = std.text.rfind(path, "/") catch { _ => len }
+    let slash = if bs < len && (fs >= len || bs > fs) { bs } else { fs }
+    if slash >= len { return path.clone() }
+    path[slash + 1..len].clone()
+}
+
+pub fn parent_dir(path: str) -> str {
+    let len = path.len()
+    let bs = std.text.rfind(path, "\\") catch { _ => len }
+    let fs = std.text.rfind(path, "/") catch { _ => len }
+    let slash = if bs < len && (fs >= len || bs > fs) { bs } else { fs }
+    if slash >= len { return "" }
+    path[0..slash].clone()
+}
+
+// ───────────────────────────── HTTP streaming ─────────────────────────────
+
+pub fn open_stream(url: str, range: Option<str>) -> http.HttpStream from {}
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { DlError } {
+    let cur = url.clone()
+    let depth: u64 = 0
+    while true {
+        let req0 = http.ClientRequest.get(cur)
+        let req1 = req0.with_header("Accept-Encoding", "identity") catch { _ => fail DlError { message: "bad header", retryable: false } }
+        let req2 = req1.with_header("User-Agent", "Artery/0.1 (Blood)") catch { _ => fail DlError { message: "bad header", retryable: false } }
+        let req3 = match range {
+            .Some(r) => req2.with_header("Range", r) catch { _ => fail DlError { message: "bad range header", retryable: false } },
+            .None => req2,
+        }
+        let req = req3.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 0, idle_ms: 1_500 })
+        let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 65_536 }
+        let s = http.HttpStream.open(req, cfg) catch { e => fail map_net_err(e) }
+        let st = http.HttpStream.status(s)
+        if http.is_redirect(st) {
+            let loc = header_text_s(s, "location")
+            http.HttpStream.close(move s)
+            if loc.len() == 0 || depth >= 8 { fail DlError { message: "too many redirects", retryable: false } }
+            cur = resolve_url(cur, loc)?
+            depth += 1
+            continue
+        }
+        return s
+    }
+    fail DlError { message: "unreachable", retryable: false }
+}
+
+pub struct Probe {
+    pub final_url: str
+    pub total: u64
+    pub resumable: bool
+    pub filename: str
+    pub etag: str,
+}
+
+pub fn probe(url: str) -> Probe needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { DlError } {
+    let cur = url.clone()
+    let depth: u64 = 0
+    while true {
+        let req0 = http.ClientRequest.get(cur)
+        let req1 = req0.with_header("Accept-Encoding", "identity") catch { _ => fail DlError { message: "bad header", retryable: false } }
+        let req2 = req1.with_header("User-Agent", "Artery/0.1 (Blood)") catch { _ => fail DlError { message: "bad header", retryable: false } }
+        let req3 = req2.with_header("Range", "bytes=0-0") catch { _ => fail DlError { message: "bad range header", retryable: false } }
+        let req = req3.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 20_000, total_ms: 0, idle_ms: 20_000 })
+        let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 16_384 }
+        let s = http.HttpStream.open(req, cfg) catch { e => fail map_net_err(e) }
+        let st = http.HttpStream.status(s)
+        if http.is_redirect(st) {
+            let loc = header_text_s(s, "location")
+            http.HttpStream.close(move s)
+            if loc.len() == 0 || depth >= 8 { fail DlError { message: "too many redirects", retryable: false } }
+            cur = resolve_url(cur, loc)?
+            depth += 1
+            continue
+        }
+        let etag = header_text_s(s, "etag")
+        let cd = header_text_s(s, "content-disposition")
+        let name_cd = file_name_from_disposition(cd)
+        let name = if name_cd.len() > 0 { name_cd } else { file_name_from_url(cur) }
+        if st == 206 {
+            let cr = header_text_s(s, "content-range")
+            let total = parse_content_range_total(cr)
+            http.HttpStream.close(move s)
+            return Probe { final_url: cur, total, resumable: total > 0, filename: name, etag }
+        }
+        if st == 200 {
+            let cl = header_text_s(s, "content-length")
+            let total = parse_u64_trim(cl)
+            http.HttpStream.close(move s)
+            return Probe { final_url: cur, total, resumable: false, filename: name, etag }
+        }
+        http.HttpStream.close(move s)
+        let retry = st >= 500 || st == 429 || st == 408
+        fail DlError { message: "HTTP $st", retryable: retry }
+    }
+    fail DlError { message: "unreachable", retryable: false }
+}
+
+// ───────────────────────────── core state ─────────────────────────────
+
+@derive(std.Json) pub struct Seg {
+    pub start: u64,
+    pub end: u64,
+    pub done: u64,
+}
+
+@derive(std.Json) pub struct Job {
+    pub id: u64,
+    pub url: str,
+    pub final_url: str,
+    pub file_name: str,
+    pub host: str,
+    pub dir: str,
+    pub path: str,
+    pub total: u64,
+    pub downloaded: u64,
+    pub status: artery.model.Status,
+    pub error: str,
+    pub connections: u64,
+    pub segs: Vec<Seg>,
+    pub added_ms: u64,
+    pub completed_ms: u64,
+    pub resumable: bool,
+    pub speed_bps: u64,
+    pub last_bytes: u64,
+    pub eta_s: u64,
+    pub cancel_gen: u64,
+}
+
+@derive(std.Json) pub struct PersistState {
+    pub settings: artery.model.Settings,
+    pub jobs: Vec<Job>,
+    pub next_id: u64,
+}
+
+pub struct Core {
+    pub jobs: Vec<Job>,
+    pub settings: artery.model.Settings,
+    pub next_id: u64,
+    pub total_speed_bps: u64,
+    pub peak_speed_bps: u64,
+    pub session_bytes: u64,
+    pub speed_history: Vec<u64>,
+    pub engine_online: bool,
+    pub version: u64,
+    pub dirty: bool,
+    pub history_div: u64,
+}
+
+pub struct Running {
+    pub job_id: u64,
+    pub task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+pub struct SegResult {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub message: str,
+}
+
+pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64) -> Core {
+    Core {
+        jobs: jobs.clone(),
+        settings: settings.clone(),
+        next_id,
+        total_speed_bps: 0,
+        peak_speed_bps: 0,
+        session_bytes: 0,
+        speed_history: [],
+        engine_online: true,
+        version: 1,
+        dirty: false,
+        history_div: 0,
+    }
+}
+
+fn find_job_idx(c: Core, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < c.jobs.len() {
+        if c.jobs[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn seg_len(s: Seg) -> u64 {
+    if s.end >= s.start { s.end - s.start + 1 } else { 0 }
+}
+
+/// Builds the segment plan for a download. Reuses `old` progress when `reset` is false and the
+/// download is resumable; otherwise splits `total` across up to `conns` parallel workers.
+pub fn plan_segments(total: u64, conns: u64, resumable: bool, old: Vec<Seg>, reset: bool) -> Vec<Seg> {
+    let segs: Vec<Seg> = []
+    if !reset && resumable {
+        for s in old {
+            let capped = if s.done > seg_len(s) { seg_len(s) } else { s.done }
+            segs.push(Seg { start: s.start, end: s.end, done: capped })
+        }
+    }
+    if segs.len() > 0 { return segs }
+    let use_multi = resumable && total >= 1_048_576 && conns > 1
+    if use_multi {
+        let n_raw = if total / 262_144 < conns { total / 262_144 } else { conns }
+        let n = if n_raw < 1 { 1 } else { n_raw }
+        let size = total / n
+        let i: u64 = 0
+        while i < n {
+            let start = i * size
+            let end = if i == n - 1 { total - 1 } else { start + size - 1 }
+            segs.push(Seg { start, end, done: 0 })
+            i += 1
+        }
+    } else {
+        segs.push(Seg { start: 0, end: if total > 0 { total - 1 } else { 0 }, done: 0 })
+    }
+    segs
+}
+
+fn recompute_downloaded(c: Core, idx: u64) -> u64 {
+    let total: u64 = 0
+    for s in c.jobs[idx].segs { total += s.done }
+    total
+}
+
+fn job_alive(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64) -> bool {
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> bool {
+        match find_job_idx(c, job_id) {
+            .Some(ji) => c.jobs[ji].cancel_gen == gen && (c.jobs[ji].status == .Downloading || c.jobs[ji].status == .Connecting),
+            .None => false,
+        }
+    })
+}
+
+/// Records chunk progress; returns false when the job was paused/cancelled/removed.
+fn report_progress(mut c: Core, job_id: u64, seg_idx: u64, done_total: u64, delta: u64, gen: u64) -> bool {
+    match find_job_idx(c, job_id) {
+        .Some(ji) => {
+            if c.jobs[ji].cancel_gen != gen || c.jobs[ji].status != .Downloading { return false }
+            if seg_idx < c.jobs[ji].segs.len() {
+                c.jobs[ji].segs[seg_idx].done = done_total
+            }
+            c.jobs[ji].downloaded += delta
+            c.session_bytes += delta
+            true
+        },
+        .None => false,
+    }
+}
+
+// ───────────────────────────── segment worker ─────────────────────────────
+
+fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx: u64, gen: u64, url: str, path: str, start: u64, end: u64, initial_done: u64, use_range: bool) -> SegResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch { _ => return SegResult { ok: false, cancelled: false, message: "cannot open destination file" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let expected: u64 = if use_range { end - start + 1 } else { 0 }
+    let done: u64 = initial_done
+    let attempt: u64 = 0
+    while true {
+        if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+        if expected > 0 && done >= expected { return SegResult { ok: true, cancelled: false, message: "" } }
+        let range_opt: Option<str> = if use_range { .Some("bytes=${start + done}-$end") } else { .None }
+        let s = match try open_stream(url, range_opt) {
+            .Ok(v) => v,
+            .Err(e) => {
+                if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+                if e.retryable && attempt < 6 {
+                    attempt += 1
+                    sleep_ms(backoff_ms(attempt))
+                    continue
+                }
+                return SegResult { ok: false, cancelled: false, message: e.message }
+            },
+        }
+        let st = http.HttpStream.status(s)
+        let good = if use_range { st == 206 } else { st == 200 }
+        if !good {
+            http.HttpStream.close(move s)
+            if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+            let retry = st >= 500 || st == 429 || st == 408
+            if retry && attempt < 6 {
+                attempt += 1
+                sleep_ms(backoff_ms(attempt))
+                continue
+            }
+            if use_range && st == 200 { return SegResult { ok: false, cancelled: false, message: "server ignored range request (HTTP 200)" } }
+            return SegResult { ok: false, cancelled: false, message: "HTTP $st" }
+        }
+        let io_err = false
+        let io_msg = ""
+        let cancelled = false
+        let idle = false
+        while true {
+            if !job_alive(core, job_id, gen) { cancelled = true; break }
+            let chunk_opt: Option<Vec<u8>> = http.HttpStream.next_chunk(mut s) catch { e => {
+                if e is http.ClientError.Request { kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Idle }, .. } {
+                    idle = true
+                } else {
+                    io_err = true
+                    io_msg = http.ClientError.describe(e)
+                }
+                Option.None
+            } }
+            if idle { idle = false; continue }
+            if io_err { break }
+            let .Some(bytes) = chunk_opt else { break }
+            let n: u64 = bytes.len()
+            if n == 0 { continue }
+            let wrote = std.sys.Fs.write_at(fd, start + done, bytes) catch { _ => { io_err = true; io_msg = "write failed"; 0 } }
+            if wrote != n {
+                io_err = true
+                io_msg = "short write"
+                break
+            }
+            done += n
+            let keep = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { report_progress(mut c, job_id, seg_idx, done, n, gen) })
+            if !keep { cancelled = true; break }
+        }
+        http.HttpStream.close(move s)
+        if cancelled || !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+        if io_err {
+            if attempt < 6 {
+                attempt += 1
+                sleep_ms(backoff_ms(attempt))
+                continue
+            }
+            return SegResult { ok: false, cancelled: false, message: io_msg }
+        }
+        if expected > 0 && done < expected {
+            if attempt < 6 {
+                attempt += 1
+                sleep_ms(backoff_ms(attempt))
+                continue
+            }
+            return SegResult { ok: false, cancelled: false, message: "connection closed early" }
+        }
+        return SegResult { ok: true, cancelled: false, message: "" }
+    }
+    SegResult { ok: false, cancelled: false, message: "unreachable" }
+}
+
+// ───────────────────────────── supervisor ─────────────────────────────
+
+fn set_status(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, status: artery.model.Status, error: str) {
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+        match find_job_idx(c, job_id) {
+            .Some(ji) => {
+                c.jobs[ji].status = status
+                c.jobs[ji].error = error.clone()
+                c.dirty = true
+                c.version += 1
+            },
+            .None => (),
+        }
+    })
+}
+
+fn choose_unique_path(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    let first = join_path(dir, name)
+    let exists = std.sys.Fs.exists(first) catch { _ => false }
+    if !exists { return first }
+    let dot = std.text.rfind(name, ".") catch { _ => name.len() }
+    let stem = name[0..dot]
+    let ext = name[dot..name.len()]
+    let n: u64 = 1
+    while n < 1000 {
+        let cand = join_path(dir, "${stem} ($n)${ext}")
+        let e = std.sys.Fs.exists(cand) catch { _ => false }
+        if !e { return cand }
+        n += 1
+    }
+    first
+}
+
+fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
+    let url = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].url.clone(), .None => "" }
+    })
+    if url.len() == 0 { return }
+    set_status(core, job_id, .Connecting, "")
+    if !job_alive(core, job_id, gen) { return }
+    let p: Probe = match try probe(url) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !job_alive(core, job_id, gen) { return }
+            set_status(core, job_id, .Failed, e.message.clone())
+            return
+        },
+    }
+    if !job_alive(core, job_id, gen) { return }
+    // Decide destination path, file size and segment plan.
+    let old_path = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].path.clone(), .None => "" }
+    })
+    let old_total = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].total, .None => 0 }
+    })
+    let old_file_name = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].file_name.clone(), .None => "" }
+    })
+    let dir = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].dir.clone(), .None => "" }
+    })
+    let conns = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].connections, .None => 1 }
+    })
+    let name = if old_file_name.len() > 0 { old_file_name.clone() } else { p.filename.clone() }
+    let path = if old_path.len() > 0 { old_path.clone() } else { choose_unique_path(dir, name) }
+    let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    // Validate the partial file state for resume.
+    let fresh = old_path.len() == 0 || old_total != p.total
+    let needs_trunc = fresh || !p.resumable
+    if !fresh {
+        let exists = std.sys.Fs.exists(path) catch { _ => false }
+        if !exists {
+            needs_trunc = true
+        } else {
+            let sz = match try std.sys.Fs.stat(path) { .Ok(st) => st.len, .Err(_) => 0 }
+            if p.resumable && sz != p.total { needs_trunc = true }
+        }
+    }
+    if needs_trunc {
+        match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) {
+            .Ok(fd) => {
+                let _ = std.sys.Fs.truncate(fd, p.total) catch { _ => () }
+                std.sys.Fs.close_quiet(move fd)
+            },
+            .Err(_) => { set_status(core, job_id, .Failed, "cannot create destination file"); return },
+        }
+    }
+    let reset = fresh || needs_trunc || !p.resumable
+    let old_segs = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<Seg> {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].segs.clone(), .None => [] }
+    })
+    let segs = plan_segments(p.total, conns, p.resumable, old_segs, reset)
+    // Publish plan into core.
+    let still_alive = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool {
+        match find_job_idx(c, job_id) {
+            .Some(ji) => {
+                if c.jobs[ji].cancel_gen != gen { return false }
+                c.jobs[ji].final_url = p.final_url.clone()
+                c.jobs[ji].file_name = name.clone()
+                c.jobs[ji].path = path.clone()
+                c.jobs[ji].total = p.total
+                c.jobs[ji].resumable = p.resumable
+                c.jobs[ji].segs = segs.clone()
+                c.jobs[ji].downloaded = recompute_downloaded(c, ji)
+                c.jobs[ji].last_bytes = c.jobs[ji].downloaded
+                c.jobs[ji].status = .Downloading
+                c.jobs[ji].error = ""
+                c.jobs[ji].completed_ms = 0
+                c.dirty = true
+                c.version += 1
+                true
+            },
+            .None => false,
+        }
+    })
+    if !still_alive { return }
+    // Fan out segment workers.
+    let count = segs.len()
+    let use_range = p.resumable && p.total > 0
+    let results: Vec<SegResult> = scope {
+        let out: Vec<SegResult> = []
+        let tasks = Vec.new_linear<std.tasks.Task<SegResult, std.tasks.NoError>>()
+        let i: u64 = 0
+        while i < count {
+            let sg = segs[i]
+            let seg_start = sg.start
+            let seg_end = sg.end
+            let seg_done = sg.done
+            let t = fork {
+                let c2 = core.share()
+                defer std.sync.Shared.release_mutex(move c2)
+                seg_worker(c2, job_id, i, gen, p.final_url, path, seg_start, seg_end, seg_done, use_range)
+            }
+            tasks.push_linear(move t)
+            i += 1
+        }
+        let k: u64 = 0
+        while k < count {
+            let t = tasks.pop_linear() catch { _ => break }
+            out.push(t.join_ok())
+            k += 1
+        }
+        tasks.drain_with { move t => std.tasks.Task.cancel(move t) }
+        out
+    }
+    if !job_alive(core, job_id, gen) { return }
+    let ok_count: u64 = 0
+    let err_msg = ""
+    let n_res = results.len()
+    for r in results {
+        if r.ok { ok_count += 1 } else if err_msg.len() == 0 && !r.cancelled && r.message.len() > 0 { err_msg = r.message.clone() }
+    }
+    let all_ok = ok_count == n_res && n_res > 0
+    let final_done = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+        match find_job_idx(c, job_id) { .Some(ji) => recompute_downloaded(c, ji), .None => 0 }
+    })
+    if all_ok {
+        let ms = now_ms()
+        std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+            match find_job_idx(c, job_id) {
+                .Some(ji) => {
+                    if c.jobs[ji].cancel_gen != gen { return }
+                    c.jobs[ji].status = .Completed
+                    c.jobs[ji].completed_ms = ms
+                    c.jobs[ji].error = ""
+                    if c.jobs[ji].total == 0 { c.jobs[ji].total = final_done }
+                    let tot = c.jobs[ji].total
+                    c.jobs[ji].downloaded = if tot > 0 { tot } else { final_done }
+                    c.jobs[ji].speed_bps = 0
+                    c.jobs[ji].eta_s = 0
+                    c.dirty = true
+                    c.version += 1
+                },
+                .None => (),
+            }
+        })
+    } else {
+        let msg = if err_msg.len() > 0 { err_msg } else { "download failed" }
+        std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+            match find_job_idx(c, job_id) {
+                .Some(ji) => {
+                    if c.jobs[ji].cancel_gen != gen { return }
+                    c.jobs[ji].status = .Failed
+                    c.jobs[ji].error = msg.clone()
+                    c.jobs[ji].speed_bps = 0
+                    c.jobs[ji].eta_s = 0
+                    c.dirty = true
+                    c.version += 1
+                },
+                .None => (),
+            }
+        })
+    }
+}
+
+fn supervise(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
+    run_job(core, job_id, gen)
+}
+
+// ───────────────────────────── metrics & snapshot ─────────────────────────────
+
+fn tick_metrics(core: std.sync.Shared<std.sync.Mutex<Core>>, dt_ms: u64) {
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+        let total_speed: u64 = 0
+        let active: u64 = 0
+        let peak: u64 = c.peak_speed_bps
+        for j in mut c.jobs {
+            if j.status == .Downloading {
+                active += 1
+                let delta = if j.downloaded > j.last_bytes { j.downloaded - j.last_bytes } else { 0 }
+                let instant = if dt_ms > 0 { delta * 1000 / dt_ms } else { 0 }
+                j.speed_bps = if j.speed_bps == 0 { instant } else { (j.speed_bps * 4 + instant) / 5 }
+                j.last_bytes = j.downloaded
+                if j.speed_bps > 0 && j.total > j.downloaded {
+                    j.eta_s = (j.total - j.downloaded) / j.speed_bps
+                } else {
+                    j.eta_s = 0
+                }
+                total_speed += j.speed_bps
+            } else {
+                j.speed_bps = 0
+                j.eta_s = 0
+                j.last_bytes = j.downloaded
+            }
+        }
+        if total_speed > peak { peak = total_speed }
+        c.peak_speed_bps = peak
+        c.total_speed_bps = total_speed
+        c.history_div += 1
+        if c.history_div >= 2 {
+            c.history_div = 0
+            c.speed_history.push(total_speed)
+            if c.speed_history.len() > 60 {
+                let _ = c.speed_history.remove(0) catch { _ => 0u64 }
+            }
+        }
+        if active > 0 || c.history_div == 0 { c.version += 1 }
+    })
+}
+
+fn build_snapshot(c: Core) -> artery.model.Snapshot {
+    let dls: Vec<artery.model.DownloadView> = []
+    let active: u64 = 0
+    let queued: u64 = 0
+    let completed: u64 = 0
+    let failed: u64 = 0
+    for j in c.jobs {
+        let segs: Vec<artery.model.SegmentView> = []
+        for s in j.segs {
+            segs.push(artery.model.SegmentView {
+                start: s.start,
+                end: s.end,
+                done: s.done,
+                active: j.status == .Downloading && s.done < seg_len(s),
+            })
+        }
+        dls.push(artery.model.DownloadView {
+            id: j.id,
+            url: j.url.clone(),
+            file_name: j.file_name.clone(),
+            host: j.host.clone(),
+            path: j.path.clone(),
+            total: j.total,
+            downloaded: j.downloaded,
+            speed_bps: j.speed_bps,
+            eta_s: j.eta_s,
+            status: j.status,
+            error: j.error.clone(),
+            connections: j.connections,
+            segments: segs,
+            added_ms: j.added_ms,
+            completed_ms: j.completed_ms,
+            resumable: j.resumable,
+        })
+        match j.status {
+            .Downloading | .Connecting => active += 1,
+            .Queued => queued += 1,
+            .Completed => completed += 1,
+            .Failed => failed += 1,
+            _ => (),
+        }
+    }
+    artery.model.Snapshot {
+        downloads: dls,
+        settings: c.settings.clone(),
+        total_speed_bps: c.total_speed_bps,
+        peak_speed_bps: c.peak_speed_bps,
+        session_bytes: c.session_bytes,
+        active_count: active,
+        queued_count: queued,
+        completed_count: completed,
+        failed_count: failed,
+        speed_history: c.speed_history.clone(),
+        engine_online: c.engine_online,
+        version: c.version,
+    }
+}
+
+fn publish(core: std.sync.Shared<std.sync.Mutex<Core>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>) {
+    std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> () {
+        let fresh = std.sync.Shared.with_mutex(core, |mut c: Core| -> artery.model.Snapshot { build_snapshot(c) })
+        s.downloads = fresh.downloads
+        s.settings = fresh.settings
+        s.total_speed_bps = fresh.total_speed_bps
+        s.peak_speed_bps = fresh.peak_speed_bps
+        s.session_bytes = fresh.session_bytes
+        s.active_count = fresh.active_count
+        s.queued_count = fresh.queued_count
+        s.completed_count = fresh.completed_count
+        s.failed_count = fresh.failed_count
+        s.speed_history = fresh.speed_history
+        s.engine_online = fresh.engine_online
+        s.version = fresh.version
+    })
+}
+
+// ───────────────────────────── persistence ─────────────────────────────
+
+fn load_state(state_path: str, defaults: artery.model.Settings) -> PersistState needs { std.sys.Fs } {
+    let empty = PersistState { settings: defaults.clone(), jobs: [], next_id: 1 }
+    let text = std.sys.Fs.read_text(state_path) catch { _ => return empty }
+    let ps = std.json.decode<PersistState>(text) catch { _ => return empty }
+    let max_id: u64 = 0
+    for j in mut ps.jobs {
+        j.speed_bps = 0
+        j.last_bytes = j.downloaded
+        j.eta_s = 0
+        if j.status == .Downloading || j.status == .Connecting { j.status = .Paused }
+        if j.id > max_id { max_id = j.id }
+    }
+    if ps.next_id <= max_id { ps.next_id = max_id + 1 }
+    if ps.settings.dir.len() == 0 { ps.settings.dir = defaults.dir.clone() }
+    ps
+}
+
+pub fn save_state(core: std.sync.Shared<std.sync.Mutex<Core>>, state_path: str) needs { std.sys.Fs } {
+    let ps = std.sync.Shared.with_mutex(core, |mut c: Core| -> PersistState {
+        c.dirty = false
+        PersistState { settings: c.settings.clone(), jobs: c.jobs.clone(), next_id: c.next_id }
+    })
+    let text = std.json.encode<PersistState>(ps)
+    let _ = std.sys.Fs.write_atomic(state_path, text) catch { _ => () }
+}
+
+// ───────────────────────────── command handling ─────────────────────────────
+
+fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Core>>, mut shutdown: bool)
+    needs { std.sys.Fs, std.sys.Clock } {
+    match cmd {
+        .Add { url, dir, connections, file_name } => {
+            let u = std.text.trim(url)
+            if !(u.starts_with("http://") || u.starts_with("https://")) { return }
+            let now = now_ms()
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                let id = c.next_id
+                c.next_id += 1
+                let conn = if connections < 1 { 1 } else if connections > 16 { 16 } else { connections }
+                let d = if dir.len() > 0 { dir.clone() } else { c.settings.dir.clone() }
+                let fnm = if file_name.len() > 0 { sanitize_file_name(file_name) } else { "" }
+                c.jobs.push(Job {
+                    id,
+                    url: u.clone(),
+                    final_url: "",
+                    file_name: fnm,
+                    host: host_of(u),
+                    dir: d,
+                    path: "",
+                    total: 0,
+                    downloaded: 0,
+                    status: .Queued,
+                    error: "",
+                    connections: conn,
+                    segs: [],
+                    added_ms: now,
+                    completed_ms: 0,
+                    resumable: false,
+                    speed_bps: 0,
+                    last_bytes: 0,
+                    eta_s: 0,
+                    cancel_gen: 0,
+                })
+                c.dirty = true
+                c.version += 1
+            })
+        },
+        .Pause(id) => {
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                match find_job_idx(c, id) {
+                    .Some(ji) => {
+                        let st = c.jobs[ji].status
+                        if st == .Downloading || st == .Connecting || st == .Queued {
+                            c.jobs[ji].status = .Paused
+                            c.jobs[ji].cancel_gen += 1
+                            c.jobs[ji].speed_bps = 0
+                            c.jobs[ji].eta_s = 0
+                            c.dirty = true
+                            c.version += 1
+                        }
+                    },
+                    .None => (),
+                }
+            })
+        },
+        .Resume(id) => {
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                match find_job_idx(c, id) {
+                    .Some(ji) => {
+                        let st = c.jobs[ji].status
+                        if st == .Paused || st == .Failed || st == .Cancelled {
+                            c.jobs[ji].status = .Queued
+                            c.jobs[ji].error = ""
+                            c.jobs[ji].completed_ms = 0
+                            c.dirty = true
+                            c.version += 1
+                        }
+                    },
+                    .None => (),
+                }
+            })
+        },
+        .Cancel(id) => {
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                match find_job_idx(c, id) {
+                    .Some(ji) => {
+                        let st = c.jobs[ji].status
+                        if st == .Downloading || st == .Connecting || st == .Queued || st == .Paused {
+                            c.jobs[ji].status = .Cancelled
+                            c.jobs[ji].cancel_gen += 1
+                            c.jobs[ji].speed_bps = 0
+                            c.jobs[ji].eta_s = 0
+                            c.dirty = true
+                            c.version += 1
+                        }
+                    },
+                    .None => (),
+                }
+            })
+        },
+        .Retry(id) => {
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                match find_job_idx(c, id) {
+                    .Some(ji) => {
+                        let st = c.jobs[ji].status
+                        if st == .Failed || st == .Cancelled || st == .Paused {
+                            c.jobs[ji].status = .Queued
+                            c.jobs[ji].error = ""
+                            c.jobs[ji].completed_ms = 0
+                            c.dirty = true
+                            c.version += 1
+                        }
+                    },
+                    .None => (),
+                }
+            })
+        },
+        .Remove(id) => {
+            let rm_path = ""
+            let rm_file = false
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                match find_job_idx(c, id) {
+                    .Some(ji) => {
+                        rm_path = c.jobs[ji].path.clone()
+                        rm_file = c.jobs[ji].status != .Completed
+                        c.jobs[ji].cancel_gen += 1
+                        match try c.jobs.swap_remove(ji) { .Ok(_) => (), .Err(_) => () }
+                        c.dirty = true
+                        c.version += 1
+                    },
+                    .None => (),
+                }
+            })
+            if rm_file && rm_path.len() > 0 { let _ = std.sys.Fs.remove(rm_path) catch { _ => () } }
+        },
+        .ClearCompleted => {
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                let old: Vec<Job> = std.mem.take(mut c.jobs)
+                let kept: Vec<Job> = []
+                for j in move old {
+                    if j.status != .Completed { kept.push(move j) }
+                }
+                c.jobs = move kept
+                c.dirty = true
+                c.version += 1
+            })
+        },
+        .UpdateSettings(s) => {
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                let max_a = if s.max_active < 1 { 1 } else if s.max_active > 8 { 8 } else { s.max_active }
+                let conn = if s.connections < 1 { 1 } else if s.connections > 16 { 16 } else { s.connections }
+                c.settings = artery.model.Settings { max_active: max_a, connections: conn, dir: s.dir.clone(), dark: s.dark, notify: s.notify }
+                c.dirty = true
+                c.version += 1
+            })
+        },
+        .Shutdown => { shutdown = true },
+    }
+}
+
+// ───────────────────────────── engine loop ─────────────────────────────
+
+pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, defaults: artery.model.Settings, state_path: str)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup } {
+    let ps = load_state(state_path, defaults)
+    let core = std.sync.Shared.new_mutex<Core>(core_new(ps.settings, ps.jobs, ps.next_id))
+    publish(core, snap)
+    scope {
+        let done_ch = std.sync.Channel.new<u64>(0u64)
+        let done_sink = done_ch.sink()
+        scope {
+        let running: Vec<Running> = []
+        let shutdown = false
+        let last_tick = std.perf.now_ns()
+        let last_save = std.perf.now_ns()
+        while !shutdown {
+            let batch: Vec<artery.model.Command> = std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> Vec<artery.model.Command> {
+                let v = q.clone()
+                q.clear()
+                v
+            })
+            for c in move batch { handle_cmd(c, core, mut shutdown) }
+            while true {
+                let rid = match done_ch.try_recv() {
+                    .Ok(v) => v,
+                    .Err(_) => break,
+                }
+                let i: u64 = 0
+                while i < running.len() {
+                    let r = running.swap_remove(i) catch { _ => break }
+                    if r.job_id == rid {
+                        let _ = r.task.join()
+                        break
+                    } else {
+                        running.push(r)
+                        i += 1
+                    }
+                }
+            }
+            let to_start: Vec<u64> = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<u64> {
+                let ids: Vec<u64> = []
+                let active: u64 = 0
+                for j in c.jobs {
+                    if j.status == .Connecting || j.status == .Downloading { active += 1 }
+                }
+                let budget = if c.settings.max_active > active { c.settings.max_active - active } else { 0 }
+                for j in c.jobs {
+                    if budget > 0 && j.status == .Queued {
+                        ids.push(j.id)
+                        budget -= 1
+                    }
+                }
+                ids
+            })
+            for id in to_start {
+                let gen = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+                    match find_job_idx(c, id) { .Some(ji) => c.jobs[ji].cancel_gen, .None => 0 }
+                })
+                let t = fork {
+                    let c2 = core.share()
+                    defer std.sync.Shared.release_mutex(move c2)
+                    let s2 = done_sink.share()
+                    defer std.sync.Sink.release(move s2)
+                    supervise(c2, id, gen)
+                    let _ = s2.try_send(id)
+                }
+                running.push(Running { job_id: id, task: t })
+            }
+            let now = std.perf.now_ns()
+            if now - last_tick >= 100_000_000 {
+                let dt_ms = (now - last_tick) / 1_000_000
+                last_tick = now
+                tick_metrics(core, dt_ms)
+                publish(core, snap)
+            }
+            if now - last_save >= 2_000_000_000 {
+                last_save = now
+                let dirty = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { c.dirty })
+                if dirty { save_state(core, state_path) }
+            }
+            let _ = std.tasks.sleep(std.time.millis(40)) catch { _ => () }
+        }
+        // Shutdown: pause active jobs (so they resume on next launch), then join workers.
+        std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+            for j in mut c.jobs {
+                if j.status == .Connecting || j.status == .Downloading {
+                    j.status = .Paused
+                    j.cancel_gen += 1
+                    j.speed_bps = 0
+                    j.eta_s = 0
+                }
+            }
+            c.dirty = true
+            c.version += 1
+        })
+        while running.len() > 0 {
+            let r = running.swap_remove(0) catch { _ => break }
+            let _ = r.task.join()
+        }
+        running.drain_with { move r => std.tasks.Task.cancel(move r.task) }
+        }
+        std.sync.Sink.close(done_sink)
+        std.sync.Sink.release(move done_sink)
+        let drained = std.sync.Channel.into_vec<u64>(move done_ch)
+        let _ = drained.len()
+        save_state(core, state_path)
+        publish(core, snap)
+    }
+    std.sync.Shared.release_mutex(move core)
+}

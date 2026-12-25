@@ -1,0 +1,113 @@
+/// Pure unit tests for the Artery engine helpers (no network, no filesystem).
+namespace artery.engine_tests
+
+test "host_of strips scheme, port, path and query" {
+    assert artery.engine.host_of("https://github.com/anomalyco/blood/releases/x.tar.gz") == "github.com"
+    assert artery.engine.host_of("http://localhost:8080/file.bin?x=1") == "localhost"
+    assert artery.engine.host_of("https://mirrors.edge.kernel.org:443/pub/linux/") == "mirrors.edge.kernel.org"
+    assert artery.engine.host_of("https://example.com") == "example.com"
+}
+
+test "file_name_from_url decodes and sanitizes" {
+    assert artery.engine.file_name_from_url("https://example.com/files/My%20File%20v2.zip") == "My File v2.zip"
+    assert artery.engine.file_name_from_url("https://example.com/dir/download.bin?token=abc#frag") == "download.bin"
+    assert artery.engine.file_name_from_url("https://example.com/") == "download.bin"
+    assert artery.engine.file_name_from_url("https://example.com/a/b/c%3Fd%3Ae.txt") == "c_d_e.txt"
+    assert artery.engine.sanitize_file_name("bad<>:\"/\\|?*name.txt") == "bad_________name.txt"
+    assert artery.engine.sanitize_file_name("   ") == "download.bin"
+}
+
+test "percent_decode handles mixed case hex and leaves plain text intact" {
+    assert artery.engine.percent_decode("hello%20world") == "hello world"
+    assert artery.engine.percent_decode("a%2Fb%2fc") == "a/b/c"
+    assert artery.engine.percent_decode("100%") == "100%"
+    assert artery.engine.percent_decode("plain-name_1.2.3.tar.gz") == "plain-name_1.2.3.tar.gz"
+}
+
+test "content-disposition filename extraction" {
+    assert artery.engine.file_name_from_disposition("attachment; filename=\"report final.pdf\"") == "report final.pdf"
+    assert artery.engine.file_name_from_disposition("attachment; FILENAME=setup.exe; size=12") == "setup.exe"
+    assert artery.engine.file_name_from_disposition("inline") == ""
+}
+
+test "content-range total parsing" {
+    assert artery.engine.parse_content_range_total("bytes 0-0/104857600") == 104857600u64
+    assert artery.engine.parse_content_range_total("bytes 0-0/*") == 0u64
+    assert artery.engine.parse_content_range_total("garbage") == 0u64
+}
+
+test "join_path and path helpers handle Windows separators" {
+    assert artery.engine.join_path("C:\\Users\\me\\Downloads", "file.zip") == "C:\\Users\\me\\Downloads\\file.zip"
+    assert artery.engine.join_path("C:\\Users\\me\\Downloads\\", "file.zip") == "C:\\Users\\me\\Downloads\\file.zip"
+    assert artery.engine.base_name("C:\\Users\\me\\Downloads\\file.zip") == "file.zip"
+    assert artery.engine.base_name("plain.bin") == "plain.bin"
+    assert artery.engine.parent_dir("C:\\Users\\me\\Downloads\\file.zip") == "C:\\Users\\me\\Downloads"
+}
+
+test "plan_segments splits a resumable file evenly across connections" {
+    let total: u64 = 104_857_600u64
+    let segs = artery.engine.plan_segments(total, 8u64, true, [], true)
+    assert segs.len() == 8u64
+    let covered: u64 = 0u64
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let s = segs[i]
+        assert s.done == 0u64
+        if i > 0u64 {
+            assert s.start == segs[i - 1u64].end + 1u64
+        } else {
+            assert s.start == 0u64
+        }
+        covered += artery.engine.seg_len(s)
+        i += 1u64
+    }
+    assert covered == total
+    assert segs[7u64].end == total - 1u64
+    assert artery.engine.seg_len(segs[0u64]) == 13_107_200u64
+}
+
+test "plan_segments falls back to one stream for small or non-resumable files" {
+    let small = artery.engine.plan_segments(500_000u64, 8u64, true, [], true)
+    assert small.len() == 1u64
+    assert small[0u64].start == 0u64
+    assert small[0u64].end == 499_999u64
+
+    let plain = artery.engine.plan_segments(50_000_000u64, 8u64, false, [], true)
+    assert plain.len() == 1u64
+    assert plain[0u64].end == 49_999_999u64
+
+    let single = artery.engine.plan_segments(50_000_000u64, 1u64, true, [], true)
+    assert single.len() == 1u64
+
+    let unknown = artery.engine.plan_segments(0u64, 8u64, false, [], true)
+    assert unknown.len() == 1u64
+    assert unknown[0u64].start == 0u64
+}
+
+test "plan_segments caps segment counts for tiny per-connection slices" {
+    // 2 MiB with 16 connections: each worker needs at least 256 KiB, so only 8 are used.
+    let segs = artery.engine.plan_segments(2_097_152u64, 16u64, true, [], true)
+    assert segs.len() == 8u64
+}
+
+test "plan_segments resumes from previous progress and caps overlong done values" {
+    let old: Vec<artery.engine.Seg> = []
+    old.push(artery.engine.Seg { start: 0u64, end: 999u64, done: 400u64 })
+    old.push(artery.engine.Seg { start: 1000u64, end: 1999u64, done: 5000u64 })
+    let resumed = artery.engine.plan_segments(2000u64, 8u64, true, old, false)
+    assert resumed.len() == 2u64
+    assert resumed[0u64].done == 400u64
+    assert resumed[1u64].done == 1000u64
+
+    let old2: Vec<artery.engine.Seg> = []
+    old2.push(artery.engine.Seg { start: 0u64, end: 999u64, done: 400u64 })
+    let reset = artery.engine.plan_segments(2_000_000u64, 4u64, true, old2, true)
+    assert reset.len() == 4u64
+    assert reset[0u64].done == 0u64
+}
+
+test "engine public entry points are reachable" {
+    // Compile-time wiring check for the symbols the app depends on.
+    let _f: fn(str) -> str = artery.engine.host_of
+    let _g: fn(str, str) -> str = artery.engine.join_path
+}

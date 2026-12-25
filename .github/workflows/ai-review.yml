@@ -1,0 +1,121 @@
+name: AI Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to review"
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Agent review
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
+    steps:
+      - name: Check for agent key
+        id: key
+        run: |
+          if [ -n "$OPENAI_API_KEY" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Note skipped review (no key)
+        if: steps.key.outputs.present != 'true'
+        run: echo "OPENAI_API_KEY secret not configured; skipping AI review (CI + triage still run)."
+
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
+        with:
+          fetch-depth: 0
+
+      - name: Resolve PR refs
+        id: refs
+        if: steps.key.outputs.present == 'true'
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            BASE=$(gh pr view "$PR_NUMBER" --json baseRefName -q .baseRefName)
+            git fetch --no-tags origin "pull/$PR_NUMBER/head:pr-head" "refs/heads/$BASE:refs/remotes/origin/$BASE" 2>/dev/null || true
+            git checkout pr-head
+            BASE_SHA=$(git merge-base "origin/$BASE" HEAD)
+          else
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          fi
+          echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Run Codex review (read-only sandbox)
+        if: steps.key.outputs.present == 'true'
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ env.OPENAI_API_KEY }}
+          sandbox: read-only
+          effort: medium
+          output-file: ${{ runner.temp }}/review.md
+          prompt: |
+            You are reviewing pull request #${{ env.PR_NUMBER }} for Artery, a native download manager written in Blood v0.0.23.
+            First read AGENTS.md and treat it as the review contract.
+            Base commit: ${{ steps.refs.outputs.base }}
+            Head commit: ${{ steps.refs.outputs.head }}
+            Inspect the diff with `git diff ${{ steps.refs.outputs.base }}...${{ steps.refs.outputs.head }}` and read the changed files.
+            Do NOT edit files. Do NOT use the network.
+            Produce a concise Markdown review (max ~45 lines) with exactly these sections:
+            ## Summary
+            (2 sentences)
+            ## Findings
+            (blocking bugs: correctness, ownership/linear-value mistakes, engine concurrency/retry/cancel bugs, persistence compatibility, UI purity violations, missing tests; cite file:line. Write "None" if none.)
+            ## Suggestions
+            (non-blocking improvements; write "None" if none.)
+            ## Verdict
+            Either `APPROVE` or `REQUEST_CHANGES` on its own line.
+            Be strict on real defects and brief on style. If the change is sound, approve it.
+
+      - name: Post review comment and set state label
+        if: steps.key.outputs.present == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const num = Number(process.env.PR_NUMBER);
+            let body = '';
+            try { body = fs.readFileSync(process.env.RUNNER_TEMP + '/review.md', 'utf8').trim(); } catch (e) {}
+            if (!body) {
+              core.info('No review output produced; skipping comment.');
+              return;
+            }
+            const verdict = /^\s*REQUEST_CHANGES\s*$/im.test(body) ? 'REQUEST_CHANGES' : (/^\s*APPROVE\s*$/im.test(body) ? 'APPROVE' : 'UNKNOWN');
+            const marker = '<!-- artery-ai-review -->';
+            const header = `${marker}\n**Agent review** — verdict: **${verdict}**\n\n`;
+            const footer = `\n\n---\n_Automated review. Maintainers: comment \`/agent fix\` to let the agent address findings, \`/agent review\` to re-run, or \`/merge\` to force-merge._`;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: num, per_page: 100 });
+            const previous = comments.find((c) => (c.body || '').includes(marker));
+            const full = header + body + footer;
+            if (previous) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: previous.id, body: full });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: num, body: full });
+            }
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: num })).data;
+            const labels = new Set(pr.labels.map((l) => l.name));
+            if (verdict === 'REQUEST_CHANGES') {
+              await github.rest.issues.addLabels({ owner, repo, issue_number: num, labels: ['needs-changes'] });
+            } else if (verdict === 'APPROVE' && labels.has('needs-changes')) {
+              try { await github.rest.issues.removeLabel({ owner, repo, issue_number: num, name: 'needs-changes' }); } catch (e) {}
+            }

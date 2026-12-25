@@ -1,0 +1,65 @@
+/// Shared data contract between the download engine and the UI.
+namespace artery.model
+
+@derive(std.Json, Copy, Eq, Show) pub enum Status { Queued, Connecting, Downloading, Paused, Completed, Failed, Cancelled }
+
+@derive(std.Json) pub struct Settings {
+    pub max_active: u64 = 3
+    pub connections: u64 = 8
+    pub dir: str = ""
+    pub dark: bool = true
+    pub notify: bool = true
+}
+
+pub struct SegmentView {
+    pub start: u64
+    pub end: u64
+    pub done: u64
+    pub active: bool
+}
+
+pub struct DownloadView {
+    pub id: u64
+    pub url: str
+    pub file_name: str
+    pub host: str
+    pub path: str
+    pub total: u64
+    pub downloaded: u64
+    pub speed_bps: u64
+    pub eta_s: u64
+    pub status: Status
+    pub error: str
+    pub connections: u64
+    pub segments: Vec<SegmentView>
+    pub added_ms: u64
+    pub completed_ms: u64
+    pub resumable: bool
+}
+
+pub struct Snapshot {
+    pub downloads: Vec<DownloadView>
+    pub settings: Settings
+    pub total_speed_bps: u64
+    pub peak_speed_bps: u64
+    pub session_bytes: u64
+    pub active_count: u64
+    pub queued_count: u64
+    pub completed_count: u64
+    pub failed_count: u64
+    pub speed_history: Vec<u64>
+    pub engine_online: bool
+    pub version: u64
+}
+
+pub enum Command {
+    Add { url: str, dir: str, connections: u64, file_name: str }
+    Pause(u64)
+    Resume(u64)
+    Cancel(u64)
+    Remove(u64)
+    Retry(u64)
+    ClearCompleted
+    UpdateSettings(Settings)
+    Shutdown
+}

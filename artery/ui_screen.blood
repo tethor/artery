@@ -1,0 +1,1595 @@
+/// Artery desktop interface: sidebar navigation, KPI strip, download list, detail inspector,
+/// new-download and settings dialogs, toasts and status bar. Pure state machine + declarative draw.
+namespace artery.ui_screen
+
+@derive(Eq, Show, Copy)
+pub enum ViewFilter { All, Active, Completed, Failed }
+
+@derive(Eq, Show, Copy)
+pub enum DialogKind { None, NewDownload, Settings }
+
+pub struct Toast {
+    pub id: u64
+    pub title: str
+    pub detail: str
+    pub tone: artery.ui_theme.Tone
+    pub born_ms: u64
+}
+
+pub struct PrevStatus {
+    pub id: u64
+    pub status: artery.model.Status
+}
+
+pub enum Msg {
+    Select(u64)
+    ClearSelection
+    SetFilter(ViewFilter)
+    Search(ui.FieldChange)
+    SearchClear
+    OpenNew
+    OpenSettings
+    CloseDialog
+    NewUrl(ui.FieldChange)
+    NewName(ui.FieldChange)
+    NewDir(ui.FieldChange)
+    NewConns(u64)
+    SubmitNew
+    SetMax(u64)
+    SetConns(u64)
+    SetDir(ui.FieldChange)
+    SetTheme(bool)
+    SetNotify(bool)
+    ApplySettings
+    ToggleTheme(bool)
+    Pause(u64)
+    Resume(u64)
+    Cancel(u64)
+    Remove(u64)
+    Retry(u64)
+    ClearCompleted
+    Reveal(u64)
+    RevealSelected
+    RevealFolder
+    DismissToast(u64)
+    Tick
+    Escape
+    ToggleSelected
+    RemoveSelected
+    FocusSearch
+    Noop
+}
+
+pub struct UiState {
+    pub snap: artery.model.Snapshot
+    pub pending: Vec<artery.model.Command>
+    pub reveal_request: Option<str>
+    pub dark: bool
+    pub filter: ViewFilter
+    pub search: ui.TextField
+    pub sel: Option<u64>
+    pub dialog: DialogKind
+    pub new_url: ui.TextField
+    pub new_name: ui.TextField
+    pub new_dir: ui.TextField
+    pub new_conns: u64
+    pub set_max: u64
+    pub set_conns: u64
+    pub set_dir: ui.TextField
+    pub set_dark: bool
+    pub set_notify: bool
+    pub toasts: Vec<Toast>
+    pub next_toast: u64
+    pub now_ms: u64
+    pub hist: Vec<u64>
+    pub hist_id: u64
+    pub prev: Vec<PrevStatus>
+}
+
+const TOAST_TTL_MS: u64 = 6000u64
+const MAX_ACTIVE_OPTS: [u64; 4] = [1u64, 2u64, 3u64, 5u64]
+const CONN_OPTS: [u64; 4] = [1u64, 4u64, 8u64, 16u64]
+
+fn conn_index(c: u64) -> u64 {
+    if c <= 1u64 { return 0u64 }
+    if c <= 4u64 { return 1u64 }
+    if c <= 8u64 { return 2u64 }
+    3u64
+}
+
+fn conn_from_index(i: u64) -> u64 {
+    if i < 4u64 { CONN_OPTS[i] } else { 8u64 }
+}
+
+fn max_index(m: u64) -> u64 {
+    if m <= 1u64 { return 0u64 }
+    if m <= 2u64 { return 1u64 }
+    if m <= 3u64 { return 2u64 }
+    3u64
+}
+
+fn max_from_index(i: u64) -> u64 {
+    if i < 4u64 { MAX_ACTIVE_OPTS[i] } else { 3u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Stable element ids (also used by headless tests)
+// ---------------------------------------------------------------------------
+
+pub fn id_search() -> ui.Id {
+    ui.key("app").child("shell").child("body").child("main").child("top").child("search").child("q")
+}
+
+pub fn id_new() -> ui.Id {
+    ui.key("app").child("shell").child("body").child("main").child("top").child("new")
+}
+
+fn nav_key(f: ViewFilter) -> str {
+    match f {
+        ViewFilter.All => "nav_all"
+        ViewFilter.Active => "nav_active"
+        ViewFilter.Completed => "nav_completed"
+        ViewFilter.Failed => "nav_failed"
+    }
+}
+
+pub fn id_nav(f: ViewFilter) -> ui.Id {
+    ui.key("app").child("shell").child("body").child("side").child(nav_key(f))
+}
+
+pub fn id_settings() -> ui.Id {
+    ui.key("app").child("shell").child("body").child("side").child("lib_settings")
+}
+
+pub fn id_folder() -> ui.Id {
+    ui.key("app").child("shell").child("body").child("side").child("lib_folder")
+}
+
+pub fn id_theme_opt(label: str) -> ui.Id {
+    ui.key("app").child("shell").child("body").child("side").child("appearance").child("theme_seg").child("items").child(label)
+}
+
+pub fn id_row(id: u64) -> ui.Id {
+    ui.key("app").child("shell").child("body").child("main").child("content").child("list_card").child("list").child("row_${id}")
+}
+
+pub fn id_row_action(id: u64, action: str) -> ui.Id {
+    id_row(id).child("acts").child(action).child("action")
+}
+
+fn id_detail() -> ui.Id {
+    ui.key("app").child("shell").child("body").child("main").child("content").child("detail")
+}
+
+pub fn id_detail_close() -> ui.Id {
+    id_detail().child("dscroll").child("dhead").child("close").child("action")
+}
+
+pub fn id_detail_primary() -> ui.Id {
+    id_detail().child("actions").child("primary")
+}
+
+pub fn id_detail_secondary(name: str) -> ui.Id {
+    id_detail().child("actions").child("sec").child(name)
+}
+
+fn dlg_new_root() -> ui.Id {
+    ui.key("app").child("dlg_new")
+}
+
+pub fn id_new_url() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("f_url").child("url")
+}
+
+pub fn id_new_name() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("f_name").child("fname")
+}
+
+pub fn id_new_dir() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("f_dir").child("dir")
+}
+
+pub fn id_new_conns(label: str) -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("conns_row").child("conns").child("items").child(label)
+}
+
+pub fn id_new_start() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("foot").child("start")
+}
+
+pub fn id_new_cancel() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("foot").child("cancel")
+}
+
+fn dlg_set_root() -> ui.Id {
+    ui.key("app").child("dlg_set")
+}
+
+pub fn id_set_max(label: str) -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("row_max").child("maxseg").child("items").child(label)
+}
+
+pub fn id_set_conns(label: str) -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("row_conn").child("connseg").child("items").child(label)
+}
+
+pub fn id_set_dir() -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("f_dir").child("dir")
+}
+
+pub fn id_set_theme(label: str) -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("row_theme").child("themeseg").child("items").child(label)
+}
+
+pub fn id_set_notify() -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("row_notify").child("notify")
+}
+
+pub fn id_set_apply() -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("foot").child("apply")
+}
+
+pub fn id_set_cancel() -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("foot").child("cancel")
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+fn trim(s: str) -> str {
+    let a: u64 = 0
+    let b: u64 = s.len
+    while a < b && is_space_byte(std.text.byte(s, a)) { a += 1u64 }
+    while b > a && is_space_byte(std.text.byte(s, b - 1u64)) { b -= 1u64 }
+    s[a..b].clone()
+}
+
+fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+}
+
+fn lower_ascii(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < s.len {
+        let c = std.text.decode_char(s, at)
+        at += c.len
+        if c.c >= 65u32 && c.c <= 90u32 {
+            std.text.push_scalar(mut out, c.c + 32u32)
+        } else {
+            std.text.push_scalar(mut out, c.c)
+        }
+    }
+    out
+}
+
+fn url_valid(raw: str) -> bool {
+    let t = trim(raw)
+    let ok = if t.starts_with("https://") { t.len > 8u64 } else if t.starts_with("http://") { t.len > 7u64 } else { false }
+    if !ok { return false }
+    !std.text.contains(t, " ")
+}
+
+fn url_invalid(raw: str) -> bool {
+    raw.len > 0u64 && !url_valid(raw)
+}
+
+fn matches_query(d: artery.model.DownloadView, q: str) -> bool {
+    if q.len == 0u64 { return true }
+    if std.text.contains(lower_ascii(d.file_name), q) { return true }
+    std.text.contains(lower_ascii(d.host), q)
+}
+
+fn matches_filter(d: artery.model.DownloadView, f: ViewFilter) -> bool {
+    match f {
+        ViewFilter.All => true
+        ViewFilter.Active => is_active_status(d.status)
+        ViewFilter.Completed => d.status is .Completed
+        ViewFilter.Failed => d.status is .Failed
+    }
+}
+
+fn row_visible(s: UiState, i: u64, q: str) -> bool {
+    let d = s.snap.downloads[i]
+    matches_filter(d, s.filter) && matches_query(d, q)
+}
+
+fn visible_count(s: UiState) -> u64 {
+    let q = lower_ascii(trim(s.search.value))
+    let n: u64 = 0
+    for i in 0..s.snap.downloads.len() {
+        if row_visible(s, i, q) { n += 1u64 }
+    }
+    n
+}
+
+fn count_filter(s: UiState, f: ViewFilter) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.snap.downloads.len() {
+        if matches_filter(s.snap.downloads[i], f) { n += 1u64 }
+    }
+    n
+}
+
+fn is_active_status(st: artery.model.Status) -> bool {
+    st is .Queued | .Connecting | .Downloading | .Paused
+}
+
+fn is_running_status(st: artery.model.Status) -> bool {
+    st is .Queued | .Connecting | .Downloading
+}
+
+fn is_paused_status(st: artery.model.Status) -> bool {
+    st is .Paused
+}
+
+fn find_index(s: UiState, id: u64) -> Option<u64> {
+    for i in 0..s.snap.downloads.len() {
+        if s.snap.downloads[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn selected_index(s: UiState) -> Option<u64> {
+    if s.sel is .Some(id) { return find_index(s, id) }
+    .None
+}
+
+fn active_conns(snap: artery.model.Snapshot) -> u64 {
+    let n: u64 = 0
+    for i in 0..snap.downloads.len() {
+        if snap.downloads[i].status is .Downloading || snap.downloads[i].status is .Connecting {
+            n += snap.downloads[i].connections
+        }
+    }
+    n
+}
+
+fn active_downloads(snap: artery.model.Snapshot) -> u64 {
+    let n: u64 = 0
+    for i in 0..snap.downloads.len() {
+        if snap.downloads[i].status is .Downloading || snap.downloads[i].status is .Connecting {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn paused_count(snap: artery.model.Snapshot) -> u64 {
+    let n: u64 = 0
+    for i in 0..snap.downloads.len() {
+        if snap.downloads[i].status is .Paused { n += 1u64 }
+    }
+    n
+}
+
+fn sel_still_visible(mut s: UiState) {
+    if s.sel is .Some(id) {
+        if find_index(s, id) is .Some(ix) {
+            let q = lower_ascii(trim(s.search.value))
+            if row_visible(s, ix, q) { return }
+        }
+        s.sel = .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn initial(move snap: artery.model.Snapshot) -> UiState {
+    let dark = snap.settings.dark
+    let notify = snap.settings.notify
+    let sel: Option<u64> = if snap.downloads.len() > 0u64 { .Some(snap.downloads[0u64].id) } else { .None }
+    let hist_id: u64 = if sel is .Some(id) { id } else { 0u64 }
+    UiState {
+        snap: move snap
+        pending: []
+        reveal_request: .None
+        dark
+        filter: .All
+        search: ui.TextField {}
+        sel
+        dialog: .None
+        new_url: ui.TextField {}
+        new_name: ui.TextField {}
+        new_dir: ui.TextField {}
+        new_conns: 2u64
+        set_max: 2u64
+        set_conns: 2u64
+        set_dir: ui.TextField {}
+        set_dark: dark
+        set_notify: notify
+        toasts: []
+        next_toast: 0u64
+        now_ms: 0u64
+        hist: []
+        hist_id
+        prev: []
+    }
+}
+
+fn add_toast(mut s: UiState, move title: str, move detail: str, move tone: artery.ui_theme.Tone) {
+    s.next_toast += 1u64
+    s.toasts.push(Toast { id: s.next_toast, title: title, detail: detail, tone: tone, born_ms: s.now_ms })
+    while s.toasts.len() > 4u64 {
+        let _ = s.toasts.try_remove(0u64)
+    }
+}
+
+/// Called by the runner after `s.snap` has been replaced with a fresh snapshot.
+/// Updates clocks, queues completion/failure toasts and maintains the selected speed history.
+pub fn on_snapshot(mut s: UiState) {
+    let now = std.perf.now_ns() / 1_000_000u64
+    let next_prev: Vec<PrevStatus> = []
+    for i in 0..s.snap.downloads.len() {
+        let d = s.snap.downloads[i]
+        let old: Option<artery.model.Status> = .None
+        for j in 0..s.prev.len() {
+            if s.prev[j].id == d.id {
+                old = .Some(s.prev[j].status)
+                break
+            }
+        }
+        if old is .Some(prev) {
+            if is_active_status(prev) {
+                if d.status is .Completed {
+                    add_toast(mut s, "Download complete", d.file_name.clone(), .Ok)
+                } else if d.status is .Failed {
+                    let err = if d.error.len > 0u64 { d.error.clone() } else { "Transfer failed" }
+                    add_toast(mut s, "Download failed", "${d.file_name} — ${err}", .Danger)
+                }
+            }
+        }
+        next_prev.push(PrevStatus { id: d.id, status: d.status })
+    }
+    s.prev = move next_prev
+    s.now_ms = now
+    prune_toasts(mut s)
+    // Selected download speed history (60-sample ring).
+    if s.sel is .Some(id) {
+        if s.hist_id != id {
+            s.hist = []
+            s.hist_id = id
+        }
+        if find_index(s, id) is .Some(ix) {
+            let st = s.snap.downloads[ix].status
+            if is_active_status(st) && !(st is .Paused) {
+                s.hist.push(s.snap.downloads[ix].speed_bps)
+                while s.hist.len() > 60u64 {
+                    let _ = s.hist.try_remove(0u64)
+                }
+            }
+        } else {
+            s.sel = .None
+            s.hist = []
+            s.hist_id = 0u64
+        }
+    } else {
+        s.hist = []
+        s.hist_id = 0u64
+    }
+}
+
+fn prune_toasts(mut s: UiState) {
+    let kept: Vec<Toast> = []
+    for i in 0..s.toasts.len() {
+        let age = if s.now_ms >= s.toasts[i].born_ms { s.now_ms - s.toasts[i].born_ms } else { 0u64 }
+        if age < TOAST_TTL_MS { kept.push(s.toasts[i].clone()) }
+    }
+    s.toasts = move kept
+}
+
+pub fn take_commands(mut s: UiState) -> Vec<artery.model.Command> {
+    let out = move s.pending
+    s.pending = []
+    out
+}
+
+fn schedule_tick(mut cmds: ui.Cmds<Msg>) {
+    cmds.after(std.time.millis(450), Msg.Tick)
+}
+
+pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Select(id) => {
+            s.sel = .Some(id)
+            if s.hist_id != id {
+                s.hist = []
+                s.hist_id = id
+            }
+        }
+        .ClearSelection => s.sel = .None
+        .SetFilter(f) => {
+            s.filter = f
+            sel_still_visible(mut s)
+        }
+        .Search(change) => {
+            let _ = s.search.apply_change(change)
+            sel_still_visible(mut s)
+        }
+        .SearchClear => {
+            s.search.set("")
+            sel_still_visible(mut s)
+        }
+        .FocusSearch => {
+            if s.dialog == .None { cmds.focus(id_search()) }
+        }
+        .OpenNew => {
+            if s.dialog != .None { return }
+            s.dialog = .NewDownload
+            s.new_url.set("")
+            s.new_name.set("")
+            s.new_dir.set(s.snap.settings.dir.clone())
+            s.new_conns = conn_index(s.snap.settings.connections)
+            cmds.focus(id_new_url())
+        }
+        .OpenSettings => {
+            s.dialog = .Settings
+            s.set_max = max_index(s.snap.settings.max_active)
+            s.set_conns = conn_index(s.snap.settings.connections)
+            s.set_dir.set(s.snap.settings.dir.clone())
+            s.set_dark = s.dark
+            s.set_notify = s.snap.settings.notify
+        }
+        .CloseDialog => s.dialog = .None
+        .NewUrl(change) => {
+            let _ = s.new_url.apply_change(change)
+        }
+        .NewName(change) => {
+            let _ = s.new_name.apply_change(change)
+        }
+        .NewDir(change) => {
+            let _ = s.new_dir.apply_change(change)
+        }
+        .NewConns(i) => s.new_conns = i
+        .SubmitNew => {
+            if url_valid(s.new_url.value) {
+                let url = trim(s.new_url.value)
+                let name = trim(s.new_name.value)
+                let dir = trim(s.new_dir.value)
+                let final_dir = if dir.len > 0u64 { dir } else { s.snap.settings.dir.clone() }
+                let detail = if name.len > 0u64 { name.clone() } else { url.clone() }
+                s.pending.push(artery.model.Command.Add {
+                    url: url
+                    dir: final_dir
+                    connections: conn_from_index(s.new_conns)
+                    file_name: name
+                })
+                s.dialog = .None
+                add_toast(mut s, "Added to queue", detail, .Ok)
+                schedule_tick(mut cmds)
+            }
+        }
+        .SetMax(i) => s.set_max = i
+        .SetConns(i) => s.set_conns = i
+        .SetDir(change) => {
+            let _ = s.set_dir.apply_change(change)
+        }
+        .SetTheme(light) => s.set_dark = !light
+        .SetNotify(on) => s.set_notify = on
+        .ApplySettings => {
+            let dir = trim(s.set_dir.value)
+            let final_dir = if dir.len > 0u64 { dir } else { s.snap.settings.dir.clone() }
+            let settings = artery.model.Settings {
+                max_active: max_from_index(s.set_max)
+                connections: conn_from_index(s.set_conns)
+                dir: final_dir
+                dark: s.set_dark
+                notify: s.set_notify
+            }
+            s.pending.push(artery.model.Command.UpdateSettings(settings))
+            s.dark = s.set_dark
+            s.dialog = .None
+            add_toast(mut s, "Settings saved", "Preferences updated", .Ok)
+            schedule_tick(mut cmds)
+        }
+        .ToggleTheme(light) => {
+            s.dark = !light
+            let settings = artery.model.Settings {
+                max_active: s.snap.settings.max_active
+                connections: s.snap.settings.connections
+                dir: s.snap.settings.dir.clone()
+                dark: s.dark
+                notify: s.snap.settings.notify
+            }
+            s.pending.push(artery.model.Command.UpdateSettings(settings))
+        }
+        .Pause(id) => s.pending.push(artery.model.Command.Pause(id))
+        .Resume(id) => s.pending.push(artery.model.Command.Resume(id))
+        .Cancel(id) => s.pending.push(artery.model.Command.Cancel(id))
+        .Remove(id) => {
+            s.pending.push(artery.model.Command.Remove(id))
+            if s.sel == .Some(id) { s.sel = .None }
+        }
+        .Retry(id) => s.pending.push(artery.model.Command.Retry(id))
+        .ClearCompleted => s.pending.push(artery.model.Command.ClearCompleted)
+        .Reveal(id) => {
+            if find_index(s, id) is .Some(ix) {
+                let path = s.snap.downloads[ix].path.clone()
+                if path.len > 0u64 {
+                    s.reveal_request = .Some(path)
+                } else if s.snap.settings.dir.len > 0u64 {
+                    s.reveal_request = .Some(s.snap.settings.dir.clone())
+                }
+            }
+        }
+        .RevealSelected => {
+            if s.sel is .Some(id) {
+                if find_index(s, id) is .Some(ix) {
+                    let path = s.snap.downloads[ix].path.clone()
+                    if path.len > 0u64 {
+                        s.reveal_request = .Some(path)
+                    } else if s.snap.settings.dir.len > 0u64 {
+                        s.reveal_request = .Some(s.snap.settings.dir.clone())
+                    }
+                }
+            }
+        }
+        .RevealFolder => {
+            if s.snap.settings.dir.len > 0u64 {
+                s.reveal_request = .Some(s.snap.settings.dir.clone())
+            }
+        }
+        .DismissToast(id) => {
+            let kept: Vec<Toast> = []
+            for i in 0..s.toasts.len() {
+                if s.toasts[i].id != id { kept.push(s.toasts[i].clone()) }
+            }
+            s.toasts = move kept
+        }
+        .Tick => {
+            s.now_ms += 500u64
+            prune_toasts(mut s)
+            if s.toasts.len() > 0u64 { schedule_tick(mut cmds) }
+        }
+        .Escape => {
+            if s.dialog != .None {
+                s.dialog = .None
+            } else if s.sel != .None {
+                s.sel = .None
+            } else if s.search.value.len > 0u64 {
+                s.search.set("")
+                sel_still_visible(mut s)
+            }
+        }
+        .ToggleSelected => {
+            if s.dialog != .None { return }
+            if s.sel is .Some(id) {
+                if find_index(s, id) is .Some(ix) {
+                    let st = s.snap.downloads[ix].status
+                    if st is .Paused {
+                        s.pending.push(artery.model.Command.Resume(id))
+                    } else if is_running_status(st) {
+                        s.pending.push(artery.model.Command.Pause(id))
+                    }
+                }
+            }
+        }
+        .RemoveSelected => {
+            if s.dialog != .None { return }
+            if s.sel is .Some(id) {
+                s.pending.push(artery.model.Command.Remove(id))
+                s.sel = .None
+            }
+        }
+        .Noop => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draw
+// ---------------------------------------------------------------------------
+
+pub fn draw(s: UiState, mut v: ui.View<Msg>) {
+    let p = artery.ui_theme.palette(s.dark)
+    let root_st = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("app", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, Msg.OpenNew)
+        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, Msg.FocusSearch)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Escape)
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.ToggleSelected)
+        v.key(ui.KeyIn.Delete, ui.Mods {}, Msg.RemoveSelected)
+        v.col("shell", ui.Box.fill()) { mut v =>
+            v.row("body", ui.Box.fill()) { mut v =>
+                draw_sidebar(s, mut v)
+                artery.ui_theme.vline(mut v, "vsep", p.border)
+                draw_main(s, mut v)
+            }
+            draw_status(s, mut v)
+        }
+        if s.dialog is .NewDownload { draw_new_dialog(s, mut v) }
+        if s.dialog is .Settings { draw_settings_dialog(s, mut v) }
+        draw_toasts(s, mut v)
+    }
+}
+
+fn draw_sidebar(s: UiState, mut v: ui.View<Msg>) {
+    let p = artery.ui_theme.palette(s.dark)
+    let side_st = v.style(ui.Style { bg: .Some(p.sidebar) })
+    v.col("side", ui.Box {
+        w: .Fixed { pt: 220.0 }
+        h: .Fill
+        style: side_st
+        pad: ui.Insets { left: 12.0, top: 16.0, right: 12.0, bottom: 12.0 }
+        gap: 3.0
+    }) { mut v =>
+        // Brand
+        v.row("brand", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.stack("logo", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                let plate_st = v.style(ui.Style { bg: .Some(p.accent), radius: 9.0 })
+                v.rect("plate", ui.Box { w: .Fill, h: .Fill, style: plate_st })
+                v.col("mark", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    artery.ui_theme.icon(mut v, "pulse", .Activity, 19.0, ui.Color.from_rgb(0xffffffu32, 1.0))
+                }
+            }
+            v.col("name", ui.Box { w: .Hug, h: .Hug, gap: 0.0 }, |mut v| {
+                artery.ui_theme.text(mut v, "artery", "Artery", 16.0, ui.FACE_SEMIBOLD, p.text)
+                artery.ui_theme.text(mut v, "tag", "Download manager", 10.4, ui.FACE_REGULAR, p.subtle)
+            })
+        }
+        v.spacer("gap0", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
+        nav_item(s, .All, "All downloads", .Inbox, count_filter(s, .All), p, mut v)
+        nav_item(s, .Active, "Active", .Activity, count_filter(s, .Active), p, mut v)
+        nav_item(s, .Completed, "Completed", .CheckCircle, count_filter(s, .Completed), p, mut v)
+        nav_item(s, .Failed, "Failed", .Alert, count_filter(s, .Failed), p, mut v)
+        v.spacer("gap1", .Fixed { pt: 1.0 }, .Fixed { pt: 12.0 })
+        v.row("lib_label", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 24.0 }
+            align: .Center
+            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
+        }) { mut v =>
+            artery.ui_theme.text_spaced(mut v, "t", "LIBRARY", 10.0, ui.FACE_SEMIBOLD, p.subtle, 0.9)
+        }
+        lib_item("lib_folder", "Downloads folder", .Folder, p, Msg.RevealFolder, mut v)
+        lib_item("lib_settings", "Settings", .Sliders, p, Msg.OpenSettings, mut v)
+        v.spacer("grow", .Fixed { pt: 1.0 }, .Fill)
+        v.col("appearance", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            artery.ui_theme.text(mut v, "lbl", "Appearance", 11.3, ui.FACE_MEDIUM, p.muted)
+            artery.ui_theme.segmented(mut v, "theme_seg", ["Dark", "Light"], if s.dark { 0u64 } else { 1u64 }, 196.0, 30.0, p, |i| Msg.ToggleTheme(i == 1u64))
+        })
+        v.spacer("gap2", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+        let eng_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 9.0
+            pad: ui.Insets.xy(10.0, 8.0)
+        })
+        v.row("engine", ui.Box { style: eng_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            artery.ui_theme.dot(mut v, "d", 7.0, if s.snap.engine_online { p.ok } else { p.danger })
+            artery.ui_theme.text(mut v, "t", if s.snap.engine_online { "Engine online" } else { "Engine offline" }, 12.0, ui.FACE_MEDIUM, p.text)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            artery.ui_theme.text_tab(mut v, "v", "v0.1", 11.0, ui.FACE_REGULAR, p.subtle)
+        })
+    }
+}
+
+fn nav_item(s: UiState, f: ViewFilter, label: str, glyph: artery.ui_theme.Icon, count: u64, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
+    let active = s.filter == f
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.surface2 } else { ui.Color.clear() })
+        hover_bg: .Some(p.surface2)
+        pressed_bg: .Some(p.elevated)
+        border_w: 1.0
+        border: .Some(if active { p.border } else { ui.Color.clear() })
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.row(nav_key(f), ui.Box { style: st, w: .Fill, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }, |mut v| {
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+        v.on_click(Msg.SetFilter(f))
+        artery.ui_theme.icon(mut v, "ic", glyph, 15.5, if active { p.text } else { p.muted })
+        artery.ui_theme.text(mut v, "lbl", label, 13.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if active { p.text } else { p.muted })
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        artery.ui_theme.text_tab(mut v, "count", "${count}", 11.5, ui.FACE_MEDIUM, if active { p.muted } else { p.subtle })
+    })
+}
+
+fn lib_item(key: str, label: str, glyph: artery.ui_theme.Icon, p: artery.ui_theme.Palette, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.surface2)
+        pressed_bg: .Some(p.elevated)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }, |mut v| {
+        v.describe(0u8, label)
+        v.on_click(move msg)
+        artery.ui_theme.icon(mut v, "ic", glyph, 15.5, p.muted)
+        artery.ui_theme.text(mut v, "lbl", label, 13.0, ui.FACE_REGULAR, p.muted)
+    })
+}
+
+fn draw_main(s: UiState, mut v: ui.View<Msg>) {
+    let p = artery.ui_theme.palette(s.dark)
+    let main_st = v.style(ui.Style { bg: .Some(p.bg) })
+    v.col("main", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: main_st
+        pad: ui.Insets { left: 18.0, top: 14.0, right: 18.0, bottom: 14.0 }
+        gap: 14.0
+    }) { mut v =>
+        draw_top(s, p, mut v)
+        draw_kpis(s, p, mut v)
+        v.row("content", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            draw_list(s, p, mut v)
+            if selected_index(s) is .Some(ix) {
+                let d = s.snap.downloads[ix]
+                draw_detail(s, d, p, mut v)
+            }
+        }
+    }
+}
+
+fn view_title(f: ViewFilter) -> str {
+    match f {
+        ViewFilter.All => "All downloads"
+        ViewFilter.Active => "Active"
+        ViewFilter.Completed => "Completed"
+        ViewFilter.Failed => "Failed"
+    }
+}
+
+fn draw_top(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
+    let q = trim(s.search.value)
+    let shown = visible_count(s)
+    let total = s.snap.downloads.len()
+    let title = view_title(s.filter)
+    let sub: str = if q.len > 0u64 {
+        "${shown} of ${total} items match “${q}”"
+    } else {
+        match s.filter {
+            ViewFilter.All => if total == 1u64 { "1 item · ${s.snap.active_count} active" } else { "${total} items · ${s.snap.active_count} active" }
+            ViewFilter.Active => if shown == 1u64 { "1 download in progress" } else { "${shown} downloads in progress" }
+            ViewFilter.Completed => if shown == 1u64 { "1 file downloaded" } else { "${shown} files downloaded" }
+            ViewFilter.Failed => if shown == 1u64 { "1 download needs attention" } else { "${shown} downloads need attention" }
+        }
+    }
+    v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 10.0, align: .Center }) { mut v =>
+        v.col("heading", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            artery.ui_theme.text(mut v, "title", title, 19.0, ui.FACE_SEMIBOLD, p.text)
+            artery.ui_theme.text_line(mut v, "sub", sub, 12.0, ui.FACE_REGULAR, p.muted, .Fill)
+        })
+        // Search
+        v.stack("search", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fixed { pt: 34.0 } }) { mut v =>
+            let sid = ui.key("app").child("shell").child("body").child("main").child("top").child("search").child("q")
+            let sst = v.style(ui.Style {
+                bg: .Some(p.bg)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: 8.0
+                pad: ui.Insets { left: 31.0, top: 8.0, right: 10.0, bottom: 8.0 }
+                color: .Some(p.text)
+                font: ui.Font.sized(12.8, ui.FACE_REGULAR)
+                focus_for: sid
+            })
+            v.text_field("q", "Search downloads…", s.search, ui.FieldSpec { style: sst, w: .Fill, h: .Fixed { pt: 34.0 } }, |move c| Msg.Search(move c))
+            v.row("sicon", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                artery.ui_theme.icon(mut v, "ic", .Search, 14.0, p.subtle)
+            }
+        }
+        // Global speed pill
+        let running = active_downloads(s.snap)
+        let conns = active_conns(s.snap)
+        let pill_txt: str = if s.snap.total_speed_bps > 0u64 {
+            "${artery.ui_theme.fmt_speed(s.snap.total_speed_bps)} · ${conns} conns"
+        } else if running > 0u64 {
+            "Connecting…"
+        } else {
+            "Idle · 0 conns"
+        }
+        let pill_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 0.0)
+        })
+        v.row("speed_pill", ui.Box { style: pill_st, w: .Hug, h: .Fixed { pt: 34.0 }, gap: 7.0, align: .Center }, |mut v| {
+            artery.ui_theme.icon(mut v, "ic", .Activity, 14.0, if s.snap.total_speed_bps > 0u64 { p.accent_text } else { p.subtle })
+            artery.ui_theme.text_tab(mut v, "t", pill_txt, 12.0, ui.FACE_MEDIUM, if s.snap.total_speed_bps > 0u64 { p.text } else { p.muted })
+        })
+        artery.ui_theme.button_icon(mut v, "new", "New Download", .Plus, .Primary, .Md, p, false, Msg.OpenNew)
+    }
+}
+
+fn kpi_card<M>(mut v: ui.View<M>, key: str, label: str, num: str, unit: str, sub: str, p: artery.ui_theme.Palette, spark: Option<Vec<u64>>) {
+    let st = v.style(artery.ui_theme.card_style(p, 12.0))
+    v.col(key, ui.Box { style: st, w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), gap: 6.0 }, |mut v| {
+        artery.ui_theme.text_spaced(mut v, "lbl", label, 10.6, ui.FACE_SEMIBOLD, p.subtle, 0.7)
+        v.row("mid", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End, justify: .SpaceBetween }, |mut v| {
+            v.col("vals", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                v.row("vrow", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Baseline }, |mut v| {
+                    artery.ui_theme.text_tab(mut v, "num", num, 25.0, ui.FACE_SEMIBOLD, p.text)
+                    artery.ui_theme.text_tab(mut v, "unit", unit, 12.5, ui.FACE_MEDIUM, p.subtle)
+                })
+                artery.ui_theme.text_line(mut v, "sub", sub, 11.8, ui.FACE_REGULAR, p.muted, .Fill)
+            })
+            if spark is .Some(hist) {
+                sparkline(mut v, "spark", hist, 78.0, 36.0, p)
+            }
+        })
+    })
+}
+
+fn draw_kpis(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
+    let snap = s.snap
+    let (spd_num, spd_unit) = artery.ui_theme.speed_parts(snap.total_speed_bps)
+    let (sess_num, sess_unit) = artery.ui_theme.bytes_parts(snap.session_bytes)
+    let (peak_num, peak_unit) = artery.ui_theme.speed_parts(snap.peak_speed_bps)
+    let conns = active_conns(snap)
+    let spd_sub: str = if conns > 0u64 { "${conns} active conns" } else if snap.queued_count > 0u64 { "${snap.queued_count} queued" } else { "No active transfers" }
+    let act_sub: str = if snap.queued_count > 0u64 { "${snap.queued_count} queued · ${paused_count(snap)} paused" } else if paused_count(snap) > 0u64 { "${paused_count(snap)} paused" } else { "No queue" }
+    let sess_sub: str = if snap.failed_count > 0u64 { "${snap.completed_count} done · ${snap.failed_count} failed" } else if snap.completed_count == 1u64 { "1 file completed" } else { "${snap.completed_count} files completed" }
+    v.row("kpis", ui.Box { w: .Fill, h: .Fixed { pt: 110.0 }, gap: 12.0 }) { mut v =>
+        kpi_card(mut v, "kpi_speed", "TOTAL SPEED", spd_num, spd_unit, spd_sub, p, .Some(snap.speed_history.clone()))
+        kpi_card(mut v, "kpi_active", "ACTIVE", "${snap.active_count}", "/ ${snap.settings.max_active}", act_sub, p, .None)
+        kpi_card(mut v, "kpi_session", "SESSION DATA", sess_num, sess_unit, sess_sub, p, .None)
+        kpi_card(mut v, "kpi_peak", "PEAK SPEED", peak_num, peak_unit, "This session", p, .None)
+    }
+}
+
+fn sparkline<M>(mut v: ui.View<M>, key: str, hist: Vec<u64>, w: f32, h: f32, p: artery.ui_theme.Palette) {
+    let accent = p.accent
+    let grid = p.border
+    v.canvas(key, ui.Size { w: w, h: h }) { mut c, _ =>
+        let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: grid, caps: 0u32 }
+        c.line(ui.canvas.Pt.new(0.0, h - 0.5), ui.canvas.Pt.new(w, h - 0.5), grid_st)
+        c.line(ui.canvas.Pt.new(0.0, h * 0.52), ui.canvas.Pt.new(w, h * 0.52), grid_st)
+        let n = hist.len()
+        if n >= 2u64 {
+            let maxv: u64 = 1u64
+            for i in 0..n {
+                if hist[i] > maxv { maxv = hist[i] }
+            }
+            let pad_y = 3.0
+            let plot_h = h - pad_y * 2.0
+            let pts: Vec<ui.canvas.Pt> = []
+            for i in 0..n {
+                let x = (i.to_f32() / (n - 1u64).to_f32()) * w
+                let y = h - pad_y - (hist[i].to_f32() / maxv.to_f32()) * plot_h
+                pts.push(ui.canvas.Pt.new(x, y))
+            }
+            let fill = accent.with_alpha(if p.dark { 0.16 } else { 0.12 })
+            for i in 0..(n - 1u64) {
+                let a = pts[i]
+                let b = pts[i + 1u64]
+                c.tri_solid(a, b, ui.canvas.Pt.new(b.x, h), fill, 0u32)
+                c.tri_solid(a, ui.canvas.Pt.new(a.x, h), ui.canvas.Pt.new(b.x, h), fill, 0u32)
+            }
+            let ln = ui.canvas.StrokeStyle { width: 1.7, ink: accent, caps: ui.CAP_ROUND }
+            for i in 0..(n - 1u64) { c.line(pts[i], pts[i + 1u64], ln) }
+            let last = pts[n - 1u64]
+            let dot_st = ui.canvas.StrokeStyle { width: 5.0, ink: accent, caps: ui.CAP_ROUND }
+            c.line(last, ui.canvas.Pt.new(last.x, last.y + 0.15), dot_st)
+        } else {
+            let ln = ui.canvas.StrokeStyle { width: 1.4, ink: p.subtle.with_alpha(0.4), caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(0.0, h * 0.62), ui.canvas.Pt.new(w, h * 0.62), ln)
+        }
+    }
+    v.decorative()
+}
+
+// ---------------------------------------------------------------------------
+// Download list
+// ---------------------------------------------------------------------------
+
+fn draw_list(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        clip_children: true
+    })
+    v.col("list_card", ui.Box { style: card_st, w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+        if visible_count(s) == 0u64 {
+            draw_empty(s, p, mut v)
+        } else {
+            let q = lower_ascii(trim(s.search.value))
+            v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                for i in 0..s.snap.downloads.len() {
+                    if row_visible(s, i, q) {
+                        let d = s.snap.downloads[i]
+                        draw_row(s, d, s.sel == .Some(d.id), p, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn status_label(st: artery.model.Status) -> str {
+    match st {
+        .Queued => "Queued"
+        .Connecting => "Connecting"
+        .Downloading => "Downloading"
+        .Paused => "Paused"
+        .Completed => "Completed"
+        .Failed => "Failed"
+        .Cancelled => "Cancelled"
+    }
+}
+
+fn status_tone(st: artery.model.Status) -> artery.ui_theme.Tone {
+    match st {
+        .Queued => .Neutral
+        .Connecting => .Info
+        .Downloading => .Accent
+        .Paused => .Warn
+        .Completed => .Ok
+        .Failed => .Danger
+        .Cancelled => .Neutral
+    }
+}
+
+fn status_fill(p: artery.ui_theme.Palette, st: artery.model.Status) -> ui.Color {
+    match st {
+        .Queued => p.subtle
+        .Connecting => p.info
+        .Downloading => p.accent
+        .Paused => p.warn
+        .Completed => p.ok
+        .Failed => p.danger
+        .Cancelled => p.faint
+    }
+}
+
+fn ratio_of(d: artery.model.DownloadView) -> f32 {
+    if d.total > 0u64 { return ui.clamp01(d.downloaded.to_f32() / d.total.to_f32()) }
+    if d.status is .Completed { return 1.0 }
+    0.0
+}
+
+fn meta_line(d: artery.model.DownloadView) -> str {
+    let host = if d.host.len > 0u64 { d.host.clone() } else { "unknown host" }
+    let size = if d.total > 0u64 { artery.ui_theme.fmt_bytes(d.total) } else { "Unknown size" }
+    let c = d.connections
+    let conns = if c == 1u64 { "1 conn" } else { "${c} conns" }
+    "${host} · ${size} · ${conns}"
+}
+
+fn row_status_line(d: artery.model.DownloadView) -> str {
+    match d.status {
+        .Downloading => {
+            if d.speed_bps > 0u64 {
+                let eta = artery.ui_theme.fmt_eta(d.eta_s)
+                if eta.len > 0u64 { "${artery.ui_theme.fmt_speed(d.speed_bps)} · ${eta}" } else { artery.ui_theme.fmt_speed(d.speed_bps) }
+            } else {
+                "Starting…"
+            }
+        }
+        .Connecting => "Connecting…"
+        .Queued => "Waiting in queue"
+        .Paused => "Resume to continue"
+        .Completed => "${artery.ui_theme.fmt_bytes(if d.total > 0u64 { d.total } else { d.downloaded })} saved"
+        .Failed => if d.error.len > 0u64 { d.error.clone() } else { "Transfer failed" }
+        .Cancelled => "Cancelled"
+    }
+}
+
+fn draw_row(s: UiState, d: artery.model.DownloadView, selected: bool, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(if selected { p.elevated } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { p.elevated } else { p.surface2 })
+        pressed_bg: .Some(p.elevated)
+        border_w: 1.0
+        border: .Some(if selected { p.accent.with_alpha(0.55) } else { ui.Color.clear() })
+        hover_border: .Some(if selected { p.accent.with_alpha(0.72) } else { p.border })
+        radius: 10.0
+        pad: ui.Insets.xy(10.0, 10.0)
+    })
+    let st = d.status
+    let ratio = ratio_of(d)
+    let pct = artery.ui_theme.fmt_pct(d.downloaded, d.total)
+    let fill_col = status_fill(p, st)
+    let line = row_status_line(d)
+    let line_col = if st is .Failed { p.danger_text } else { p.muted }
+    let icon_ink = if selected { p.text } else { p.muted }
+    v.row("row_${d.id}", ui.Box { style: row_st, w: .Fill, h: .Fixed { pt: 82.0 }, gap: 10.0, align: .Center }, |mut v| {
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, d.file_name)
+        v.on_click(Msg.Select(d.id))
+        artery.ui_theme.file_tile(mut v, "tile", d.file_name, 36.0, p)
+        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            artery.ui_theme.text_line(mut v, "name", d.file_name, 13.4, ui.FACE_MEDIUM, p.text, .Fill)
+            artery.ui_theme.text_line(mut v, "meta", meta_line(d), 11.8, ui.FACE_REGULAR, p.muted, .Fill)
+        })
+        v.col("right", ui.Box { w: .Fixed { pt: 132.0 }, h: .Hug, gap: 6.0 }, |mut v| {
+            v.row("rtop", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                artery.ui_theme.badge(mut v, "badge", status_label(st), status_tone(st), p, false)
+                artery.ui_theme.text_tab(mut v, "pct", pct, 11.4, ui.FACE_MEDIUM, if st is .Completed { p.ok_text } else if st is .Failed { p.danger_text } else { p.muted })
+            })
+            artery.ui_theme.progress(mut v, "bar", ratio, .Fill, 6.0, p.track, fill_col)
+            artery.ui_theme.text_line_tab(mut v, "line", line, 11.4, ui.FACE_REGULAR, line_col, .Fill)
+        })
+        v.row("acts", ui.Box { w: .Fixed { pt: 78.0 }, h: .Hug, gap: 2.0, align: .Center, justify: .End }, |mut v| {
+            if st is .Paused {
+                artery.ui_theme.icon_button(mut v, "act_resume", "Resume", .Play, 24.0, 13.0, icon_ink, p, Msg.Resume(d.id))
+            } else if is_running_status(st) {
+                artery.ui_theme.icon_button(mut v, "act_pause", "Pause", .Pause, 24.0, 13.0, icon_ink, p, Msg.Pause(d.id))
+            } else if st is .Failed || st is .Cancelled {
+                artery.ui_theme.icon_button(mut v, "act_retry", "Retry", .Refresh, 24.0, 13.0, icon_ink, p, Msg.Retry(d.id))
+            } else if st is .Completed {
+                artery.ui_theme.icon_button(mut v, "act_reveal", "Reveal in folder", .Folder, 24.0, 13.0, icon_ink, p, Msg.Reveal(d.id))
+            }
+            if is_active_status(st) {
+                artery.ui_theme.icon_button(mut v, "act_cancel", "Cancel", .Close, 24.0, 13.0, icon_ink, p, Msg.Cancel(d.id))
+            }
+            artery.ui_theme.icon_button(mut v, "act_remove", "Remove", .Trash, 24.0, 13.0, icon_ink, p, Msg.Remove(d.id))
+        })
+    })
+}
+
+fn draw_empty(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
+    let q = trim(s.search.value)
+    let title: str = ""
+    let detail: str = ""
+    let action_label: str = ""
+    let glyph: artery.ui_theme.Icon = .Inbox
+    let action: Msg = Msg.Noop
+    if q.len > 0u64 {
+        title = "No matching downloads"
+        detail = "Nothing matches “${q}”. Try a different file name or host."
+        action_label = "Clear search"
+        glyph = .Search
+        action = Msg.SearchClear
+    } else if s.filter is .Active {
+        title = "No active downloads"
+        detail = "Start a new download or resume a paused transfer to see live progress here."
+        action_label = "New download"
+        glyph = .Plus
+        action = Msg.OpenNew
+    } else if s.filter is .Completed {
+        title = "Nothing completed yet"
+        detail = "Finished downloads land here with their final size and transfer time."
+        action_label = "Browse all downloads"
+        glyph = .CheckCircle
+        action = Msg.SetFilter(ViewFilter.All)
+    } else if s.filter is .Failed {
+        title = "No failed downloads"
+        detail = "Any transfer that errors out will show up here so you can retry it."
+        action_label = "Browse all downloads"
+        glyph = .CheckCircle
+        action = Msg.SetFilter(ViewFilter.All)
+    } else {
+        title = "No downloads yet"
+        detail = "Click New Download or press Ctrl+N to get started."
+        action_label = "New download"
+        glyph = .Plus
+        action = Msg.OpenNew
+    }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.stack("empty_card", ui.Box { w: .Fixed { pt: 380.0 }, h: .Fixed { pt: 250.0 } }) { mut v =>
+            v.canvas("frame", ui.Size { w: 380.0, h: 250.0 }) { mut c, _ =>
+                artery.ui_theme.dashed_frame(mut c, 380.0, 250.0, 14.0, p.border_strong)
+            }
+            v.decorative()
+            v.col("content", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                gap: 10.0
+                pad: ui.Insets.all(24.0)
+            }) { mut v =>
+                let ic_st = v.style(ui.Style {
+                    bg: .Some(p.surface2)
+                    border_w: 1.0
+                    border: .Some(p.border)
+                    corners: .Circle
+                })
+                v.col("icbox", ui.Box { style: ic_st, w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    artery.ui_theme.icon(mut v, "ic", glyph, 22.0, p.muted)
+                }
+                artery.ui_theme.text(mut v, "t", title, 15.0, ui.FACE_SEMIBOLD, p.text)
+                let d_st = v.style(ui.Style { font: ui.Font.aligned(12.4, ui.FACE_REGULAR, .Center), color: .Some(p.muted) })
+                v.text_box("d", detail, .Fixed { pt: 300.0 }, .Hug, d_st)
+                v.spacer("g", .Fixed { pt: 1.0 }, .Fixed { pt: 2.0 })
+                artery.ui_theme.button_icon(mut v, "empty_act", action_label, glyph, .Primary, .Md, p, false, action)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Detail panel
+// ---------------------------------------------------------------------------
+
+fn meta_row<M>(mut v: ui.View<M>, key: str, label: str, value: str, p: artery.ui_theme.Palette) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }, |mut v| {
+        artery.ui_theme.text_line(mut v, "l", label, 11.8, ui.FACE_REGULAR, p.subtle, .Fixed { pt: 76.0 })
+        artery.ui_theme.text_line(mut v, "v", value, 12.0, ui.FACE_REGULAR, p.text, .Fill)
+    })
+}
+
+fn meta_pair<M>(mut v: ui.View<M>, key: str, l1: str, v1: str, l2: str, v2: str, p: artery.ui_theme.Palette) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+        v.row("a", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start }, |mut v| {
+            artery.ui_theme.text_line(mut v, "l", l1, 11.8, ui.FACE_REGULAR, p.subtle, .Hug)
+            artery.ui_theme.text_line(mut v, "v", v1, 12.0, ui.FACE_REGULAR, p.text, .Fill)
+        })
+        v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start }, |mut v| {
+            artery.ui_theme.text_line(mut v, "l", l2, 11.8, ui.FACE_REGULAR, p.subtle, .Hug)
+            artery.ui_theme.text_line(mut v, "v", v2, 12.0, ui.FACE_REGULAR, p.text, .Fill)
+        })
+    })
+}
+
+fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        clip_children: true
+    })
+    let st = d.status
+    let ratio = ratio_of(d)
+    let pct = artery.ui_theme.fmt_pct(d.downloaded, d.total)
+    let fill_col = status_fill(p, st)
+    let running = is_running_status(st)
+    let completed = st is .Completed
+    let failed = st is .Failed || st is .Cancelled
+    v.col("detail", ui.Box { style: card_st, w: .Fixed { pt: 320.0 }, h: .Fill }) { mut v =>
+        v.scroll("dscroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 6.0 }, gap: 10.0 }) { mut v =>
+            v.row("dhead", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                artery.ui_theme.file_tile(mut v, "tile", d.file_name, 36.0, p)
+                artery.ui_theme.badge(mut v, "badge", status_label(st), status_tone(st), p, true)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                artery.ui_theme.icon_button(mut v, "close", "Close details", .Close, 26.0, 14.0, p.muted, p, Msg.ClearSelection)
+            })
+            v.col("titlebox", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                artery.ui_theme.text_w(mut v, "name", d.file_name, 15.0, ui.FACE_SEMIBOLD, p.text, .Fill)
+                let host = if d.host.len > 0u64 { d.host.clone() } else { "unknown host" }
+                let conns = if d.connections == 1u64 { "1 connection" } else { "${d.connections} connections" }
+                artery.ui_theme.text(mut v, "host", "${host} · ${conns}", 12.0, ui.FACE_REGULAR, p.muted)
+            })
+            // Big progress
+            v.col("prog", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                v.row("prow", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Baseline }, |mut v| {
+                    artery.ui_theme.text_tab(mut v, "pct", pct, 28.0, ui.FACE_SEMIBOLD, p.text)
+                    let of: str = if d.total > 0u64 { "of ${artery.ui_theme.fmt_bytes(d.total)}" } else { "size unknown" }
+                    artery.ui_theme.text(mut v, "of", of, 12.0, ui.FACE_REGULAR, p.muted)
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    if d.speed_bps > 0u64 && running {
+                        artery.ui_theme.text_tab(mut v, "spd", artery.ui_theme.fmt_speed(d.speed_bps), 12.0, ui.FACE_MEDIUM, p.accent_text)
+                    }
+                })
+                artery.ui_theme.progress(mut v, "bar", ratio, .Fill, 8.0, p.track, fill_col)
+                let state_line: str = if running {
+                    let eta = artery.ui_theme.fmt_eta(d.eta_s)
+                    if st is .Queued { "Waiting for a free slot".clone() } else if st is .Connecting { "Negotiating connections…".clone() } else if eta.len > 0u64 { "${status_label(st)} · ${eta}" } else { status_label(st).clone() }
+                } else if st is .Paused {
+                    "Paused — resume to continue".clone()
+                } else if completed {
+                    "${artery.ui_theme.fmt_bytes(d.downloaded)} saved · ${artery.ui_theme.fmt_relative(s.now_ms, d.completed_ms)}".clone()
+                } else if failed {
+                    if d.error.len > 0u64 { d.error.clone() } else { "Transfer failed".clone() }
+                } else {
+                    "Cancelled".clone()
+                }
+                artery.ui_theme.text(mut v, "state", state_line, 12.0, ui.FACE_REGULAR, if st is .Failed { p.danger_text } else { p.muted })
+            })
+            // Speed chart
+            v.col("chartbox", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                v.row("chead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    artery.ui_theme.text_spaced(mut v, "l", "TRANSFER SPEED", 10.2, ui.FACE_SEMIBOLD, p.subtle, 0.7)
+                    artery.ui_theme.text_tab(mut v, "r", artery.ui_theme.fmt_speed(d.speed_bps), 11.2, ui.FACE_MEDIUM, if running { p.accent_text } else { p.muted })
+                })
+                sparkline(mut v, "chart", s.hist.clone(), 288.0, 48.0, p)
+            })
+            // Connections
+            let segs = d.segments.clone()
+            let active_segs: u64 = 0u64
+            for i in 0..segs.len() {
+                if segs[i].active { active_segs += 1u64 }
+            }
+            v.col("conns_sec", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                v.row("ch", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    artery.ui_theme.text_spaced(mut v, "l", "CONNECTIONS", 10.2, ui.FACE_SEMIBOLD, p.subtle, 0.7)
+                    artery.ui_theme.text_tab(mut v, "r", "${active_segs} of ${segs.len()} active", 11.2, ui.FACE_REGULAR, p.muted)
+                })
+                if segs.len() == 0u64 {
+                    artery.ui_theme.text(mut v, "none", "Segment details appear once the transfer starts.", 12.0, ui.FACE_REGULAR, p.subtle)
+                } else {
+                    for i in 0..segs.len() {
+                        let seg = segs[i]
+                        let seg_total = if seg.end > seg.start { seg.end - seg.start } else { 0u64 }
+                        let seg_ratio = if seg_total > 0u64 { ui.clamp01(seg.done.to_f32() / seg_total.to_f32()) } else { 1.0 }
+                        let seg_col = if seg.active { p.accent } else if seg_ratio >= 1.0 { p.ok } else { p.subtle }
+                        let seg_pct = "${(seg_ratio * 100.0).to_u64()}%"
+                        v.row("seg${i}", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, gap: 8.0, align: .Center }, |mut v| {
+                            artery.ui_theme.dot(mut v, "dot", 6.0, if seg.active { p.accent } else if seg_ratio >= 1.0 { p.ok } else { p.faint })
+                            artery.ui_theme.text_tab_w(mut v, "lbl", "conn ${i + 1u64}", 11.4, ui.FACE_MEDIUM, p.muted, .Fixed { pt: 46.0 })
+                            artery.ui_theme.progress(mut v, "bar", seg_ratio, .Fill, 5.0, p.track, seg_col)
+                            artery.ui_theme.text_tab_w(mut v, "p", seg_pct, 11.0, ui.FACE_REGULAR, p.subtle, .Fixed { pt: 32.0 })
+                        })
+                    }
+                }
+            })
+            artery.ui_theme.hline(mut v, "d1", p.border)
+            // Metadata
+            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                meta_row(mut v, "m_url", "URL", d.url, p)
+                meta_row(mut v, "m_path", "Saved to", d.path, p)
+                meta_pair(mut v, "m_pair1", "Size", if d.total > 0u64 { artery.ui_theme.fmt_bytes(d.total) } else { "Unknown" }, "Added", artery.ui_theme.fmt_relative(s.now_ms, d.added_ms), p)
+                meta_pair(mut v, "m_pair2", "Connections", "${d.connections}", "Resumable", if d.resumable { "Yes" } else { "No" }, p)
+            })
+        }
+        artery.ui_theme.hline(mut v, "dfoot", p.border)
+        // Actions pinned below the scrolling detail body so the primary action is always visible.
+        v.col("actions", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0
+            pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 14.0 }
+        }) { mut v =>
+            if completed {
+                artery.ui_theme.button_wide(mut v, "primary", "Reveal in folder", .Folder, .Primary, .Md, p, false, Msg.Reveal(d.id))
+            } else if failed {
+                artery.ui_theme.button_wide(mut v, "primary", "Retry download", .Refresh, .Primary, .Md, p, false, Msg.Retry(d.id))
+            } else if st is .Paused {
+                artery.ui_theme.button_wide(mut v, "primary", "Resume download", .Play, .Primary, .Md, p, false, Msg.Resume(d.id))
+            } else {
+                artery.ui_theme.button_wide(mut v, "primary", "Pause download", .Pause, .Primary, .Md, p, false, Msg.Pause(d.id))
+            }
+            v.row("sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Sm, p, !(running || st is .Paused), Msg.Cancel(d.id))
+                if completed {
+                    v.spacer("sg", .Fill, .Fixed { pt: 1.0 })
+                } else {
+                    artery.ui_theme.button(mut v, "reveal", "Reveal", .Secondary, .Sm, p, false, Msg.Reveal(d.id))
+                }
+                artery.ui_theme.button(mut v, "remove", "Remove", .Danger, .Sm, p, false, Msg.Remove(d.id))
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs
+// ---------------------------------------------------------------------------
+
+fn field_label<M>(mut v: ui.View<M>, label: str, p: artery.ui_theme.Palette) {
+    artery.ui_theme.text(mut v, "lbl", label, 12.4, ui.FACE_MEDIUM, p.text)
+}
+
+fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
+    let p = artery.ui_theme.palette(s.dark)
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(p.scrim) })
+    v.stack("dlg_new", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: back_st })
+        v.on_click(Msg.CloseDialog)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: false
+                bg: .Some(p.elevated)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: 14.0
+                shadow_blur: 48.0
+                shadow_dy: 16.0
+                shadow_alpha: if p.dark { 0.55 } else { 0.22 }
+            })
+            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 480.0 }, h: .Hug, pad: ui.Insets.all(24.0), gap: 14.0 }) { mut v =>
+                v.describe_dialog()
+                v.on_click(Msg.Noop)
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseDialog)
+                v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+                    v.col("ht", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "title", "New download", 18.0, ui.FACE_SEMIBOLD, p.text)
+                        artery.ui_theme.text(mut v, "sub", "Paste a direct link. Artery splits the file across parallel connections.", 12.2, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.icon_button(mut v, "x", "Close dialog", .Close, 28.0, 15.0, p.muted, p, Msg.CloseDialog)
+                })
+                // URL
+                v.col("f_url", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    field_label(mut v, "URL", p)
+                    artery.ui_theme.input(mut v, "url", "https://example.com/file.zip", s.new_url, p, |move c| Msg.NewUrl(move c))
+                    v.row("hint", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 5.0, align: .Center }, |mut v| {
+                        if url_invalid(s.new_url.value) {
+                            artery.ui_theme.icon(mut v, "ic", .Alert, 12.5, p.danger_text)
+                            artery.ui_theme.text(mut v, "t", "Enter a full URL starting with http:// or https://", 11.5, ui.FACE_MEDIUM, p.danger_text)
+                        } else if url_valid(s.new_url.value) {
+                            artery.ui_theme.icon(mut v, "ic", .CheckCircle, 12.5, p.ok_text)
+                            artery.ui_theme.text(mut v, "t", "Link looks good — ready to download", 11.5, ui.FACE_REGULAR, p.ok_text)
+                        } else {
+                            artery.ui_theme.text(mut v, "t", "Must start with http:// or https://", 11.5, ui.FACE_REGULAR, p.subtle)
+                        }
+                    })
+                })
+                // File name
+                v.col("f_name", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    field_label(mut v, "File name (optional)", p)
+                    artery.ui_theme.input(mut v, "fname", "Leave blank to use the name from the URL", s.new_name, p, |move c| Msg.NewName(move c))
+                })
+                // Destination
+                v.col("f_dir", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    field_label(mut v, "Destination folder", p)
+                    artery.ui_theme.input(mut v, "dir", "Folder path", s.new_dir, p, |move c| Msg.NewDir(move c))
+                })
+                // Connections
+                v.row("conns_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Connections", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Parallel segments per download", 11.5, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.segmented(mut v, "conns", ["1", "4", "8", "16"], s.new_conns, 196.0, 32.0, p, |i| Msg.NewConns(i))
+                })
+                artery.ui_theme.hline(mut v, "div", p.border)
+                v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                    artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, false, Msg.CloseDialog)
+                    artery.ui_theme.button_icon(mut v, "start", "Start download", .Download, .Primary, .Md, p, !url_valid(s.new_url.value), Msg.SubmitNew)
+                })
+            }
+        }
+    }
+}
+
+fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
+    let p = artery.ui_theme.palette(s.dark)
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(p.scrim) })
+    v.stack("dlg_set", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: back_st })
+        v.on_click(Msg.CloseDialog)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: false
+                bg: .Some(p.elevated)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: 14.0
+                shadow_blur: 48.0
+                shadow_dy: 16.0
+                shadow_alpha: if p.dark { 0.55 } else { 0.22 }
+            })
+            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 500.0 }, h: .Hug, pad: ui.Insets.all(24.0), gap: 14.0 }) { mut v =>
+                v.describe_dialog()
+                v.on_click(Msg.Noop)
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseDialog)
+                v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+                    v.col("ht", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "title", "Settings", 18.0, ui.FACE_SEMIBOLD, p.text)
+                        artery.ui_theme.text(mut v, "sub", "Control concurrency, storage and appearance.", 12.2, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.icon_button(mut v, "x", "Close dialog", .Close, 28.0, 15.0, p.muted, p, Msg.CloseDialog)
+                })
+                v.row("row_max", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Max active downloads", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Transfers allowed to run at once", 11.5, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.segmented(mut v, "maxseg", ["1", "2", "3", "5"], s.set_max, 196.0, 32.0, p, |i| Msg.SetMax(i))
+                })
+                v.row("row_conn", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Default connections", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Parallel segments for new downloads", 11.5, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.segmented(mut v, "connseg", ["1", "4", "8", "16"], s.set_conns, 196.0, 32.0, p, |i| Msg.SetConns(i))
+                })
+                v.col("f_dir", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    field_label(mut v, "Download folder", p)
+                    artery.ui_theme.input(mut v, "dir", "Folder path", s.set_dir, p, |move c| Msg.SetDir(move c))
+                })
+                v.row("row_theme", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Theme", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Appearance of the Artery window", 11.5, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.segmented(mut v, "themeseg", ["Dark", "Light"], if s.set_dark { 0u64 } else { 1u64 }, 196.0, 32.0, p, |i| Msg.SetTheme(i == 1u64))
+                })
+                v.row("row_notify", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Desktop notifications", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Toast when a download finishes or fails", 11.5, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.switch(mut v, "notify", s.set_notify, p, Msg.SetNotify(!s.set_notify))
+                })
+                artery.ui_theme.hline(mut v, "div", p.border)
+                v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                    artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, false, Msg.CloseDialog)
+                    artery.ui_theme.button(mut v, "apply", "Apply", .Primary, .Md, p, false, Msg.ApplySettings)
+                })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toasts & status bar
+// ---------------------------------------------------------------------------
+
+fn toast_glyph(tone: artery.ui_theme.Tone) -> artery.ui_theme.Icon {
+    match tone {
+        .Ok => .CheckCircle
+        .Danger => .Alert
+        .Warn => .Alert
+        .Info => .Download
+        .Accent => .Download
+        .Neutral => .Download
+    }
+}
+
+fn toast_card(mut v: ui.View<Msg>, t: Toast, p: artery.ui_theme.Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.elevated)
+        border_w: 1.0
+        border: .Some(p.border_strong)
+        radius: 11.0
+        pad: ui.Insets.xy(12.0, 10.0)
+        shadow_blur: 28.0
+        shadow_dy: 10.0
+        shadow_alpha: if p.dark { 0.5 } else { 0.16 }
+    })
+    let c = artery.ui_theme.tone_color(p, t.tone)
+    let base = artery.ui_theme.tone_base(p, t.tone)
+    let ic_st = v.style(ui.Style { bg: .Some(base.with_alpha(0.16)), corners: .Circle })
+    let detail = t.detail
+    v.row("toast_${t.id}", ui.Box { style: st, w: .Fixed { pt: 340.0 }, h: .Hug, gap: 10.0, align: .Start }, |mut v| {
+        v.col("icbox", ui.Box { style: ic_st, w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            artery.ui_theme.icon(mut v, "ic", toast_glyph(t.tone), 14.0, c)
+        }
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            artery.ui_theme.text_line(mut v, "title", t.title, 12.8, ui.FACE_MEDIUM, p.text, .Fill)
+            artery.ui_theme.text_line(mut v, "detail", detail, 11.8, ui.FACE_REGULAR, p.muted, .Fill)
+        })
+        artery.ui_theme.icon_button(mut v, "x", "Dismiss notification", .Close, 22.0, 12.0, p.subtle, p, Msg.DismissToast(t.id))
+    })
+}
+
+fn draw_toasts(s: UiState, mut v: ui.View<Msg>) {
+    if s.toasts.len() == 0u64 { return }
+    let p = artery.ui_theme.palette(s.dark)
+    let ov_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toasts", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: ov_st
+        align: .End
+        justify: .End
+        pad: ui.Insets.all(16.0)
+    }) { mut v =>
+        v.col("tstack", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .End }, |mut v| {
+            for i in 0..s.toasts.len() {
+                let t = s.toasts[i].clone()
+                toast_card(mut v, t, p)
+            }
+        })
+    }
+}
+
+fn draw_status(s: UiState, mut v: ui.View<Msg>) {
+    let p = artery.ui_theme.palette(s.dark)
+    let bg_st = v.style(ui.Style { bg: .Some(p.sidebar) })
+    v.col("status", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: bg_st }) { mut v =>
+        artery.ui_theme.hline(mut v, "line", p.border)
+        v.row("row", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(14.0, 0.0), gap: 8.0, align: .Center }, |mut v| {
+            artery.ui_theme.dot(mut v, "d", 6.0, if s.snap.engine_online { p.ok } else { p.danger })
+            artery.ui_theme.text(mut v, "eng", if s.snap.engine_online { "Engine online" } else { "Engine offline" }, 11.3, ui.FACE_MEDIUM, p.muted)
+            artery.ui_theme.text(mut v, "sep1", "·", 11.3, ui.FACE_REGULAR, p.faint)
+            artery.ui_theme.text_tab(mut v, "conns", "${active_conns(s.snap)} connections", 11.3, ui.FACE_REGULAR, p.subtle)
+            artery.ui_theme.text(mut v, "sep2", "·", 11.3, ui.FACE_REGULAR, p.faint)
+            artery.ui_theme.text_tab(mut v, "spd", artery.ui_theme.fmt_speed(s.snap.total_speed_bps), 11.3, ui.FACE_REGULAR, p.subtle)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            artery.ui_theme.text_tab(mut v, "count", "${s.snap.downloads.len()} downloads", 11.3, ui.FACE_REGULAR, p.subtle)
+            artery.ui_theme.text(mut v, "sep3", "·", 11.3, ui.FACE_REGULAR, p.faint)
+            artery.ui_theme.text(mut v, "ver", "Artery 0.1 · Blood", 11.3, ui.FACE_REGULAR, p.subtle)
+        })
+    }
+}

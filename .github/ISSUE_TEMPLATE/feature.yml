@@ -1,0 +1,56 @@
+name: Feature request
+description: Propose an improvement for the engine, UI, benchmarks or tooling.
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Great ideas are welcome. Check `CONTRIBUTING.md` → "Where to help" and `AGENTS.md` first;
+        if you want to implement it yourself, mention it — the autopilot will help scope and review the PR.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What is hard or missing today? Who benefits?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should it behave? Include UI sketches or command examples if useful.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Engine
+        - UI
+        - Persistence
+        - Benchmarks
+        - Platform (Linux/macOS)
+        - Packaging / release
+        - Docs
+        - CI / agent automation
+    validations:
+      required: true
+  - type: dropdown
+    id: size
+    attributes:
+      label: Estimated size
+      options:
+        - Small (good first issue)
+        - Medium
+        - Large / needs design
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to implement this (with or without an AI coding agent)
+          required: false

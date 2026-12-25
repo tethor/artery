@@ -1,0 +1,57 @@
+/// Artery entry point: boots the download engine on a worker task, then runs the desktop UI.
+namespace artery
+
+fn default_download_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("USERPROFILE") {
+        .Some(p) => "${p}\\Downloads\\Artery",
+        .None => "C:\\Artery".clone(),
+    }
+}
+
+fn state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(p) => "${p}\\Artery",
+        .None => "C:\\Artery".clone(),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks } {
+        let dir = default_download_dir()
+        let sdir = state_dir()
+        let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
+        let _ = std.sys.Fs.make_dir_all(sdir) catch { _ => () }
+        let state_path = "${sdir}\\state.json"
+        let settings = artery.model.Settings { max_active: 3u64, connections: 8u64, dir: dir.clone(), dark: true, notify: true }
+        let snap = std.sync.Shared.new_mutex(artery.model.Snapshot {
+            downloads: [],
+            settings: settings.clone(),
+            total_speed_bps: 0u64,
+            peak_speed_bps: 0u64,
+            session_bytes: 0u64,
+            active_count: 0u64,
+            queued_count: 0u64,
+            completed_count: 0u64,
+            failed_count: 0u64,
+            speed_history: [],
+            engine_online: true,
+            version: 0u64,
+        })
+        let cmds = std.sync.Shared.new_mutex(Vec.new<artery.model.Command>())
+        let code = 0u8
+        scope {
+            let eng = fork {
+                artery.engine.engine_main(cmds, snap, settings.clone(), state_path.clone())
+            }
+            // Give the engine a moment to load persisted state and publish its first snapshot.
+            let _ = std.tasks.sleep(std.time.millis(150)) catch { _ => () }
+            let initial = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> artery.model.Snapshot { s.clone() })
+            code = artery.ui.run(cmds, snap, move initial)
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(artery.model.Command.Shutdown) })
+            eng.join_ok()
+        }
+        std.sync.Shared.release_mutex(move cmds)
+        std.sync.Shared.release_mutex(move snap)
+        code
+    }
+}

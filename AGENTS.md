@@ -1,0 +1,158 @@
+# AGENTS.md — working on Artery with a coding agent
+
+This file is the contract for **any** coding agent (Codex, OpenCode, Copilot, Cursor, Gemini CLI, or
+a human driving one) that opens a PR against this repository. The PR Autopilot workflows read the
+same rules when reviewing.
+
+## What this project is
+
+Artery is a native, multi-connection download manager (IDM-class) written 100% in
+[Blood](https://github.com/anomalyco/blood) `v0.0.23` with Blood's own retained UI toolkit (`pkg/ui` +
+`ui.kit`). One process: a worker-pool engine plus a 60 fps-capable D3D12 desktop UI.
+
+```
+artery/
+  model.blood        Shared contract: Status, Settings, DownloadView, SegmentView, Snapshot, Command
+  engine.blood       Download engine: probe, segment planner, workers, retries, persistence, metrics
+  engine_tests.blood Pure unit tests for engine helpers (no network, no fs)
+  ui_theme.blood     Design tokens (dark/light palettes), canvas icons, styled primitives, formatters
+  ui_screen.blood    Pure UI state machine: UiState, Msg, draw, update, on_snapshot, take_commands
+  ui_tests.blood     Headless interaction tests (ui.Scene + FakeShell)
+  ui_preview.blood   Preview entry points with rich demo data (headless PNG renders)
+  ui.blood           Runner wiring: pumps ui.app.Runner, bridges Snapshot/Command, explorer reveal
+  main.blood         Entry point: boots engine on a worker task, then runs the UI
+  bench.blood        Engine CLI: benchmark + pause/resume/restart verification (prints BLAKE3)
+  smoke.blood        Headless end-to-end: UI state machine -> Command.Add -> engine -> toasts
+package.blood        Blood package manifest (deps: ui, ui.app, http, http.tls)
+package.lock         Verified dependency lock (commit changes when deps change)
+```
+
+Rules of the architecture:
+
+1. **`model.blood` is the shared contract.** Change it only with a matching update in both the
+   engine and the UI; bump nothing else.
+2. **`ui_screen.blood` is pure.** No `needs`, no filesystem, no network, no shared memory. It
+   emits `artery.model.Command` and renders `artery.model.Snapshot`.
+3. **`engine.blood` owns all I/O.** Network, files, persistence, clocks. It never imports UI code.
+4. **`ui_theme.blood` owns visual tokens.** Do not hard-code colors/sizes in `ui_screen.blood`.
+5. `ui.blood` is the only place that talks to both sides.
+
+## Toolchain & commands
+
+Blood `v0.0.23` + LLVM clang are required. On a dev machine:
+
+```powershell
+$env:PATH = "D:\Downloader\.toolchain\llvm\clang\bin;D:\Downloader\.toolchain\blood\bin;$env:PATH"
+$env:BLOOD_CC = "D:\Downloader\.toolchain\llvm\clang\bin\clang.exe"
+```
+
+On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runner's clang
+(`BLOOD_CC`). Always run these before opening a PR:
+
+```powershell
+blood pkg lock                              # only if package.blood changed
+blood check artery/main.blood               # whole-program type/ownership check
+blood test artery/engine_tests.blood        # 11 pure tests, < 10 s
+blood test artery/ui_tests.blood            # 10 headless UI interaction tests, < 10 s
+blood build artery.main -o artery.exe       # release build (must succeed)
+.\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
+```
+
+Optional live checks (need internet; not part of CI):
+
+```powershell
+blood build artery.bench.main -o bench.exe
+.\bench.exe https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.11.tar.xz 16
+.\bench.exe <url> 8 .bench-out pause 2500     # pause/resume; prints BLAKE3
+.\bench.exe <url> 8 .bench-out restart 2500   # pause -> engine restart -> resume
+blood build artery.smoke.main -o smoke.exe
+.\smoke.exe https://proof.ovh.net/files/10Mb.dat 4
+```
+
+Visual iteration on the UI:
+
+```powershell
+blood build artery.ui_preview.main -o preview.exe
+.\preview.exe --headless-render preview.png --frames 8
+```
+
+Then **look at the PNG** (agents with image input: read the file) and fix clipping, contrast,
+alignment or overflow before claiming the UI is done.
+
+## Blood v0.0.23 survival notes (things that cost us time)
+
+- No `let mut`: locals are mutable; parameters are read borrows unless `mut`/`move`.
+- No `as` casts: `x.to_u64()`, `x.to_f64()`, `x.to_i64()`.
+- `str` concatenation: `"${a}b$c"` or `std.text.push(mut s, x)`; `+` does not work on strings.
+- Slices `s[a..b]` are views: `.clone()` before storing/returning them.
+- `std.text.find` / `rfind` **fail** with `NotFound` (they do not return `Result`):
+  `let i = std.text.find(s, "x") catch { _ => s.len() }`.
+- Fallible calls: `expr catch { e => fallback }`, `try expr` (turns into `Result`), `match try expr { .Ok(v) => ..., .Err(e) => ... }`, or `?` inside a `fails { E }` function. A `catch` arm
+  must produce the success type; use `match try ...` when you need `return`/`break`.
+- `match` on enum variants uses leading dots: `.Some(v)`, `.Ok(x)`, `.Downloading`.
+- Namespaces are fully qualified: `artery.model.Snapshot`, never `model.Snapshot`.
+- Linear values (`Task`, `Shared`, `Mutex`, `Channel`, `Sink`, `HttpStream`, `CancelSource`, `Fd`)
+  must be consumed on every path: `.join()`, `Shared.release_*`, `Channel.into_vec`, `Sink.release`,
+  `HttpStream.close`, `Fs.close_quiet`.
+- `fork { ... }` must be inside a `scope { ... }` block, and its `Task` must be joined/cancelled
+  before that scope exits. Inside a fork, get handles with `core.share()` / `done_sink.share()` on
+  captured bindings — never move a linear outer local into the fork.
+- `Vec` of linear values: `Vec.new_linear<T>()`, `push_linear`, `pop_linear`, and consume the vec
+  with `drain_with { move t => ... }`.
+- Arithmetic traps on overflow (checked): use `.wrapping_mul()` / `.wrapping_add()` for hashes.
+- `@derive(std.Json)` requires every nested field type to also implement `Json`; there is no skip
+  attribute, so runtime-only fields are still serialized (reset them on load).
+- `std.text.show(x)` renders enum/struct values for debug output.
+- `ui.kit` widgets are optional: the UI uses `artery.ui_theme` primitives over `ui.View` directly
+  (`v.col`, `v.row`, `v.stack`, `v.style`, `v.canvas`, `v.text_box`, `v.on_click`, `v.key`, ...).
+- UI dialogs use `overlay: true, blocks_input: false` with a click-absorbing backdrop because
+  `blocks_input: true` overlays did not show in headless D3D12 captures.
+- `ui.desktop` fails to link on MSVC targets (`__asm__` in `desktop_win.c`); do not re-add it.
+  "Reveal in folder" uses `explorer.exe /select,<path>` through `std.sys.Process`.
+- `HttpStream` does not follow redirects and does not decompress: send `Accept-Encoding: identity`
+  and resolve `Location` yourself (`http.parse_url` + `http.resolve_location`).
+
+## Engineering rules
+
+- **Correctness first, then speed.** Every behavior change needs a test in `engine_tests.blood`
+  (pure) or `ui_tests.blood` (headless interaction). Live network tests belong in `bench`/`smoke`,
+  not in `blood test`.
+- **No new dependencies** unless the PR explains why the standard library / `pkg/http` / `pkg/ui`
+  cannot do it. Never commit `.toolchain/`, binaries, or build caches.
+- **Keep the binary small** (currently ~3.4 MB): prefer std over new FFI.
+- **No unsafe**, no blocking I/O on the UI thread, no file/network access inside `ui_screen.blood`.
+- **Persistence is a public contract**: `state.json` must stay backward compatible — add fields with
+  defaults, never rename/remove existing ones.
+- **UI changes**: update the affected preview in `ui_preview.blood`, re-render the PNGs referenced by
+  the README (`preview*.png`), and keep both dark and light themes working.
+- **Engine changes**: keep `plan_segments` pure and tested; keep retries bounded; never hold the core
+  mutex across I/O.
+- Commit messages: Conventional Commits (`feat(engine): ...`, `fix(ui): ...`, `docs: ...`). One
+  logical change per PR.
+
+## PR automation (what happens to your PR)
+
+- **Triage** (`pr-autopilot.yml`): labels `size/*` and `area/*` (engine, ui, docs, ci), welcomes
+  first-time contributors, and marks owner PRs with `automerge`.
+- **AI review** (`pr-autopilot.yml`): when the `OPENAI_API_KEY` repository secret is configured, an
+  agent reviews the diff in a read-only sandbox and posts a review comment with concrete findings.
+- **Commands** (`agent-commands.yml`) — comment on a PR as a maintainer/collaborator:
+  - `/agent review` — review the current diff against `AGENTS.md`.
+  - `/agent explain` — explain what the PR changes and any risks.
+  - `/agent tests` — run the test suite and report failures with suggested fixes.
+  - `/agent fix` — let the agent edit the PR branch to fix review findings (pushes a commit).
+  - any other `/agent <instruction>` — custom read-only task; output is posted as a comment.
+- **Auto-merge** (`automerge.yml`): when CI is green and the PR is authored by the maintainer (or
+  labeled `automerge`), has no `needs-changes` / `do-not-merge` label, and is not a draft, it is
+  squash-merged and the branch deleted. A maintainer `/merge` comment forces the same path.
+- **Release** (`release.yml`): pushing a `v*` tag builds `artery.exe` on Windows and publishes a
+  GitHub release with the binary and its SHA-256.
+
+## Definition of done for a PR
+
+- [ ] `blood check artery/main.blood` passes.
+- [ ] `blood test artery/engine_tests.blood` and `blood test artery/ui_tests.blood` pass.
+- [ ] `blood build artery.main -o artery.exe` succeeds and `--headless-render` produces a PNG.
+- [ ] New behavior is covered by a test (pure or headless), or the PR explains why it cannot be.
+- [ ] `README.md` / `AGENTS.md` updated when user-visible behavior, commands, or contracts change.
+- [ ] No binaries, `.toolchain/`, secrets, or unrelated formatting churn in the diff.

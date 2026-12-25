@@ -1,0 +1,200 @@
+/// Artery engine CLI: drives the real engine without the UI, for benchmarks and
+/// pause/resume/persistence verification.
+///
+/// Usage: bench.exe <url> [connections] [out_dir] [mode] [pause_ms]
+///   mode: plain (default) | pause | restart
+namespace artery.bench
+
+fn fmt_mb_s(bps: u64) -> str {
+    let mb10 = bps / 104_857
+    let whole = mb10 / 10
+    let frac = mb10 % 10
+    "$whole.$frac MB/s"
+}
+
+fn file_hash(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return "read-failed".clone() }
+    let h = std.hash.Blake3.new()
+    h.update(bytes)
+    let digest = h.finish()
+    let out = ""
+    for i in 0..32u64 {
+        let b = digest[i]
+        let hi = b / 16u8
+        let lo = b % 16u8
+        std.text.push_byte(mut out, if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        std.text.push_byte(mut out, if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    out
+}
+
+fn new_snapshot(settings: artery.model.Settings) -> artery.model.Snapshot {
+    artery.model.Snapshot {
+        downloads: [],
+        settings: settings.clone(),
+        total_speed_bps: 0u64,
+        peak_speed_bps: 0u64,
+        session_bytes: 0u64,
+        active_count: 0u64,
+        queued_count: 0u64,
+        completed_count: 0u64,
+        failed_count: 0u64,
+        speed_history: [],
+        engine_online: true,
+        version: 0u64,
+    }
+}
+
+fn get_snap(snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>) -> artery.model.Snapshot {
+    std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> artery.model.Snapshot { s.clone() })
+}
+
+fn send_cmd(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, move c: artery.model.Command) {
+    std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move c) })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: bench <url> [connections] [out_dir] [plain|pause|restart] [pause_ms]")
+            return 2u8
+        }
+        let url = args[0].clone()
+        let conns: u64 = if args.len() > 1 { std.text.parse_u64(args[1]) catch { _ => 8 } } else { 8u64 }
+        let out_dir = if args.len() > 2 { args[2].clone() } else { "D:\\Downloader\\.bench-out" }
+        let mode = if args.len() > 3 { args[3].clone() } else { "plain".clone() }
+        let pause_ms: u64 = if args.len() > 4 { std.text.parse_u64(args[4]) catch { _ => 1500 } } else { 1500u64 }
+        let _ = std.sys.Fs.make_dir_all(out_dir) catch { _ => () }
+        let state_path = "${out_dir}\\state.json"
+        let _ = std.sys.Fs.remove(state_path) catch { _ => () }
+        let settings = artery.model.Settings { max_active: 3u64, connections: conns, dir: out_dir.clone(), dark: true, notify: false }
+        let snap = std.sync.Shared.new_mutex(new_snapshot(settings.clone()))
+        let cmds = std.sync.Shared.new_mutex(Vec.new<artery.model.Command>())
+        let code = 0u8
+        let t0 = std.perf.now_ns()
+        scope {
+            let eng = fork {
+                artery.engine.engine_main(cmds, snap, settings.clone(), state_path.clone())
+            }
+            let _ = std.tasks.sleep(std.time.millis(120)) catch { _ => () }
+            send_cmd(cmds, artery.model.Command.Add { url: url.clone(), dir: out_dir.clone(), connections: conns, file_name: "" })
+            let reached_dl = false
+            let paused = false
+            let paused_bytes: u64 = 0u64
+            let last_print: u64 = 0u64
+            let done = false
+            let status_done = false
+            let restart_mode = mode == "restart"
+            while !done {
+                let _ = std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+                let s = get_snap(snap)
+                if s.downloads.len() == 0u64 { continue }
+                let d = s.downloads[0u64]
+                let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                if elapsed_ms - last_print >= 1000u64 {
+                    last_print = elapsed_ms
+                    let pct = if d.total > 0u64 { d.downloaded * 100u64 / d.total } else { 0u64 }
+                    std.sys.Stdio.eprintln("[${elapsed_ms} ms] ${pct}% ${d.downloaded}/${d.total} ${fmt_mb_s(d.speed_bps)} ${std.text.show(d.status)}")
+                }
+                if d.status is .Downloading { reached_dl = true }
+                if !paused && (mode == "pause" || restart_mode) && reached_dl && elapsed_ms >= pause_ms {
+                    send_cmd(cmds, artery.model.Command.Pause(d.id))
+                    paused = true
+                }
+                if paused && d.status is .Paused && !status_done {
+                    paused_bytes = d.downloaded
+                    status_done = true
+                    std.sys.Stdio.eprintln("PAUSED at ${paused_bytes}/${d.total} bytes (${elapsed_ms} ms)")
+                    if restart_mode {
+                        done = true
+                        std.sys.Stdio.eprintln("RESTARTING engine to verify persistence")
+                    } else {
+                        let _ = std.tasks.sleep(std.time.millis(250)) catch { _ => () }
+                        send_cmd(cmds, artery.model.Command.Resume(d.id))
+                    }
+                }
+                if d.status is .Completed || d.status is .Failed || d.status is .Cancelled {
+                    done = true
+                    let elapsed2 = (std.perf.now_ns() - t0) / 1_000_000u64
+                    let secs = if elapsed2 > 0u64 { elapsed2.to_f64() / 1000.0 } else { 0.001 }
+                    let avg = (d.downloaded.to_f64() / secs).to_u64()
+                    std.sys.Stdio.eprintln("status=${std.text.show(d.status)} bytes=${d.downloaded} total=${d.total} elapsed_ms=$elapsed2 avg=${fmt_mb_s(avg)} peak=${fmt_mb_s(s.peak_speed_bps)} segs=${d.segments.len()} conns=${d.connections} name=${d.file_name}")
+                    if d.error.len() > 0u64 { std.sys.Stdio.eprintln("error: ${d.error}") }
+                    if !(d.status is .Completed) { code = 1u8 }
+                }
+            }
+            if restart_mode {
+                send_cmd(cmds, artery.model.Command.Shutdown)
+                eng.join_ok()
+                // Second engine boot: loads persisted state.
+                let snap2 = std.sync.Shared.new_mutex(new_snapshot(settings.clone()))
+                let cmds2 = std.sync.Shared.new_mutex(Vec.new<artery.model.Command>())
+                let t1 = std.perf.now_ns()
+                scope {
+                    let eng2 = fork {
+                        artery.engine.engine_main(cmds2, snap2, settings.clone(), state_path.clone())
+                    }
+                    let _ = std.tasks.sleep(std.time.millis(400)) catch { _ => () }
+                    let s2 = get_snap(snap2)
+                    if s2.downloads.len() == 0u64 {
+                        std.sys.Stdio.eprintln("RESTART FAILED: no persisted job")
+                        code = 1u8
+                    } else {
+                        let d2 = s2.downloads[0u64]
+                        std.sys.Stdio.eprintln("RESTORED job ${d2.id} status=${std.text.show(d2.status)} bytes=${d2.downloaded}/${d2.total} segs=${d2.segments.len()}")
+                        if d2.downloaded != paused_bytes {
+                            std.sys.Stdio.eprintln("RESTART WARNING: persisted bytes ${d2.downloaded} != paused bytes ${paused_bytes}")
+                        }
+                        send_cmd(cmds2, artery.model.Command.Resume(d2.id))
+                        let finished = false
+                        let last2: u64 = 0u64
+                        while !finished {
+                            let _ = std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+                            let s3 = get_snap(snap2)
+                            if s3.downloads.len() == 0u64 { continue }
+                            let d3 = s3.downloads[0u64]
+                            let el = (std.perf.now_ns() - t1) / 1_000_000u64
+                            if el - last2 >= 1000u64 {
+                                last2 = el
+                                let pct = if d3.total > 0u64 { d3.downloaded * 100u64 / d3.total } else { 0u64 }
+                                std.sys.Stdio.eprintln("[resume ${el} ms] ${pct}% ${d3.downloaded}/${d3.total} ${fmt_mb_s(d3.speed_bps)} ${std.text.show(d3.status)}")
+                            }
+                            if d3.status is .Completed || d3.status is .Failed || d3.status is .Cancelled {
+                                finished = true
+                                let total_elapsed = (std.perf.now_ns() - t0) / 1_000_000u64
+                                std.sys.Stdio.eprintln("RESUMED status=${std.text.show(d3.status)} bytes=${d3.downloaded}/${d3.total} total_elapsed_ms=$total_elapsed path=${d3.path}")
+                                if d3.status is .Completed {
+                                    let h = file_hash(d3.path)
+                                    std.sys.Stdio.eprintln("blake3=${h}")
+                                } else {
+                                    code = 1u8
+                                }
+                            }
+                        }
+                    }
+                    send_cmd(cmds2, artery.model.Command.Shutdown)
+                    eng2.join_ok()
+                }
+                std.sync.Shared.release_mutex(move cmds2)
+                std.sync.Shared.release_mutex(move snap2)
+            } else {
+                if code == 0u8 {
+                    let s_fin = get_snap(snap)
+                    if s_fin.downloads.len() > 0u64 {
+                        let d = s_fin.downloads[0u64]
+                        if d.status is .Completed {
+                            let h = file_hash(d.path)
+                            std.sys.Stdio.eprintln("blake3=${h}")
+                        }
+                    }
+                }
+                send_cmd(cmds, artery.model.Command.Shutdown)
+                eng.join_ok()
+            }
+        }
+        std.sync.Shared.release_mutex(move cmds)
+        std.sync.Shared.release_mutex(move snap)
+        code
+    }
+}

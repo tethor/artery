@@ -1,0 +1,69 @@
+name: Bug report
+description: Something in Artery (engine, UI, build, benchmarks) does not behave as expected.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please fill in the details below so it can be reproduced quickly.
+        If you are an AI agent, read `AGENTS.md` first and include the exact commands you ran.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior, including the exact error text or a screenshot.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: URL (if relevant), connections setting, commands, clicks, or a minimal `.blood` snippet.
+      placeholder: |
+        1. Start artery.exe
+        2. New Download → https://… with 8 connections
+        3. Pause after 2 s, Resume
+        4. Observed: …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Artery version / commit
+      placeholder: "0.1.0 (or commit sha)"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "Windows 11 x64, Blood 0.0.23, LLVM clang 20"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Engine (downloads, retries, resume, persistence)
+        - UI (layout, dialogs, shortcuts, themes)
+        - Build / CI / toolchain
+        - Benchmarks
+        - Docs
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, state.json snippet, or `bench.exe` output
+      description: For engine bugs, `bench.exe <url> 8 .bench-out` output and the relevant part of `state.json` help a lot.
+      render: text
+    validations:
+      required: false

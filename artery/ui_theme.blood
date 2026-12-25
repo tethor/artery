@@ -1,0 +1,936 @@
+/// Artery design system: zinc surfaces, restrained crimson accent, custom canvas icons,
+/// and reusable styled primitives for the download manager UI.
+namespace artery.ui_theme
+
+/// One complete color scheme. Dark is the default; light mirrors the same roles.
+pub struct Palette {
+    pub dark: bool
+    pub bg: ui.Color
+    pub sidebar: ui.Color
+    pub surface: ui.Color
+    pub surface2: ui.Color
+    pub elevated: ui.Color
+    pub border: ui.Color
+    pub border_strong: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub subtle: ui.Color
+    pub faint: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_text: ui.Color
+    pub ok: ui.Color
+    pub ok_text: ui.Color
+    pub warn: ui.Color
+    pub warn_text: ui.Color
+    pub danger: ui.Color
+    pub danger_text: ui.Color
+    pub info: ui.Color
+    pub info_text: ui.Color
+    pub track: ui.Color
+    pub scrim: ui.Color
+    pub shadow: ui.Color
+    pub ring: ui.Color
+}
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            dark: true
+            bg: ui.Color.from_rgb(0x0b0b0du32, 1.0)
+            sidebar: ui.Color.from_rgb(0x0e0e11u32, 1.0)
+            surface: ui.Color.from_rgb(0x131316u32, 1.0)
+            surface2: ui.Color.from_rgb(0x19191du32, 1.0)
+            elevated: ui.Color.from_rgb(0x1d1d22u32, 1.0)
+            border: ui.Color.from_rgb(0x252529u32, 1.0)
+            border_strong: ui.Color.from_rgb(0x35353cu32, 1.0)
+            text: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
+            muted: ui.Color.from_rgb(0xa1a1aau32, 1.0)
+            subtle: ui.Color.from_rgb(0x7c7c87u32, 1.0)
+            faint: ui.Color.from_rgb(0x55555fu32, 1.0)
+            accent: ui.Color.from_rgb(0xdc2626u32, 1.0)
+            accent_hover: ui.Color.from_rgb(0xe5484du32, 1.0)
+            accent_text: ui.Color.from_rgb(0xfca5a5u32, 1.0)
+            ok: ui.Color.from_rgb(0x10b981u32, 1.0)
+            ok_text: ui.Color.from_rgb(0x34d399u32, 1.0)
+            warn: ui.Color.from_rgb(0xf59e0bu32, 1.0)
+            warn_text: ui.Color.from_rgb(0xfbbf24u32, 1.0)
+            danger: ui.Color.from_rgb(0xef4444u32, 1.0)
+            danger_text: ui.Color.from_rgb(0xf87171u32, 1.0)
+            info: ui.Color.from_rgb(0x3b82f6u32, 1.0)
+            info_text: ui.Color.from_rgb(0x60a5fau32, 1.0)
+            track: ui.Color.from_rgb(0x27272au32, 1.0)
+            scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.66)
+            shadow: ui.Color.srgb(0u8, 0u8, 0u8, 0.55)
+            ring: ui.Color.from_rgb(0xf87171u32, 1.0)
+        }
+    } else {
+        Palette {
+            dark: false
+            bg: ui.Color.from_rgb(0xfafafau32, 1.0)
+            sidebar: ui.Color.from_rgb(0xf3f3f5u32, 1.0)
+            surface: ui.Color.from_rgb(0xffffffu32, 1.0)
+            surface2: ui.Color.from_rgb(0xf1f1f3u32, 1.0)
+            elevated: ui.Color.from_rgb(0xffffffu32, 1.0)
+            border: ui.Color.from_rgb(0xe4e4e7u32, 1.0)
+            border_strong: ui.Color.from_rgb(0xd4d4d8u32, 1.0)
+            text: ui.Color.from_rgb(0x09090bu32, 1.0)
+            muted: ui.Color.from_rgb(0x52525bu32, 1.0)
+            subtle: ui.Color.from_rgb(0x71717au32, 1.0)
+            faint: ui.Color.from_rgb(0xa1a1aau32, 1.0)
+            accent: ui.Color.from_rgb(0xdc2626u32, 1.0)
+            accent_hover: ui.Color.from_rgb(0xb91c1cu32, 1.0)
+            accent_text: ui.Color.from_rgb(0xb91c1cu32, 1.0)
+            ok: ui.Color.from_rgb(0x059669u32, 1.0)
+            ok_text: ui.Color.from_rgb(0x047857u32, 1.0)
+            warn: ui.Color.from_rgb(0xd97706u32, 1.0)
+            warn_text: ui.Color.from_rgb(0xb45309u32, 1.0)
+            danger: ui.Color.from_rgb(0xdc2626u32, 1.0)
+            danger_text: ui.Color.from_rgb(0xb91c1cu32, 1.0)
+            info: ui.Color.from_rgb(0x2563ebu32, 1.0)
+            info_text: ui.Color.from_rgb(0x1d4ed8u32, 1.0)
+            track: ui.Color.from_rgb(0xe4e4e7u32, 1.0)
+            scrim: ui.Color.srgb(0x09u8, 0x09u8, 0x0bu8, 0.42)
+            shadow: ui.Color.srgb(0x09u8, 0x09u8, 0x0bu8, 0.22)
+            ring: ui.Color.from_rgb(0xdc2626u32, 1.0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typography helpers
+// ---------------------------------------------------------------------------
+
+fn font_of(size: f32, face: u8) -> ui.Font {
+    ui.Font.sized(size, face)
+}
+
+fn font_tab(size: f32, face: u8) -> ui.Font {
+    ui.Font.sized(size, face)
+}
+
+fn text_pad() -> ui.Insets {
+    ui.Insets { left: 0.0, top: 0.0, right: 2.5, bottom: 0.0 }
+}
+
+pub fn text<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: font_of(size, face), color: .Some(color), pad: text_pad() })
+    v.text(key, s, st)
+}
+
+pub fn text_tab<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: font_tab(size, face), color: .Some(color), pad: text_pad() })
+    v.text(key, s, st)
+}
+
+pub fn text_w<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing) {
+    let st = v.style(ui.Style { font: font_of(size, face), color: .Some(color), pad: text_pad() })
+    v.text_box(key, s, w, .Hug, st)
+}
+
+pub fn text_tab_w<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing) {
+    let st = v.style(ui.Style { font: font_tab(size, face), color: .Some(color), pad: text_pad() })
+    v.text_box(key, s, w, .Hug, st)
+}
+
+/// Single-line text constrained to `w` with a fixed line height; overflowing text is ellipsized.
+pub fn text_line<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing) {
+    let st = v.style(ui.Style { font: font_of(size, face), color: .Some(color), pad: text_pad() })
+    v.text_box(key, s, w, .Fixed { pt: size * 1.55 }, st)
+}
+
+pub fn text_line_tab<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing) {
+    let st = v.style(ui.Style { font: font_tab(size, face), color: .Some(color), pad: text_pad() })
+    v.text_box(key, s, w, .Fixed { pt: size * 1.55 }, st)
+}
+
+pub fn text_aligned<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing, align: ui.TextAlign) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(color), pad: text_pad() })
+    v.text_box(key, s, w, .Hug, st)
+}
+
+pub fn text_spaced<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, spacing: f32) {
+    let _ = spacing
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color), pad: text_pad() })
+    v.text(key, s, st)
+}
+
+/// Shorten `text` with a trailing ellipsis so it measures within `max_w` points.
+/// Returns the original text unchanged when it already fits.
+pub fn fit_text<Msg>(mut v: ui.View<Msg>, text: str, max_w: f32, size: f32, face: u8) -> str {
+    if text.len == 0u64 || !(max_w > 0.0) { return "" }
+    let f = font_of(size, face)
+    if v.measure_text(text, f) <= max_w { return text.clone() }
+    let ell = "…"
+    let budget = max_w - v.measure_text(ell, f)
+    if !(budget > 0.0) { return ell.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        let next = at + c.len
+        if next > text.len { break }
+        if v.measure_text(text[0..next], f) > budget { break }
+        out = text[0..next].clone()
+        at = next
+    }
+    if out.len == 0u64 { return ell.clone() }
+    out.push(ell)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Canvas icons (16x16 grid, round caps)
+// ---------------------------------------------------------------------------
+
+pub enum Icon {
+    Inbox
+    Activity
+    CheckCircle
+    Alert
+    Sliders
+    Folder
+    Search
+    Plus
+    Close
+    Pause
+    Play
+    Trash
+    Refresh
+    Sun
+    Moon
+    Download
+    Check
+    Gauge
+    ArrowUp
+}
+
+fn ip(x: f32, y: f32, k: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x * k, y * k)
+}
+
+fn line(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, k: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ip(x0, y0, k), ip(x1, y1, k), st)
+}
+
+fn idot(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color, k: f32) {
+    let st = ui.canvas.StrokeStyle { width: r * 2.0 * k, ink, caps: ui.CAP_ROUND }
+    c.line(ip(x, y - 0.06, k), ip(x, y + 0.06, k), st)
+}
+
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, glyph: Icon, size: f32, ink: ui.Color) {
+    let k = size / 16.0
+    let sw = 1.55 * k
+    let st = ui.canvas.StrokeStyle { width: sw, ink, caps: ui.CAP_ROUND }
+    let thin = ui.canvas.StrokeStyle { width: 1.35 * k, ink, caps: ui.CAP_ROUND }
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        match glyph {
+            .Inbox => {
+                line(mut c, 2.5, 9.0, 4.6, 3.6, k, st)
+                line(mut c, 4.6, 3.6, 11.4, 3.6, k, st)
+                line(mut c, 11.4, 3.6, 13.5, 9.0, k, st)
+                line(mut c, 13.5, 9.0, 13.5, 12.6, k, st)
+                line(mut c, 13.5, 12.6, 2.5, 12.6, k, st)
+                line(mut c, 2.5, 12.6, 2.5, 9.0, k, st)
+                line(mut c, 2.5, 9.0, 5.8, 9.0, k, st)
+                line(mut c, 5.8, 9.0, 6.9, 10.9, k, st)
+                line(mut c, 6.9, 10.9, 9.1, 10.9, k, st)
+                line(mut c, 9.1, 10.9, 10.2, 9.0, k, st)
+                line(mut c, 10.2, 9.0, 13.5, 9.0, k, st)
+            }
+            .Activity => {
+                line(mut c, 1.4, 8.4, 4.2, 8.4, k, st)
+                line(mut c, 4.2, 8.4, 6.4, 3.4, k, st)
+                line(mut c, 6.4, 3.4, 9.6, 12.6, k, st)
+                line(mut c, 9.6, 12.6, 11.7, 8.4, k, st)
+                line(mut c, 11.7, 8.4, 14.6, 8.4, k, st)
+            }
+            .CheckCircle => {
+                c.arc(ip(8.0, 8.0, k), 5.9 * k, 0.0, 6.2832, st)
+                line(mut c, 5.2, 8.2, 7.2, 10.2, k, st)
+                line(mut c, 7.2, 10.2, 10.8, 6.1, k, st)
+            }
+            .Alert => {
+                line(mut c, 8.0, 2.6, 14.2, 13.0, k, st)
+                line(mut c, 14.2, 13.0, 1.8, 13.0, k, st)
+                line(mut c, 1.8, 13.0, 8.0, 2.6, k, st)
+                line(mut c, 8.0, 6.4, 8.0, 9.7, k, st)
+                idot(mut c, 8.0, 11.7, 0.95, ink, k)
+            }
+            .Sliders => {
+                line(mut c, 2.4, 4.2, 13.6, 4.2, k, st)
+                line(mut c, 2.4, 8.0, 13.6, 8.0, k, st)
+                line(mut c, 2.4, 11.8, 13.6, 11.8, k, st)
+                c.arc(ip(5.6, 4.2, k), 1.7 * k, 0.0, 6.2832, thin)
+                c.arc(ip(10.4, 8.0, k), 1.7 * k, 0.0, 6.2832, thin)
+                c.arc(ip(6.6, 11.8, k), 1.7 * k, 0.0, 6.2832, thin)
+            }
+            .Folder => {
+                line(mut c, 2.2, 12.6, 2.2, 4.2, k, st)
+                line(mut c, 2.2, 4.2, 6.2, 4.2, k, st)
+                line(mut c, 6.2, 4.2, 7.6, 5.9, k, st)
+                line(mut c, 7.6, 5.9, 13.8, 5.9, k, st)
+                line(mut c, 13.8, 5.9, 13.8, 12.6, k, st)
+                line(mut c, 13.8, 12.6, 2.2, 12.6, k, st)
+            }
+            .Search => {
+                c.arc(ip(7.1, 7.1, k), 4.2 * k, 0.0, 6.2832, st)
+                line(mut c, 10.2, 10.2, 13.6, 13.6, k, st)
+            }
+            .Plus => {
+                line(mut c, 8.0, 3.2, 8.0, 12.8, k, st)
+                line(mut c, 3.2, 8.0, 12.8, 8.0, k, st)
+            }
+            .Close => {
+                line(mut c, 4.2, 4.2, 11.8, 11.8, k, st)
+                line(mut c, 11.8, 4.2, 4.2, 11.8, k, st)
+            }
+            .Pause => {
+                let bar = ui.canvas.StrokeStyle { width: 2.0 * k, ink, caps: ui.CAP_ROUND }
+                line(mut c, 5.5, 3.6, 5.5, 12.4, k, bar)
+                line(mut c, 10.5, 3.6, 10.5, 12.4, k, bar)
+            }
+            .Play => {
+                c.tri_solid(ip(5.4, 3.1, k), ip(5.4, 12.9, k), ip(13.0, 8.0, k), ink, 0u32)
+            }
+            .Trash => {
+                line(mut c, 2.4, 4.4, 13.6, 4.4, k, st)
+                line(mut c, 6.0, 4.4, 6.0, 2.8, k, st)
+                line(mut c, 6.0, 2.8, 10.0, 2.8, k, st)
+                line(mut c, 10.0, 2.8, 10.0, 4.4, k, st)
+                line(mut c, 4.0, 4.4, 4.9, 13.2, k, st)
+                line(mut c, 4.9, 13.2, 11.1, 13.2, k, st)
+                line(mut c, 11.1, 13.2, 12.0, 4.4, k, st)
+                line(mut c, 6.8, 7.0, 7.0, 11.0, k, thin)
+                line(mut c, 9.2, 7.0, 9.0, 11.0, k, thin)
+            }
+            .Refresh => {
+                c.arc(ip(8.0, 8.2, k), 5.2 * k, -2.55, 2.25, st)
+                line(mut c, 11.6, 2.9, 12.4, 5.7, k, st)
+                line(mut c, 12.4, 5.7, 9.5, 6.0, k, st)
+            }
+            .Sun => {
+                c.arc(ip(8.0, 8.0, k), 2.9 * k, 0.0, 6.2832, st)
+                line(mut c, 8.0, 1.4, 8.0, 2.7, k, st)
+                line(mut c, 8.0, 13.3, 8.0, 14.6, k, st)
+                line(mut c, 1.4, 8.0, 2.7, 8.0, k, st)
+                line(mut c, 13.3, 8.0, 14.6, 8.0, k, st)
+                line(mut c, 3.3, 3.3, 4.3, 4.3, k, st)
+                line(mut c, 11.7, 11.7, 12.7, 12.7, k, st)
+                line(mut c, 12.7, 3.3, 11.7, 4.3, k, st)
+                line(mut c, 4.3, 11.7, 3.3, 12.7, k, st)
+            }
+            .Moon => {
+                c.arc(ip(8.0, 8.0, k), 5.6 * k, 0.9, 5.38, st)
+                c.arc(ip(11.4, 8.0, k), 4.8 * k, 1.67, 4.61, st)
+            }
+            .Download => {
+                line(mut c, 8.0, 2.4, 8.0, 10.2, k, st)
+                line(mut c, 4.6, 7.0, 8.0, 10.4, k, st)
+                line(mut c, 8.0, 10.4, 11.4, 7.0, k, st)
+                line(mut c, 3.2, 11.4, 3.2, 13.2, k, st)
+                line(mut c, 3.2, 13.2, 12.8, 13.2, k, st)
+                line(mut c, 12.8, 13.2, 12.8, 11.4, k, st)
+            }
+            .Check => {
+                line(mut c, 3.2, 8.4, 6.6, 11.8, k, st)
+                line(mut c, 6.6, 11.8, 12.8, 4.6, k, st)
+            }
+            .Gauge => {
+                c.arc(ip(8.0, 9.2, k), 5.8 * k, 3.34, 6.08, st)
+                line(mut c, 8.0, 9.2, 11.0, 5.8, k, st)
+                idot(mut c, 8.0, 9.2, 1.05, ink, k)
+            }
+            .ArrowUp => {
+                line(mut c, 8.0, 13.0, 8.0, 3.6, k, st)
+                line(mut c, 4.2, 7.2, 8.0, 3.4, k, st)
+                line(mut c, 8.0, 3.4, 11.8, 7.2, k, st)
+            }
+        }
+    }
+    v.decorative()
+}
+
+// ---------------------------------------------------------------------------
+// Small building blocks
+// ---------------------------------------------------------------------------
+
+pub fn dot<Msg>(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color), corners: .Circle })
+    v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: st })
+    v.decorative()
+}
+
+pub fn hline<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+    v.decorative()
+}
+
+pub fn vline<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st })
+    v.decorative()
+}
+
+// ---------------------------------------------------------------------------
+// Surfaces & inputs
+// ---------------------------------------------------------------------------
+
+pub fn card_style(p: Palette, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius
+    }
+}
+
+pub fn input_style(p: Palette, focus: ui.Id) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.bg)
+        border_w: 1.0
+        border: .Some(p.border_strong)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        focus_for: focus
+    }
+}
+
+pub fn input<Msg>(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField, p: Palette, send: |move ui.FieldChange| -> Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(input_style(p, id))
+    v.text_field(key, hint, f, ui.FieldSpec { style: st, w: .Fill, h: .Fixed { pt: 36.0 } }, |move c| send(move c))
+}
+
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
+pub enum BtnKind { Primary, Secondary, Ghost, Danger, Soft }
+pub enum BtnSize { Sm, Md, Lg }
+
+fn btn_height(size: BtnSize) -> f32 {
+    match size {
+        BtnSize.Sm => 28.0
+        BtnSize.Md => 32.0
+        BtnSize.Lg => 38.0
+    }
+}
+
+fn btn_pt(size: BtnSize) -> f32 {
+    match size {
+        BtnSize.Sm => 12.0
+        BtnSize.Md => 12.8
+        BtnSize.Lg => 13.5
+    }
+}
+
+fn btn_pad_x(size: BtnSize) -> f32 {
+    match size {
+        BtnSize.Sm => 10.0
+        BtnSize.Md => 13.0
+        BtnSize.Lg => 16.0
+    }
+}
+
+fn btn_pad_y(size: BtnSize) -> f32 {
+    match size {
+        BtnSize.Sm => 5.0
+        BtnSize.Md => 6.0
+        BtnSize.Lg => 8.0
+    }
+}
+
+fn btn_colors(p: Palette, kind: BtnKind) -> (ui.Color, ui.Color, ui.Color, f32, ui.Color, ui.Color) {
+    match kind {
+        BtnKind.Primary => (
+            p.accent,
+            ui.Color.from_rgb(0xffffffu32, 1.0),
+            ui.Color.clear(),
+            0.0,
+            p.accent_hover,
+            ui.Color.from_rgb(0xb91c1cu32, 1.0),
+        )
+        BtnKind.Secondary => (
+            p.surface2,
+            p.text,
+            p.border,
+            1.0,
+            p.elevated,
+            p.border_strong,
+        )
+        BtnKind.Ghost => (
+            ui.Color.clear(),
+            p.muted,
+            ui.Color.clear(),
+            0.0,
+            p.surface2,
+            p.surface2,
+        )
+        BtnKind.Danger => (
+            p.danger.with_alpha(0.13),
+            p.danger_text,
+            p.danger.with_alpha(0.34),
+            1.0,
+            p.danger.with_alpha(0.22),
+            p.danger.with_alpha(0.32),
+        )
+        BtnKind.Soft => (
+            p.accent.with_alpha(0.14),
+            p.accent_text,
+            p.accent.with_alpha(0.32),
+            1.0,
+            p.accent.with_alpha(0.22),
+            p.accent.with_alpha(0.32),
+        )
+    }
+}
+
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: BtnKind, size: BtnSize, p: Palette, disabled: bool, move msg: Msg) {
+    let (bg, fg, border, bw, hover, pressed) = btn_colors(p, kind)
+    let h = btn_height(size)
+    let pt = btn_pt(size)
+    let px = btn_pad_x(size)
+    let py = btn_pad_y(size)
+    let font = ui.Font.aligned(pt, ui.FACE_MEDIUM, .Center)
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            font
+            bg: .Some(bg)
+            color: .Some(fg)
+            border_w: bw
+            border: .Some(border)
+            radius: 8.0
+            pad: ui.Insets.xy(px, py)
+            opacity: 0.42
+        })
+        v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: h }, align: .Center, justify: .Center }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            let tst = v.style(ui.Style { font, color: .Some(fg) })
+            v.text_box("label", label, .Hug, .Hug, tst)
+        })
+        return
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        color: .Some(fg)
+        border_w: bw
+        border: .Some(border)
+        hover_border: .Some(if kind is .Secondary { p.border_strong } else { border })
+        radius: 8.0
+        pad: ui.Insets.xy(px, py)
+        focus_for: id
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
+}
+
+pub fn button_icon<Msg>(mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, kind: BtnKind, size: BtnSize, p: Palette, disabled: bool, move msg: Msg) {
+    let (bg, fg, border, bw, hover, pressed) = btn_colors(p, kind)
+    let h = btn_height(size)
+    let pt = btn_pt(size)
+    let px = btn_pad_x(size)
+    let py = btn_pad_y(size)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        border_w: bw
+        border: .Some(border)
+        hover_border: .Some(if kind is .Secondary { p.border_strong } else { border })
+        radius: 8.0
+        pad: ui.Insets.xy(px, py)
+        opacity: if disabled { 0.42 } else { 1.0 }
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: h }, align: .Center, gap: 6.0 }, |mut v| {
+        if disabled {
+            let _ = move msg
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.describe(0u8, label)
+            v.on_click(move msg)
+        }
+        icon(mut v, "ic", glyph, if size is .Sm { 13.0 } else { 14.5 }, fg)
+        text(mut v, "lbl", label, pt, ui.FACE_MEDIUM, fg)
+    })
+}
+
+/// Full-width primary-style action with a centered icon and label (detail panel primary action).
+pub fn button_wide<Msg>(mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, kind: BtnKind, size: BtnSize, p: Palette, disabled: bool, move msg: Msg) {
+    let (bg, fg, border, bw, hover, pressed) = btn_colors(p, kind)
+    let h = btn_height(size)
+    let pt = btn_pt(size)
+    let px = btn_pad_x(size)
+    let py = btn_pad_y(size)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        border_w: bw
+        border: .Some(border)
+        hover_border: .Some(if kind is .Secondary { p.border_strong } else { border })
+        radius: 8.0
+        pad: ui.Insets.xy(px, py)
+        opacity: if disabled { 0.42 } else { 1.0 }
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: 7.0 }, |mut v| {
+        if disabled {
+            let _ = move msg
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.describe(0u8, label)
+            v.on_click(move msg)
+        }
+        icon(mut v, "ic", glyph, if size is .Sm { 13.0 } else { 14.5 }, fg)
+        text(mut v, "lbl", label, pt, ui.FACE_MEDIUM, fg)
+    })
+}
+
+/// Dashed rounded frame for the empty-state card.
+pub fn dashed_frame(mut c: ui.canvas.Ctx, w: f32, h: f32, r: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink, dash_period: 5.0, dash_duty: 0.55, caps: ui.CAP_ROUND | ui.CAP_DASH }
+    let x0 = 0.6
+    let y0 = 0.6
+    let x1 = w - 0.6
+    let y1 = h - 0.6
+    c.line(ui.canvas.Pt.new(x0 + r, y0), ui.canvas.Pt.new(x1 - r, y0), st)
+    c.line(ui.canvas.Pt.new(x1, y0 + r), ui.canvas.Pt.new(x1, y1 - r), st)
+    c.line(ui.canvas.Pt.new(x1 - r, y1), ui.canvas.Pt.new(x0 + r, y1), st)
+    c.line(ui.canvas.Pt.new(x0, y1 - r), ui.canvas.Pt.new(x0, y0 + r), st)
+    c.arc(ui.canvas.Pt.new(x0 + r, y0 + r), r, 3.14159, 4.71239, st)
+    c.arc(ui.canvas.Pt.new(x1 - r, y0 + r), r, 4.71239, 6.28319, st)
+    c.arc(ui.canvas.Pt.new(x1 - r, y1 - r), r, 0.0, 1.5708, st)
+    c.arc(ui.canvas.Pt.new(x0 + r, y1 - r), r, 1.5708, 3.14159, st)
+}
+
+/// Square ghost icon button with a custom canvas glyph. The `"action"` child owns the hit
+/// target, focus ring and accessible label.
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, box_size: f32, glyph_size: f32, ink: ui.Color, p: Palette, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: box_size }, h: .Fixed { pt: box_size } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.surface2)
+            pressed_bg: .Some(p.elevated)
+            radius: 7.0
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", label, .Fill, .Fill, st, move msg)
+        v.col("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            icon(mut v, "glyph", glyph, glyph_size, ink)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Badge
+// ---------------------------------------------------------------------------
+
+pub enum Tone { Neutral, Accent, Ok, Warn, Danger, Info }
+
+pub fn tone_color(p: Palette, tone: Tone) -> ui.Color {
+    match tone {
+        Tone.Neutral => p.muted
+        Tone.Accent => p.accent_text
+        Tone.Ok => p.ok_text
+        Tone.Warn => p.warn_text
+        Tone.Danger => p.danger_text
+        Tone.Info => p.info_text
+    }
+}
+
+pub fn tone_base(p: Palette, tone: Tone) -> ui.Color {
+    match tone {
+        Tone.Neutral => p.subtle
+        Tone.Accent => p.accent
+        Tone.Ok => p.ok
+        Tone.Warn => p.warn
+        Tone.Danger => p.danger
+        Tone.Info => p.info
+    }
+}
+
+pub fn badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, p: Palette, with_dot: bool) {
+    let fg = tone_color(p, tone)
+    let base = tone_base(p, tone)
+    let bg = if tone is .Neutral { p.surface2 } else { base.with_alpha(0.13) }
+    let border = if tone is .Neutral { p.border } else { base.with_alpha(0.3) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        corners: .Capsule
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center, gap: 5.0 }, |mut v| {
+        if with_dot {
+            dot(mut v, "dot", 5.0, fg)
+        }
+        text(mut v, "lbl", label, 11.0, ui.FACE_MEDIUM, fg)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Progress bar (capsule track + fill, fills available width via grid)
+// ---------------------------------------------------------------------------
+
+pub fn progress<Msg>(mut v: ui.View<Msg>, key: str, value: f32, width: ui.Sizing, height: f32, track: ui.Color, fill: ui.Color) {
+    let clamped = ui.clamp01(value)
+    let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(track), clip_children: true })
+    let fill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(fill) })
+    if width is .Fixed { .. } {
+        let full: f32 = match width { .Fixed { pt } => pt, _ => 0.0 }
+        let fw: f32 = full * clamped
+        v.row(key, ui.Box { w: width, h: .Fixed { pt: height }, style: track_st }, |mut v| {
+            if clamped > 0.0 {
+                v.col("fill", ui.Box { w: .Fixed { pt: fw }, h: .Fill, style: fill_st }, |mut _v| {})
+            }
+        })
+        return
+    }
+    let rest = 1.0 - clamped
+    let cols: [ui.GridTrack; 2] = if clamped <= 0.0 {
+        [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
+    } else if rest <= 0.0 {
+        [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
+    } else {
+        [.Fr { n: clamped }, .Fr { n: rest }]
+    }
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: height }, style: track_st }, cols, |mut v| {
+        if clamped > 0.0 {
+            v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: height }, style: fill_st }, |mut _v| {})
+        } else {
+            v.spacer("fill0", .Fixed { pt: 0.0 }, .Fixed { pt: height })
+        }
+        v.spacer("rest", .Fill, .Fixed { pt: height })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Segmented control
+// ---------------------------------------------------------------------------
+
+fn segment_item<Msg>(mut v: ui.View<Msg>, label: str, width: f32, selected: bool, p: Palette, move msg: Msg) {
+    let id = v.scope_id().child(label)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(11.8, ui.FACE_MEDIUM, .Center)
+        focus_for: id
+        radius: 6.0
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.surface)
+        pressed_bg: .Some(p.surface2)
+        color: .Some(if selected { p.text } else { p.muted })
+        pad: ui.Insets.zero()
+    })
+    v.button_box(label, label, .Fixed { pt: width }, .Fill, st, move msg)
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32, height: f32, p: Palette, pick: |u64| -> Msg) {
+    let count = labels.len()
+    if count == 0u64 || !(width > 4.0) { return }
+    let pad = 3.0
+    let item_w = (width - pad * 2.0) / count.to_f32()
+    let shell_st = v.style(ui.Style {
+        radius: 9.0
+        pad: ui.Insets.all(pad)
+        bg: .Some(p.bg)
+        border_w: 1.0
+        border: .Some(p.border)
+    })
+    v.stack(key, ui.Box { style: shell_st, w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            if choice < count {
+                v.spacer("left", .Fixed { pt: choice.to_f32() * item_w }, .Fill)
+                let plate_st = v.style(ui.Style {
+                    radius: 6.0
+                    bg: .Some(p.surface2)
+                    border_w: 1.0
+                    border: .Some(p.border_strong)
+                })
+                v.rect("choice", ui.Box { style: plate_st, w: .Fixed { pt: item_w }, h: .Fill })
+            }
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            for i in 0..count {
+                segment_item(mut v, labels[i], item_w, i == choice, p, pick(i))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toggle switch
+// ---------------------------------------------------------------------------
+
+pub fn switch<Msg>(mut v: ui.View<Msg>, key: str, checked: bool, p: Palette, move msg: Msg) {
+    let track_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(if checked { p.accent } else { p.track })
+        border_w: if checked { 0.0 } else { 1.0 }
+        border: .Some(p.border_strong)
+    })
+    let knob_st = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+        shadow_blur: 4.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.35
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        v.describe_switch(checked)
+        v.on_click(move msg)
+        v.rect("track", ui.Box { w: .Fill, h: .Fill, style: track_st })
+        v.row("knob_row", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: if checked { .End } else { .Start }
+            pad: ui.Insets.xy(3.0, 0.0)
+        }) { mut v =>
+            v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob_st })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File-type tile
+// ---------------------------------------------------------------------------
+
+pub enum FileTone { Archive, Disk, Video, App, Doc, Other }
+
+pub fn file_tone_color(p: Palette, tone: FileTone) -> ui.Color {
+    match tone {
+        FileTone.Archive => p.warn_text
+        FileTone.Disk => p.info_text
+        FileTone.Video => p.accent_text
+        FileTone.App => p.ok_text
+        FileTone.Doc => p.accent_text
+        FileTone.Other => p.muted
+    }
+}
+
+fn ext_is(name: str, list: [str]) -> bool {
+    let n = name.len
+    for ext in list {
+        let e = ext.len
+        if n > e + 1u64 {
+            let tail = name[n - e..n]
+            let dot = name[n - e - 1u64..n - e]
+            if dot == "." && tail == ext { return true }
+        }
+    }
+    false
+}
+
+/// Returns the short uppercase type label and tone for a file name.
+pub fn file_info(name: str) -> (str, FileTone) {
+    if ext_is(name, ["zip", "7z", "rar", "tar", "gz", "xz", "bz2"]) { return ("ZIP", .Archive) }
+    if ext_is(name, ["iso", "img", "dmg", "vhd"]) { return ("ISO", .Disk) }
+    if ext_is(name, ["mkv", "mp4", "mov", "webm", "avi", "m4v"]) { return ("MKV", .Video) }
+    if ext_is(name, ["exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage"]) { return ("EXE", .App) }
+    if ext_is(name, ["pdf", "doc", "docx", "txt", "md", "epub"]) { return ("PDF", .Doc) }
+    if ext_is(name, ["png", "jpg", "jpeg", "gif", "webp", "svg"]) { return ("IMG", .Video) }
+    if ext_is(name, ["mp3", "flac", "wav", "ogg"]) { return ("AUD", .Archive) }
+    ("FILE", .Other)
+}
+
+pub fn file_tile<Msg>(mut v: ui.View<Msg>, key: str, name: str, size: f32, p: Palette) {
+    let (label, tone) = file_info(name)
+    let c = file_tone_color(p, tone)
+    let st = v.style(ui.Style {
+        bg: .Some(c.with_alpha(if p.dark { 0.13 } else { 0.11 }))
+        border_w: 1.0
+        border: .Some(c.with_alpha(0.26))
+        radius: size * 0.26
+    })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        text(mut v, "ext", label, if size >= 38.0 { 10.2 } else { 9.2 }, ui.FACE_SEMIBOLD, c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Number & time formatting
+// ---------------------------------------------------------------------------
+
+fn fixed(x: f64, dp: u64) -> str {
+    if !std.f64.is_finite(x) || x < 0.0 { return "0" }
+    if dp == 0u64 { return "${std.f32.round(x.to_f32()).to_u64()}" }
+    let scale: f64 = if dp == 2u64 { 100.0 } else { 10.0 }
+    let scaled = (x * scale + 0.5).to_u64()
+    let whole = scaled / (if dp == 2u64 { 100u64 } else { 10u64 })
+    let frac = scaled % (if dp == 2u64 { 100u64 } else { 10u64 })
+    if dp == 1u64 { return "${whole}.${frac}" }
+    if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+fn unit_of(n: u64) -> (f64, str) {
+    if n >= 1_099_511_627_776u64 { return (n.to_f64() / 1_099_511_627_776.0, "TB") }
+    if n >= 1_073_741_824u64 { return (n.to_f64() / 1_073_741_824.0, "GB") }
+    if n >= 1_048_576u64 { return (n.to_f64() / 1_048_576.0, "MB") }
+    if n >= 1024u64 { return (n.to_f64() / 1024.0, "KB") }
+    (n.to_f64(), "B")
+}
+
+fn split_unit(n: u64) -> (str, str) {
+    let (v, u) = unit_of(n)
+    if u == "B" { return ("${n}", u) }
+    if v < 10.0 { return (fixed(v, 2u64), u) }
+    if v < 100.0 { return (fixed(v, 1u64), u) }
+    (fixed(v, 0u64), u)
+}
+
+pub fn fmt_bytes(n: u64) -> str {
+    let (num, unit) = split_unit(n)
+    "${num} ${unit}"
+}
+
+pub fn bytes_parts(n: u64) -> (str, str) {
+    split_unit(n)
+}
+
+pub fn speed_parts(bps: u64) -> (str, str) {
+    let (num, unit) = split_unit(bps)
+    (num, "${unit}/s")
+}
+
+pub fn fmt_speed(bps: u64) -> str {
+    let (num, unit) = speed_parts(bps)
+    "${num} ${unit}"
+}
+
+pub fn fmt_eta(secs: u64) -> str {
+    if secs == 0u64 { return "" }
+    if secs < 60u64 { return "${secs}s left" }
+    if secs < 3600u64 { return "${secs / 60u64}m ${secs % 60u64}s left" }
+    "${secs / 3600u64}h ${(secs % 3600u64) / 60u64}m left"
+}
+
+pub fn fmt_pct(done: u64, total: u64) -> str {
+    if total == 0u64 { return if done > 0u64 { "100%" } else { "0%" } }
+    let pct = (done.to_f64() / total.to_f64()) * 100.0
+    let clamped = if pct > 100.0 { 100.0 } else { pct }
+    "${std.f32.round(clamped.to_f32()).to_u64()}%"
+}
+
+pub fn fmt_relative(now_ms: u64, then_ms: u64) -> str {
+    if then_ms == 0u64 { return "—" }
+    if now_ms <= then_ms { return "just now" }
+    let d = now_ms - then_ms
+    if d < 60_000u64 { return "just now" }
+    if d < 3_600_000u64 { return "${d / 60_000u64} min ago" }
+    if d < 86_400_000u64 { return "${d / 3_600_000u64} h ago" }
+    "${d / 86_400_000u64} d ago"
+}

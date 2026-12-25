@@ -1,0 +1,21 @@
+# Toolchains and local build helpers (never commit)
+.toolchain/
+.awesome-blood/
+.bench-out/
+.smoke-out/
+
+# Compiled binaries and build outputs
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.ilk
+*.log
+*.zip
+
+# Local preview / render outputs not referenced by docs
+ci-shot.png
+pv_*.png
+.agent-prompt.md
+.agent-*.md

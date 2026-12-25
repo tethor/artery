@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Blood language
+    url: https://github.com/anomalyco/blood
+    about: The language Artery is written in — docs, releases and issues.
+  - name: Awesome Blood
+    url: https://github.com/TechDev009/awesome-blood
+    about: Curated index of projects built with Blood.

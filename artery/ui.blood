@@ -1,0 +1,48 @@
+/// Desktop runner wiring: pumps `ui.app.Runner` turns, bridges the engine's shared snapshot
+/// and command queue into the pure `artery.ui_screen` state machine, and handles OS reveals.
+namespace artery.ui
+
+/// Opens Explorer with the given file or folder selected (no shell string, args passed directly).
+fn reveal(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("explorer.exe")
+    if path.len() > 0 { std.sys.arg(mut cmd, "/select,$path") }
+    match try std.sys.Process.run_status(cmd) { .Ok(_) => (), .Err(_) => () }
+}
+
+fn push_cmds(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, move pending: Vec<artery.model.Command>) {
+    if pending.len() == 0 { return }
+    std.sync.Shared.with_mutex(cmds_q, |mut q: Vec<artery.model.Command>| -> () {
+        for c in move pending { q.push(move c) }
+    })
+}
+
+fn pull_snapshot(snap_s: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>) -> artery.model.Snapshot {
+    std.sync.Shared.with_mutex(snap_s, |mut s: artery.model.Snapshot| -> artery.model.Snapshot { s.clone() })
+}
+
+pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap_s: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, move initial: artery.model.Snapshot) -> u8
+    needs { ui.WindowHost, std.sys.Process } {
+    let r = ui.app.Runner.open<ui.app.Main, artery.ui_screen.Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(50u64)
+    let state = artery.ui_screen.initial(move initial)
+    artery.ui_screen.on_snapshot(mut state)
+    let alive = true
+    while alive {
+        alive = r.next(mut state, { _s, mut sh => sh.window(ui.app.MAIN, "Artery", 1200.0, 780.0) }, { _id, s, mut v => artery.ui_screen.draw(s, mut v) }, artery.ui_screen.update)
+        let pending = artery.ui_screen.take_commands(mut state)
+        push_cmds(cmds_q, move pending)
+        if state.reveal_request is .Some(p) {
+            let path = p.clone()
+            reveal(path)
+            state.reveal_request = .None
+        }
+        let fresh = pull_snapshot(snap_s)
+        if fresh.version != state.snap.version {
+            state.snap = fresh
+            artery.ui_screen.on_snapshot(mut state)
+            r.invalidate(ui.app.MAIN)
+        }
+    }
+    0u8
+}

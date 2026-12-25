@@ -1,0 +1,81 @@
+/// Headless end-to-end smoke: drives the real engine through the real UI state machine
+/// (New Download dialog -> Command.Add -> engine -> snapshot -> row + completion toast).
+/// Usage: smoke.exe <url> [connections]
+namespace artery.smoke
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let args = std.os.args()
+        let url = if args.len() > 0 { args[0].clone() } else { "https://proof.ovh.net/files/10Mb.dat".clone() }
+        let conns: u64 = if args.len() > 1 { std.text.parse_u64(args[1]) catch { _ => 4 } } else { 4u64 }
+        let out_dir = "D:\\Downloader\\.smoke-out"
+        let _ = std.sys.Fs.make_dir_all(out_dir) catch { _ => () }
+        let state_path = "${out_dir}\\state.json"
+        let _ = std.sys.Fs.remove(state_path) catch { _ => () }
+        let settings = artery.model.Settings { max_active: 3u64, connections: conns, dir: out_dir.clone(), dark: true, notify: true }
+        let snap = std.sync.Shared.new_mutex(artery.model.Snapshot {
+            downloads: [],
+            settings: settings.clone(),
+            total_speed_bps: 0u64,
+            peak_speed_bps: 0u64,
+            session_bytes: 0u64,
+            active_count: 0u64,
+            queued_count: 0u64,
+            completed_count: 0u64,
+            failed_count: 0u64,
+            speed_history: [],
+            engine_online: true,
+            version: 0u64,
+        })
+        let cmds_q = std.sync.Shared.new_mutex(Vec.new<artery.model.Command>())
+        let ok = false
+        let code = 1u8
+        scope {
+            let eng = fork {
+                artery.engine.engine_main(cmds_q, snap, settings.clone(), state_path.clone())
+            }
+            let _ = std.tasks.sleep(std.time.millis(150)) catch { _ => () }
+            let initial = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> artery.model.Snapshot { s.clone() })
+            let st = artery.ui_screen.initial(move initial)
+            artery.ui_screen.on_snapshot(mut st)
+            // Open the New Download dialog through the real message handler, fill fields, submit.
+            let c = ui.Cmds.new<artery.ui_screen.Msg>()
+            artery.ui_screen.update(mut st, .OpenNew, mut c)
+            st.new_url.set(url.clone())
+            st.new_dir.set(out_dir.clone())
+            st.new_conns = 1u64
+            artery.ui_screen.update(mut st, .SubmitNew, mut c)
+            let pending = artery.ui_screen.take_commands(mut st)
+            std.sync.Shared.with_mutex(cmds_q, |mut q: Vec<artery.model.Command>| -> () {
+                for cmd in move pending { q.push(move cmd) }
+            })
+            let done = false
+            let elapsed: u64 = 0u64
+            while !done && elapsed < 40_000u64 {
+                let _ = std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+                elapsed += 100u64
+                let fresh = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> artery.model.Snapshot { s.clone() })
+                if fresh.version != st.snap.version {
+                    st.snap = fresh
+                    artery.ui_screen.on_snapshot(mut st)
+                    if st.snap.downloads.len() > 0u64 {
+                        let d = st.snap.downloads[0u64]
+                        if d.status is .Completed || d.status is .Failed || d.status is .Cancelled {
+                            done = true
+                            ok = d.status is .Completed
+                            std.sys.Stdio.eprintln("smoke: ${std.text.show(d.status)} ${d.file_name} ${d.downloaded}/${d.total} in ${elapsed} ms, toasts=${st.toasts.len()} prev=${st.prev.len()}")
+                            for t in st.toasts { std.sys.Stdio.eprintln("smoke toast: ${t.title} — ${t.detail}") }
+                        }
+                    }
+                }
+            }
+            if !done { std.sys.Stdio.eprintln("smoke: timed out") }
+            if ok { code = 0u8 }
+            std.sync.Shared.with_mutex(cmds_q, |mut q: Vec<artery.model.Command>| -> () { q.push(artery.model.Command.Shutdown) })
+            eng.join_ok()
+        }
+        std.sync.Shared.release_mutex(move cmds_q)
+        std.sync.Shared.release_mutex(move snap)
+        code
+    }
+}

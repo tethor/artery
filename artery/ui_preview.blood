@@ -1,0 +1,339 @@
+/// Headless/live preview entry points for the Artery UI with rich sample data.
+/// Build one with `blood build artery.ui_preview.main -o preview.exe` and render with
+/// `./preview.exe --headless-render preview.png --frames 8`.
+namespace artery.ui_preview
+
+pub const NOW_MS: u64 = 10_000_000u64
+pub const DEMO_DIR: str = "D:\\Downloads\\Artery"
+
+fn make_segments(total: u64, n: u64, complete_before: u64, active_count: u64) -> Vec<artery.model.SegmentView> {
+    let out: Vec<artery.model.SegmentView> = []
+    let per = total / n
+    for i in 0..n {
+        let start = i * per
+        let end = if i == n - 1u64 { total } else { (i + 1u64) * per }
+        let len = if end > start { end - start } else { 0u64 }
+        let pct: u64 = if i < complete_before {
+            100u64
+        } else if i < complete_before + active_count {
+            74u64 - (i - complete_before) * 12u64
+        } else {
+            28u64
+        }
+        let done = len * pct / 100u64
+        let act = i >= complete_before && i < complete_before + active_count
+        out.push(artery.model.SegmentView { start: start, end: end, done: done, active: act })
+    }
+    out
+}
+
+fn dl(
+    id: u64,
+    move url: str,
+    move file_name: str,
+    move host: str,
+    total: u64,
+    downloaded: u64,
+    speed_bps: u64,
+    eta_s: u64,
+    status: artery.model.Status,
+    connections: u64,
+    complete_before: u64,
+    active_count: u64,
+    added_ago_ms: u64,
+    completed_ago_ms: u64,
+    resumable: bool,
+    move error: str,
+) -> artery.model.DownloadView {
+    let path = "${DEMO_DIR}\\${file_name}"
+    let segs = if complete_before == 999u64 { [] } else { make_segments(total, connections, complete_before, active_count) }
+    artery.model.DownloadView {
+        id: id
+        url: url
+        file_name: file_name
+        host: host
+        path: path
+        total: total
+        downloaded: downloaded
+        speed_bps: speed_bps
+        eta_s: eta_s
+        status: status
+        error: error
+        connections: connections
+        segments: segs
+        added_ms: if NOW_MS > added_ago_ms { NOW_MS - added_ago_ms } else { 0u64 }
+        completed_ms: if completed_ago_ms > 0u64 { NOW_MS - completed_ago_ms } else { 0u64 }
+        resumable: resumable
+    }
+}
+
+fn demo_history() -> Vec<u64> {
+    let vals: [u64; 48] = [
+        12_400_000u64, 14_100_000u64, 16_800_000u64, 15_200_000u64, 18_900_000u64, 21_300_000u64,
+        19_700_000u64, 23_400_000u64, 26_800_000u64, 24_100_000u64, 28_600_000u64, 31_200_000u64,
+        29_400_000u64, 27_800_000u64, 30_900_000u64, 34_500_000u64, 38_200_000u64, 36_100_000u64,
+        39_800_000u64, 43_400_000u64, 41_200_000u64, 44_900_000u64, 48_600_000u64, 46_300_000u64,
+        42_800_000u64, 45_100_000u64, 49_700_000u64, 52_300_000u64, 47_600_000u64, 44_200_000u64,
+        46_800_000u64, 50_400_000u64, 54_100_000u64, 51_700_000u64, 48_900_000u64, 45_600_000u64,
+        43_800_000u64, 46_900_000u64, 44_100_000u64, 41_300_000u64, 43_700_000u64, 47_200_000u64,
+        45_400_000u64, 42_600_000u64, 44_800_000u64, 43_100_000u64, 44_900_000u64, 44_353_126u64,
+    ]
+    let out: Vec<u64> = []
+    for i in 0..vals.len() { out.push(vals[i]) }
+    out
+}
+
+fn rich_snapshot(dark: bool) -> artery.model.Snapshot {
+    let settings = artery.model.Settings {
+        max_active: 3u64
+        connections: 8u64
+        dir: DEMO_DIR
+        dark: dark
+        notify: true
+    }
+    let downloads: Vec<artery.model.DownloadView> = [
+        dl(
+            1u64,
+            "https://download.blender.org/release/Blender4.2/blender-4.2.0-windows-x64.zip",
+            "blender-4.2.0-windows-x64.zip",
+            "download.blender.org",
+            1_524_285_440u64,
+            1_066_999_808u64,
+            44_353_126u64,
+            18u64,
+            .Downloading,
+            8u64,
+            4u64,
+            2u64,
+            212_000u64,
+            0u64,
+            true,
+            "",
+        ),
+        dl(
+            2u64,
+            "https://releases.ubuntu.com/24.04.1/ubuntu-24.04.1-desktop-amd64.iso",
+            "ubuntu-24.04.1-desktop-amd64.iso",
+            "releases.ubuntu.com",
+            6_228_295_680u64,
+            3_865_706_496u64,
+            0u64,
+            0u64,
+            .Paused,
+            8u64,
+            3u64,
+            0u64,
+            640_000u64,
+            0u64,
+            true,
+            "",
+        ),
+        dl(
+            3u64,
+            "https://archive.org/download/interstellar-2014/interstellar-2014-2160p.mkv",
+            "interstellar-2014-2160p.mkv",
+            "archive.org",
+            15_246_610_432u64,
+            15_246_610_432u64,
+            0u64,
+            0u64,
+            .Completed,
+            16u64,
+            16u64,
+            0u64,
+            5_400_000u64,
+            7_200_000u64,
+            true,
+            "",
+        ),
+        dl(
+            4u64,
+            "https://github.com/blood-lang/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip",
+            "blood-0.0.23-windows-x86_64.zip",
+            "github.com",
+            19_503_104u64,
+            19_503_104u64,
+            0u64,
+            0u64,
+            .Completed,
+            4u64,
+            4u64,
+            0u64,
+            8_900_000u64,
+            7_800_000u64,
+            true,
+            "",
+        ),
+        dl(
+            5u64,
+            "https://downloads.tuxfamily.org/godotengine/4.3/godot-4.3-stable-win64.exe",
+            "godot-4.3-stable-win64.exe",
+            "downloads.tuxfamily.org",
+            123_731_968u64,
+            44_040_192u64,
+            0u64,
+            0u64,
+            .Failed,
+            8u64,
+            2u64,
+            0u64,
+            420_000u64,
+            0u64,
+            false,
+            "Connection reset by peer (10054)",
+        ),
+        dl(
+            6u64,
+            "https://mirror.rackspace.com/archlinux/iso/2024.09.01/archlinux-2024.09.01-x86_64.iso",
+            "archlinux-2024.09.01-x86_64.iso",
+            "mirror.rackspace.com",
+            1_266_516_224u64,
+            0u64,
+            0u64,
+            0u64,
+            .Queued,
+            4u64,
+            999u64,
+            0u64,
+            12_000u64,
+            0u64,
+            true,
+            "",
+        ),
+    ]
+    artery.model.Snapshot {
+        downloads: downloads
+        settings: settings
+        total_speed_bps: 44_353_126u64
+        peak_speed_bps: 68_157_440u64
+        session_bytes: 1_331_703_398u64
+        active_count: 1u64
+        queued_count: 1u64
+        completed_count: 2u64
+        failed_count: 1u64
+        speed_history: demo_history()
+        engine_online: true
+        version: 1u64
+    }
+}
+
+pub fn empty_snapshot(dark: bool) -> artery.model.Snapshot {
+    artery.model.Snapshot {
+        downloads: []
+        settings: artery.model.Settings { max_active: 3u64, connections: 8u64, dir: DEMO_DIR, dark: dark, notify: true }
+        total_speed_bps: 0u64
+        peak_speed_bps: 0u64
+        session_bytes: 0u64
+        active_count: 0u64
+        queued_count: 0u64
+        completed_count: 0u64
+        failed_count: 0u64
+        speed_history: []
+        engine_online: true
+        version: 1u64
+    }
+}
+
+pub fn rich_state(dark: bool) -> artery.ui_screen.UiState {
+    let s = artery.ui_screen.initial(rich_snapshot(dark))
+    s.now_ms = NOW_MS
+    s.hist = demo_history()
+    s
+}
+
+/// Default preview: dark theme, six realistic downloads, first row selected.
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = rich_state(true)
+        ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
+    }
+}
+
+/// Empty-state preview (dark). Build: `blood build artery.ui_preview.empty.main`.
+namespace artery.ui_preview.empty
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = artery.ui_screen.initial(artery.ui_preview.empty_snapshot(true))
+        s.now_ms = artery.ui_preview.NOW_MS
+        ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
+    }
+}
+
+/// New-download dialog with a valid URL. Build: `blood build artery.ui_preview.dialog.main`.
+namespace artery.ui_preview.dialog
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = artery.ui_preview.rich_state(true)
+        s.dialog = .NewDownload
+        s.new_url.set("https://download.blender.org/release/Blender4.2/blender-4.2.0-windows-x64.zip")
+        s.new_dir.set(artery.ui_preview.DEMO_DIR)
+        s.new_conns = 2u64
+        ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
+    }
+}
+
+/// New-download dialog with empty URL (validation hint, disabled Start).
+namespace artery.ui_preview.dialog_empty
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = artery.ui_preview.rich_state(true)
+        s.dialog = .NewDownload
+        s.new_dir.set(artery.ui_preview.DEMO_DIR)
+        s.new_conns = 2u64
+        ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
+    }
+}
+
+/// Settings dialog preview. Build: `blood build artery.ui_preview.settings.main`.
+namespace artery.ui_preview.settings
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = artery.ui_preview.rich_state(true)
+        s.dialog = .Settings
+        s.set_max = 2u64
+        s.set_conns = 2u64
+        s.set_dir.set(artery.ui_preview.DEMO_DIR)
+        s.set_dark = true
+        s.set_notify = true
+        ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
+    }
+}
+
+/// Light-theme preview. Build: `blood build artery.ui_preview.light.main`.
+namespace artery.ui_preview.light
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = artery.ui_preview.rich_state(false)
+        ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
+    }
+}
+
+/// Queued download selected, so the detail metadata and actions fit without scrolling.
+namespace artery.ui_preview.detail
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = artery.ui_preview.rich_state(true)
+        s.sel = .Some(6u64)
+        s.hist = []
+        s.hist_id = 6u64
+        ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
+    }
+}
+
+/// Toast stack preview. Build: `blood build artery.ui_preview.toast.main`.
+namespace artery.ui_preview.toast
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = artery.ui_preview.rich_state(true)
+        s.toasts.push(artery.ui_screen.Toast { id: 1u64, title: "Download complete", detail: "interstellar-2014-2160p.mkv", tone: .Ok, born_ms: artery.ui_preview.NOW_MS - 800u64 })
+        s.toasts.push(artery.ui_screen.Toast { id: 2u64, title: "Download failed", detail: "godot-4.3-stable-win64.exe — Connection reset by peer (10054)", tone: .Danger, born_ms: artery.ui_preview.NOW_MS - 400u64 })
+        ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
+    }
+}

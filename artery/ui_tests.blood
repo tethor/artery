@@ -1,0 +1,384 @@
+/// Headless interaction tests for the Artery UI state machine and draw tree.
+namespace artery.ui_tests
+
+fn mk_seg(start: u64, end: u64, done: u64, active: bool) -> artery.model.SegmentView {
+    artery.model.SegmentView { start: start, end: end, done: done, active: active }
+}
+
+fn mk_dl(id: u64, move name: str, move host: str, status: artery.model.Status, total: u64, downloaded: u64, connections: u64) -> artery.model.DownloadView {
+    let url = "https://${host}/${name}"
+    let path = "D:\\Downloads\\${name}"
+    let segs: Vec<artery.model.SegmentView> = [
+        mk_seg(0u64, total / 2u64, downloaded / 2u64, status is .Downloading),
+        mk_seg(total / 2u64, total, downloaded - downloaded / 2u64, false),
+    ]
+    artery.model.DownloadView {
+        id: id
+        url: url
+        file_name: name
+        host: host
+        path: path
+        total: total
+        downloaded: downloaded
+        speed_bps: if status is .Downloading { 12_000_000u64 } else { 0u64 }
+        eta_s: if status is .Downloading { 30u64 } else { 0u64 }
+        status: status
+        error: if status is .Failed { "Connection reset".clone() } else { "" }
+        connections: connections
+        segments: segs
+        added_ms: 500u64
+        completed_ms: if status is .Completed { 900u64 } else { 0u64 }
+        resumable: true
+    }
+}
+
+fn snap_of(move downloads: Vec<artery.model.DownloadView>) -> artery.model.Snapshot {
+    artery.model.Snapshot {
+        downloads: downloads
+        settings: artery.model.Settings { max_active: 3u64, connections: 8u64, dir: "D:\\Downloads".clone(), dark: true, notify: true }
+        total_speed_bps: 12_000_000u64
+        peak_speed_bps: 20_000_000u64
+        session_bytes: 1_048_576u64
+        active_count: 1u64
+        queued_count: 0u64
+        completed_count: 1u64
+        failed_count: 1u64
+        speed_history: [1_000_000u64, 2_000_000u64, 3_000_000u64]
+        engine_online: true
+        version: 1u64
+    }
+}
+
+fn empty_snap() -> artery.model.Snapshot {
+    snap_of([])
+}
+
+fn mixed_snap() -> artery.model.Snapshot {
+    snap_of([
+        mk_dl(1u64, "ubuntu-24.04.1-desktop-amd64.iso", "releases.ubuntu.com", .Downloading, 5_000_000u64, 2_500_000u64, 8u64),
+        mk_dl(2u64, "blender-4.2.0-windows-x64.zip", "download.blender.org", .Completed, 1_500_000u64, 1_500_000u64, 4u64),
+        mk_dl(3u64, "godot-4.3-stable-win64.exe", "downloads.tuxfamily.org", .Failed, 800_000u64, 100_000u64, 4u64),
+        mk_dl(4u64, "archlinux-2024.09.01-x86_64.iso", "mirror.rackspace.com", .Paused, 900_000u64, 300_000u64, 8u64),
+    ])
+}
+
+/// Adapter: `Scene.input_with` expects the update callback to return the command sink.
+fn on(mut s: artery.ui_screen.UiState, move msg: artery.ui_screen.Msg, move cmds: ui.Cmds<artery.ui_screen.Msg>) -> ui.Cmds<artery.ui_screen.Msg> {
+    let c = move cmds
+    artery.ui_screen.update(mut s, move msg, mut c)
+    c
+}
+
+fn type_into(mut w: ui.Scene<artery.ui_screen.Msg>, mut app: artery.ui_screen.UiState, id: ui.Id, text: str) {
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    w.input_with(mut app, .Focus { id: id }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let change = ui.FieldChange { operation: .Paste, text: text.clone(), selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 } }
+    assert w.edit_field_with(mut app, id, change, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+}
+
+test "new download dialog collects URL and Start pushes Command.Add" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(empty_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .NewDownload
+    assert w.a11y.node(artery.ui_screen.id_new_url()) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_new_start()) is .Some(_)
+
+    // Autofocus from the focus effect lands on the URL field; type a valid link.
+    let change = ui.FieldChange { operation: .Paste, text: "https://example.com/files/archive.zip", selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 } }
+    assert w.edit_field_with(mut app, artery.ui_screen.id_new_url(), change, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.new_url.value == "https://example.com/files/archive.zip"
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_conns("4") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.new_conns == 1u64
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    assert app.toasts.len() == 1u64
+    assert app.toasts[0u64].title == "Added to queue"
+
+    let cmds = artery.ui_screen.take_commands(mut app)
+    assert cmds.len() == 1u64
+    match cmds[0u64].clone() {
+        .Add { url, dir, connections, file_name } => {
+            assert url == "https://example.com/files/archive.zip"
+            assert dir == "D:\\Downloads"
+            assert connections == 4u64
+            assert file_name == ""
+        }
+        _ => assert false
+    }
+    assert artery.ui_screen.take_commands(mut app).len() == 0u64
+}
+
+test "invalid URL disables Start and never queues a command" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(empty_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let change = ui.FieldChange { operation: .Paste, text: "ftp://example.com/file.zip", selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 } }
+    assert w.edit_field_with(mut app, artery.ui_screen.id_new_url(), change, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let .Some(start) = w.a11y.node(artery.ui_screen.id_new_start()) else { assert false; return }
+    assert (start.flags & ui.DISABLED) != 0u8
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .NewDownload
+    assert artery.ui_screen.take_commands(mut app).len() == 0u64
+    // Cancel closes without a command.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_cancel() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    assert artery.ui_screen.take_commands(mut app).len() == 0u64
+}
+
+test "row pause and resume actions push Pause and Resume" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row_action(1u64, "act_pause") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c1 = artery.ui_screen.take_commands(mut app)
+    assert c1.len() == 1u64
+    match c1[0u64].clone() { .Pause(id) => assert id == 1u64, _ => assert false }
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row_action(4u64, "act_resume") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c2 = artery.ui_screen.take_commands(mut app)
+    assert c2.len() == 1u64
+    match c2[0u64].clone() { .Resume(id) => assert id == 4u64, _ => assert false }
+
+    // Detail panel primary action follows the selected row (row 1 is downloading -> Pause).
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_detail_primary() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c3 = artery.ui_screen.take_commands(mut app)
+    assert c3.len() == 1u64
+    match c3[0u64].clone() { .Pause(id) => assert id == 1u64, _ => assert false }
+}
+
+test "sidebar nav filters and search narrow the visible rows" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_row(1u64)) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_row(2u64)) is .Some(_)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_nav(.Completed) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.filter is .Completed
+    assert w.a11y.node(artery.ui_screen.id_row(2u64)) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_row(1u64)) is .None
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_nav(.Failed) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_row(3u64)) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_row(2u64)) is .None
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_nav(.All) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_row(4u64)) is .Some(_)
+
+    // Search by host.
+    let change = ui.FieldChange { operation: .Paste, text: "ubuntu", selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 } }
+    w.input_with(mut app, .Focus { id: artery.ui_screen.id_search() }, artery.ui_screen.draw, on)
+    assert w.edit_field_with(mut app, artery.ui_screen.id_search(), change, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.search.value == "ubuntu"
+    assert w.a11y.node(artery.ui_screen.id_row(1u64)) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_row(2u64)) is .None
+    assert w.a11y.node(artery.ui_screen.id_row(3u64)) is .None
+    assert w.a11y.node(artery.ui_screen.id_row(4u64)) is .None
+    // Clearing search restores the list.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row_action(1u64, "act_pause") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let _ = artery.ui_screen.take_commands(mut app)
+    app.search.set("")
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_row(2u64)) is .Some(_)
+}
+
+test "Ctrl+F focuses search, Escape clears selection, Space pauses and Delete removes" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.sel == .Some(1u64)
+
+    // Ctrl+F (cmd on Windows) focuses the search field.
+    w.input_with(mut app, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let ix = w.slab.shown.find(artery.ui_screen.id_search()) ?? 999999u64
+    assert ix != 999999u64
+    assert w.slab.shown.focus_anchor.to_u64() == ix
+
+    // Escape clears the selection.
+    w.input_with(mut app, .Key { key: .Escape, mods: ui.Mods {} }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.sel is .None
+
+    // Select row 1 again and toggle pause with Space.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row(1u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.sel == .Some(1u64)
+    w.input_with(mut app, .Focus { id: artery.ui_screen.id_row(1u64) }, artery.ui_screen.draw, on)
+    w.input_with(mut app, .Key { key: .Space, mods: ui.Mods {} }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c = artery.ui_screen.take_commands(mut app)
+    assert c.len() == 1u64
+    match c[0u64].clone() { .Pause(id) => assert id == 1u64, _ => assert false }
+
+    // Delete removes the selected row and clears selection.
+    w.input_with(mut app, .Key { key: .Delete, mods: ui.Mods {} }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let d = artery.ui_screen.take_commands(mut app)
+    assert d.len() == 1u64
+    match d[0u64].clone() { .Remove(id) => assert id == 1u64, _ => assert false }
+    assert app.sel is .None
+}
+
+test "settings Apply pushes UpdateSettings and closes" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_settings() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .Settings
+    assert w.a11y.node(artery.ui_screen.id_set_apply()) is .Some(_)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_max("2") }, artery.ui_screen.draw, on)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_conns("16") }, artery.ui_screen.draw, on)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_theme("Light") }, artery.ui_screen.draw, on)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_notify() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.set_max == 1u64 && app.set_conns == 3u64 && !app.set_dark && !app.set_notify
+
+    let change = ui.FieldChange { operation: .Paste, text: "E:\\Downloads", selection: ui.FieldSelection { anchor: 12u64, caret: 0u64 } }
+    w.input_with(mut app, .Focus { id: artery.ui_screen.id_set_dir() }, artery.ui_screen.draw, on)
+    assert w.edit_field_with(mut app, artery.ui_screen.id_set_dir(), change, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.set_dir.value == "E:\\Downloads"
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_apply() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    assert !app.dark
+    let cmds = artery.ui_screen.take_commands(mut app)
+    assert cmds.len() == 1u64
+    match cmds[0u64].clone() {
+        .UpdateSettings(s) => {
+            assert s.max_active == 2u64
+            assert s.connections == 16u64
+            assert s.dir == "E:\\Downloads"
+            assert !s.dark
+            assert !s.notify
+        }
+        _ => assert false
+    }
+}
+
+test "sidebar theme toggle flips local theme and pushes UpdateSettings" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dark
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_theme_opt("Light") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert !app.dark
+    let cmds = artery.ui_screen.take_commands(mut app)
+    assert cmds.len() == 1u64
+    match cmds[0u64].clone() {
+        .UpdateSettings(s) => {
+            assert !s.dark
+            assert s.max_active == 3u64 && s.connections == 8u64
+        }
+        _ => assert false
+    }
+}
+
+test "on_snapshot queues completion and failure toasts and tracks selected history" {
+    let app = artery.ui_screen.initial(mixed_snap())
+    artery.ui_screen.on_snapshot(mut app)
+    assert app.toasts.len() == 0u64
+    assert app.hist.len() == 1u64 && app.hist[0u64] == 12_000_000u64
+
+    app.snap.downloads[0u64].status = .Completed
+    app.snap.downloads[0u64].completed_ms = 1_000u64
+    artery.ui_screen.on_snapshot(mut app)
+    assert app.toasts.len() == 1u64
+    assert app.toasts[0u64].title == "Download complete"
+    assert app.toasts[0u64].tone is .Ok
+    assert app.toasts[0u64].detail == "ubuntu-24.04.1-desktop-amd64.iso"
+
+    // Failed transition for a download that was paused before.
+    app.snap.downloads[3u64].status = .Failed
+    app.snap.downloads[3u64].error = "Connection reset".clone()
+    artery.ui_screen.on_snapshot(mut app)
+    assert app.toasts.len() == 2u64
+    assert app.toasts[1u64].title == "Download failed"
+    assert app.toasts[1u64].tone is .Danger
+    assert std.text.contains(app.toasts[1u64].detail, "Connection reset")
+
+    // Reveal on a completed row fills reveal_request.
+    let sink = ui.Cmds.new<artery.ui_screen.Msg>()
+    artery.ui_screen.update(mut app, .Reveal(1u64), mut sink)
+    if app.reveal_request is .Some(p) {
+        assert p == "D:\\Downloads\\ubuntu-24.04.1-desktop-amd64.iso"
+    } else {
+        assert false
+    }
+}
+
+test "dismiss toast removes only that toast" {
+    let app = artery.ui_screen.initial(mixed_snap())
+    artery.ui_screen.on_snapshot(mut app)
+    app.snap.downloads[0u64].status = .Completed
+    artery.ui_screen.on_snapshot(mut app)
+    app.snap.downloads[3u64].status = .Failed
+    artery.ui_screen.on_snapshot(mut app)
+    assert app.toasts.len() == 2u64
+    let id = app.toasts[0u64].id
+    let sink = ui.Cmds.new<artery.ui_screen.Msg>()
+    artery.ui_screen.update(mut app, .DismissToast(id), mut sink)
+    assert app.toasts.len() == 1u64
+    assert app.toasts[0u64].title == "Download failed"
+}
+
+test "empty state renders its call to action and opens the dialog" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(empty_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_row(1u64)) is .None
+    // Empty-state action opens the new-download dialog.
+    let id = ui.key("app").child("shell").child("body").child("main").child("content").child("list_card").child("empty").child("empty_card").child("content").child("empty_act")
+    w.input_with(mut app, .Activate { id }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .NewDownload
+}

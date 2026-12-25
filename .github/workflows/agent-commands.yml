@@ -1,0 +1,171 @@
+name: Agent Commands
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: agent-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  agent:
+    name: Run /agent command
+    if: |
+      github.event.issue.pull_request != null &&
+      (startsWith(github.event.comment.body, '/agent') || startsWith(github.event.comment.body, ' /agent')) &&
+      (github.event.comment.user.login == github.repository_owner ||
+       github.event.comment.author_association == 'OWNER' ||
+       github.event.comment.author_association == 'MEMBER' ||
+       github.event.comment.author_association == 'COLLABORATOR')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.issue.number }}
+      COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+      COMMENT_BODY: ${{ github.event.comment.body }}
+    steps:
+      - name: Check for agent key
+        id: key
+        run: |
+          if [ -n "$OPENAI_API_KEY" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Reply when the agent is not configured
+        if: steps.key.outputs.present != 'true'
+        run: |
+          gh pr comment "$PR_NUMBER" --body "The agent is not configured on this repository yet. Add an \`OPENAI_API_KEY\` secret under Settings → Secrets and variables → Actions to enable \`/agent\` commands and AI reviews."
+
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/head
+          fetch-depth: 0
+
+      - name: Install Blood 0.0.23 (Linux, for agent checks)
+        if: steps.key.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          curl -sSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          mkdir -p /tmp/blood && tar -xzf /tmp/blood.tar.gz -C /tmp/blood
+          echo "/tmp/blood/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve PR refs, command and prompt
+        id: cmd
+        if: steps.key.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          BASE=$(gh pr view "$PR_NUMBER" --json baseRefName -q .baseRefName)
+          git fetch --no-tags origin "$BASE" 2>/dev/null || true
+          BASE_SHA=$(git merge-base "origin/$BASE" HEAD)
+          HEAD_SHA=$(git rev-parse HEAD)
+          echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+          rest=$(printf '%s' "$COMMENT_BODY" | sed -E '1s#^[[:space:]]*/?agent[[:space:]]*##I')
+          word=$(printf '%s' "$rest" | head -n 1 | awk '{print tolower($1)}')
+          case "$word" in
+            fix) mode="fix" ;;
+            review|explain|tests) mode="$word" ;;
+            *) mode="custom" ;;
+          esac
+          cross=$(gh pr view "$PR_NUMBER" --json isCrossRepository -q .isCrossRepository)
+          note=""
+          if [ "$mode" = "fix" ] && [ "$cross" = "true" ]; then
+            mode="custom"
+            note="Cross-repository PR: /agent fix cannot push to the fork, running as a read-only custom task instead."
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "note=$note" >> "$GITHUB_OUTPUT"
+
+          # Build the prompt file from the untrusted comment text using a quoted heredoc
+          # around the comment (no shell interpolation of the comment body).
+          {
+            echo "You are the Artery PR agent working on pull request #${PR_NUMBER}."
+            echo "Read AGENTS.md first: it is the repository contract (architecture, build/test commands, Blood v0.0.23 gotchas, definition of done)."
+            echo "Base commit: ${BASE_SHA}"
+            echo "Head commit: ${HEAD_SHA}"
+            echo 'Diff: `git diff '"${BASE_SHA}"'...'"${HEAD_SHA}"'`'
+            echo ""
+            echo "The maintainer requested (mode: \`${mode}\`):"
+            echo "---"
+            printf '%s\n' "$rest"
+            echo "---"
+            echo ""
+            cat <<'RULES'
+          Mode rules:
+          - `fix`: you MAY edit files in the repository. Make the smallest focused change that satisfies the request and the PR review findings. Then run `blood check artery/main.blood`, `blood test artery/engine_tests.blood` and `blood test artery/ui_tests.blood` if the toolchain is available, and report the exact commands and results. Do not run network downloads, do not commit or push (the workflow does that), do not touch `.github/workflows` unless explicitly asked, never edit LICENSE.
+          - `review`: do NOT edit files. Review the diff against AGENTS.md and reply with: Summary, Findings (blocking, file:line), Suggestions, Verdict (`APPROVE` or `REQUEST_CHANGES`).
+          - `explain`: do NOT edit files. Explain what the PR changes, why, and the risks/edge cases to watch.
+          - `tests`: do NOT edit files. Run `blood check artery/main.blood`, `blood test artery/engine_tests.blood`, `blood test artery/ui_tests.blood` (if available) and report results; if a test fails, explain the likely cause and the minimal fix.
+          - `custom`: read-only analysis unless the request explicitly asks for code changes; do NOT edit files in `custom` mode.
+
+          Keep the final answer concise Markdown (max ~50 lines), suitable to be posted as a PR comment. Do not include secrets or environment variables.
+          RULES
+          } > .agent-prompt.md
+          echo "prompt_bytes=$(wc -c < .agent-prompt.md)" >> "$GITHUB_OUTPUT"
+
+      - name: Run Codex
+        id: codex
+        if: steps.key.outputs.present == 'true'
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ env.OPENAI_API_KEY }}
+          sandbox: ${{ steps.cmd.outputs.mode == 'fix' && 'workspace-write' || 'read-only' }}
+          effort: medium
+          allow-users: ${{ github.repository_owner }}
+          output-file: ${{ runner.temp }}/agent.md
+          prompt-file: .agent-prompt.md
+
+      - name: Post agent comment
+        if: steps.key.outputs.present == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const num = Number(process.env.PR_NUMBER);
+            let body = '';
+            try { body = fs.readFileSync(process.env.RUNNER_TEMP + '/agent.md', 'utf8').trim(); } catch (e) {}
+            if (!body) body = '_The agent produced no output._';
+            if (body.length > 60000) body = body.slice(0, 60000) + '\n\n_(truncated)_';
+            const note = process.env.AGENT_NOTE || '';
+            const mode = process.env.AGENT_MODE || 'custom';
+            const header = `**Agent** · mode \`${mode}\` · requested by @${process.env.COMMENT_AUTHOR}\n\n`;
+            const footer = `\n\n---\n_Automated reply. Maintainer commands: \`/agent review\`, \`/agent explain\`, \`/agent tests\`, \`/agent fix\`, \`/merge\`._`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: num,
+              body: header + (note ? `> ${note}\n\n` : '') + body + footer,
+            });
+        env:
+          AGENT_NOTE: ${{ steps.cmd.outputs.note }}
+          AGENT_MODE: ${{ steps.cmd.outputs.mode }}
+
+      - name: Commit and push fixes
+        id: push
+        if: steps.key.outputs.present == 'true' && steps.cmd.outputs.mode == 'fix'
+        run: |
+          set -euo pipefail
+          rm -f .agent-prompt.md
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "artery-agent[bot]"
+          git config user.email "artery-agent@users.noreply.github.com"
+          git add -A
+          git commit -m "fix: apply /agent fix for #${PR_NUMBER}"
+          BRANCH=$(gh pr view "$PR_NUMBER" --json headRefName -q .headRefName)
+          git push origin "HEAD:${BRANCH}"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Mark the PR as agent-fixed
+        if: steps.key.outputs.present == 'true' && steps.cmd.outputs.mode == 'fix' && steps.push.outputs.pushed == 'true'
+        run: |
+          gh pr edit "$PR_NUMBER" --add-label "agent-fix"
+          gh pr comment "$PR_NUMBER" --body "Pushed \`$(git rev-parse --short HEAD)\` to the PR branch. CI and the AI review will re-run automatically."
