@@ -77,6 +77,14 @@ an existing one — the autopilot will label it and help scope it.
 - **Visual checks**: `artery.ui_preview.*` entries render PNGs headlessly; inspect the image before
   and after UI changes.
 
+## Cutting a release
+
+1. Make sure `main` is green (`CI` workflow) and `package.blood` version is bumped if needed.
+2. Tag and push: `git tag v0.1.1 && git push origin v0.1.1`.
+3. `release.yml` builds `artery.exe` on Windows, packages `artery-windows-x64.zip` with
+   `README.md` + `LICENSE`, writes `SHA256SUMS.txt`, and publishes the GitHub release with
+   generated notes. Verify the checksums locally with `Get-FileHash artery.exe -Algorithm SHA256`.
+
 ## Security & secrets
 
 - Never commit `OPENAI_API_KEY`, tokens, or `.toolchain/`.
