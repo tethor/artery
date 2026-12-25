@@ -19,13 +19,21 @@ artery/
   ui_screen.blood    Pure UI state machine: UiState, Msg, draw, update, on_snapshot, take_commands
   ui_tests.blood     Headless interaction tests (ui.Scene + FakeShell)
   ui_preview.blood   Preview entry points with rich demo data (headless PNG renders)
-  ui.blood           Runner wiring: pumps ui.app.Runner, bridges Snapshot/Command, explorer reveal
+  ui.blood           Runner wiring: pumps ui.app.Runner, bridges Snapshot/Command, reveal + picker
+  picker.blood       Native folder chooser wrapper (Windows SHBrowseForFolderW, macOS NSOpenPanel,
+                     Linux zenity/kdialog) behind the `artery.picker.PickerSys` extern service
   main.blood         Entry point: boots engine on a worker task, then runs the UI
+native/              C/ObjC FFI sources for the folder picker (picker_win.c, picker_mac.m, picker_linux.c)
   bench.blood        Engine CLI: benchmark + pause/resume/restart verification (prints BLAKE3)
   smoke.blood        Headless end-to-end: UI state machine -> Command.Add -> engine -> toasts
 package.blood        Blood package manifest (deps: ui, ui.app, http, http.tls)
 package.lock         Verified dependency lock (commit changes when deps change)
 ```
+
+The root `package.blood` declares the `blood_artery_*` FFI symbols and per-platform `Link` entries for
+`native/`. `ui_screen` stays pure: a Browse click sets `UiState.browse_request: Option<BrowseTarget>`;
+`ui.blood` calls `artery.picker.pick_folder(...)` and feeds the result back with
+`artery.ui_screen.apply_browse(mut state, picked)`.
 
 Rules of the architecture:
 

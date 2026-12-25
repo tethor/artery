@@ -56,8 +56,9 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
 1. Run `artery.exe` (portable, no installer).
 2. Press **Ctrl+N** (or **New Download**), paste a URL, pick connections (1 / 4 / 8 / 16, default 8)
    and Start. Up to 3 downloads run at once; the rest queue.
-3. Files go to `%USERPROFILE%\Downloads\Artery` (change the folder in **Settings**). Queue state lives
-   in `%LOCALAPPDATA%\Artery\state.json`.
+3. Files go to `%USERPROFILE%\Downloads\Artery`. Use the **Browse** button next to *Destination
+   folder* (New Download) or *Download folder* (Settings) to pick a folder with the native folder
+   chooser instead of typing it. Queue state lives in `%LOCALAPPDATA%\Artery\state.json`.
 4. Click a row to open the inspector: per-connection segment bars, transfer speed chart, metadata,
    Pause / Resume / Cancel / Retry / Reveal / Remove.
 5. Close the window and reopen it: active downloads come back as **Paused** with their progress and
@@ -130,8 +131,9 @@ The file map and contracts live in [`AGENTS.md`](AGENTS.md); the short version:
   amber/red status colors, radii, typography) and the widgets built directly on `ui.View` (cards,
   buttons, badges, progress bars, canvas icons, sparklines, inputs, segmented controls).
 - `ui.blood` pumps `ui.app.Runner` turns, pushes pending commands into the shared queue, feeds fresh
-  snapshots into `on_snapshot`, and implements “Reveal in folder” (`explorer.exe /select,<path>` on
-  Windows, `open -R` on macOS, `xdg-open` on Linux).
+  snapshots into `on_snapshot`, implements “Reveal in folder” (`explorer.exe /select,<path>` on
+  Windows, `open -R` on macOS, `xdg-open` on Linux), and runs the native folder chooser
+  (`artery/picker.blood` + `native/picker_*.c|.m`) when a dialog requests one.
 
 ### Blood APIs used
 
