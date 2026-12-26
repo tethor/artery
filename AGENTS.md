@@ -14,8 +14,10 @@ Artery is a native, multi-connection download manager (IDM-class) written 100% i
 artery/
   model.blood        Shared contract: Status, Settings (max_concurrent, speed_limit_kbps, ...), Header, DownloadView, SegmentView, Snapshot, Command
   engine.blood       Download engine: probe, segment planner, FIFO scheduler, global speed limit, filename dedupe, duplicate URLs, workers, retries, persistence, metrics
-  api.blood          Local loopback HTTP API (127.0.0.1:17890..17899, api.json token, /v1/health, /v1/add, /v1/resolve) + CLI handoff client
-  cli.blood          Pure CLI parser: Gui | ApiOnly | Add | Resolve | Help | HeadlessRender, --add/--dir/--conns/--resolve
+  api.blood          Local loopback HTTP API (127.0.0.1:17890..17899; /v1/health, /v1/pair, /v1/unpair, /v1/status, /v1/jobs, /v1/logs, /v1/add, /v1/resolve) + CLI handoff client
+  pairing.blood      Persistent extension pairing (paired.json): origin/id validation + pair_decision
+  log.blood          JSONL diagnostics log (artery.log, 512 KiB rotation), json_escape, log_line, tail
+  cli.blood          Pure CLI parser: Gui | ApiOnly | Add | Resolve | Logs | Doctor | Unpair | Help | HeadlessRender
   rakuten.blood      Rakuten Drive transfer adapter: URL/JSON parsers, catalog fetch (query + paginated list), signed /view URLs
   engine_tests.blood Pure unit tests for engine helpers, CLI parsing, API validation and Rakuten parsing (no network, no fs)
   ui_theme.blood     Design tokens (dark/light palettes), canvas icons, styled primitives, formatters
@@ -81,8 +83,8 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 34 pure tests, < 10 s
-blood test artery/ui_tests.blood            # 13 headless UI interaction tests, < 10 s
+blood test artery/engine_tests.blood        # 41 pure tests, < 10 s
+blood test artery/ui_tests.blood            # 18 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
 ```
@@ -159,10 +161,25 @@ alignment or overflow before claiming the UI is done.
 - **Persistence is a public contract**: `state.json` must stay backward compatible — add fields with
   defaults, never rename/remove existing ones. `Job.headers` (custom request headers) is persisted
   and defaults to `[]` for older state files.
-- **The loopback API (`artery/api.blood`) is a public contract**: `GET /v1/health` and
-  `POST /v1/add` are consumed by `browser-extension/` and `tools/rakuten-drive.mjs`; `api.json`
-  (`{"port":<n>,"token":"<hex>"}`) sits next to `state.json`. Keep token + Origin allowlist +
-  body cap checks in the pure `validate_add`/`route` helpers and cover changes in `engine_tests.blood`.
+- **The loopback API (`artery/api.blood`) is a public contract**: `GET /v1/health`,
+  `POST /v1/pair`, `POST /v1/unpair`, `GET /v1/status`, `GET /v1/jobs`, `GET /v1/logs`,
+  `POST /v1/add` and `POST /v1/resolve` are consumed by `browser-extension/` and
+  `tools/rakuten-drive.mjs`; `api.json` (`{"port":<n>,"token":"<hex>"}`) sits next to `state.json`.
+  Keep token + Origin allowlist + body cap checks in the pure `validate_add`/`route` helpers and
+  cover changes in `engine_tests.blood`.
+- **Uniform API errors**: every error body is `{"ok":false,"error":{"code","message","hint"}}`
+  built by `error_body`/`error_response`. Never echo tokens or cookie values. `/v1/pair` is the
+  only unauthenticated write endpoint: it requires an extension origin (`chrome-extension://<id>`
+  or `moz-extension://<uuid>`) or `X-Artery-Extension-Id: <32 chars [a-p]>` when `Origin` is absent;
+  first extension wins, the same id re-pairs (`paired: "known"`), another id gets `403
+  ALREADY_PAIRED`. Pairing lives in `paired.json` (`artery/pairing.blood`); the token stays per-run.
+- **Logging & diagnostics**: `artery/log.blood` appends JSONL to `artery.log` (rotated to `.1` at
+  512 KiB) from the API (`request`, `add accepted`, `pair`, `listening`, `shutdown`), the engine
+  (`engine started/stopped`, `job queued/started/completed/failed/requeued`, `catalog ...`) and the
+  CLI. Log header names only, never values. `--doctor` prints OK/FAIL checks and exits 1 on FAIL;
+  `--logs [--tail N]` prints the tail; `--unpair` resets pairing via the running instance when
+  present and always removes `paired.json`. `Snapshot.api_port`/`api_online`/`paired_extension`/
+  `last_api_error` mirror API state for the UI (all defaulted).
 - **Custom headers**: `Command.Add` keeps its old shape (no headers); `Command.AddRequest` carries
   `Vec<Header>`. `Range` and `Accept-Encoding: identity` are always applied after custom headers,
   and `redirect_headers` strips `Cookie`/`Authorization` when a redirect changes host.

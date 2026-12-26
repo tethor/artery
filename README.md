@@ -34,9 +34,11 @@ retained UI toolkit (`pkg/ui`).
 - **Robustness** — redirect following (signed CDN URLs), `Content-Disposition` / percent-decoded
   filenames with sanitization and collision suffixes, retries with backoff on `429`/`5xx`/early EOF,
   cooperative pause/cancel, single-stream fallback for servers without range support.
-- **Browser integration** — local loopback API, MV3 extension (link-grabber popup, context menus,
-  optional download interception) and the Rakuten Drive helper; see
+- **Browser integration** — local loopback API, MV3 extension (automatic pairing, download
+  interception on by default, link-grabber popup, context menus) and the Rakuten Drive helper; see
   [Browser integration](#browser-integration-download-with-artery).
+- **Diagnostics** — JSONL request/job log (`artery.log`), `--doctor` OK/FAIL report, `--logs`,
+  `--unpair` and a uniform API error envelope (`code`/`message`/`hint`).
 - **Desktop UI** — sidebar filters, KPI strip with sparkline, download rows with inline actions,
   detail inspector with per-connection progress, New download / Settings dialogs, toasts, status bar,
   dark + light themes.
@@ -243,9 +245,24 @@ Endpoints:
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `GET` | `/v1/health` | none | `{"ok":true,"name":"artery","version":"0.1.0","active":<n>,"queued":<n>}` |
-| `POST` | `/v1/add` | `X-Artery-Token: <token>` | Enqueue a download; returns `201 {"id":0,"queued":true}` |
-| `POST` | `/v1/resolve` | `X-Artery-Token: <token>` | Resolve a Rakuten Drive transfer link into its file catalog |
+| `GET` | `/v1/health` | none | `{"ok":true,"name":"artery","version":"0.1.0","port":<n>,"paired":<bool>,"active":<n>,"queued":<n>}` |
+| `POST` | `/v1/pair` | extension origin (or `X-Artery-Extension-Id`) | Pair the browser extension; returns the current token + `"paired":"new"\|"known"` |
+| `POST` | `/v1/unpair` | `X-Artery-Token` | Forget the paired extension (`paired.json`) |
+| `GET` | `/v1/status` | `X-Artery-Token` | Paths, pairing, counts, jobs, `last_error`, last 30 log lines |
+| `GET` | `/v1/jobs` | `X-Artery-Token` | `{"ok":true,"jobs":[...]}` (status, bytes, error, source, header names) |
+| `GET` | `/v1/logs?tail=N` | `X-Artery-Token` | Last `N` lines of `artery.log` (default 100, cap 500) |
+| `POST` | `/v1/add` | `X-Artery-Token` | Enqueue a download; returns `201 {"id":0,"queued":true}` |
+| `POST` | `/v1/resolve` | `X-Artery-Token` | Resolve a Rakuten Drive transfer link into its file catalog |
+
+All errors share one envelope (with the usual HTTP status):
+
+```json
+{"ok":false,"error":{"code":"UNAUTHORIZED","message":"Not paired. Open the Artery extension popup and click Connect.","hint":"Is Artery running? Pair with POST /v1/pair or copy the token from api.json."}}
+```
+
+Codes: `UNAUTHORIZED` (401), `FORBIDDEN_ORIGIN` / `ALREADY_PAIRED` (403), `BAD_REQUEST` (400),
+`NOT_FOUND` (404), `METHOD_NOT_ALLOWED` (405), `PAYLOAD_TOO_LARGE` (413),
+`UNSUPPORTED_MEDIA_TYPE` (415), `INTERNAL` (500/502).
 
 `POST /v1/add` body (`Content-Type: application/json`, at most 64 KiB):
 
@@ -266,7 +283,7 @@ Endpoints:
 
 When `url` is a Rakuten Drive transfer link, `/v1/add` enqueues the selected catalog entries
 (`indices`, 0-based, or `path`); at least one is required, so a link never expands to every file
-by accident (`400 {"ok":false,"error":"specify indices (or path)"}` otherwise).
+by accident (`400` with code `BAD_REQUEST` and message `specify indices (or path)` otherwise).
 
 `referrer`, `user_agent` and `cookies` become the `Referer`, `User-Agent` and `Cookie` request
 headers; `headers` are added on top. Custom headers are sent on the probe and every segment request
@@ -276,7 +293,58 @@ a redirect crosses to a different host so credentials never leak to a third-part
 Security: the API binds to loopback only; the token must match exactly (`401` otherwise). An
 `Origin` header, when present, must be a browser extension origin (`chrome-extension://` or
 `moz-extension://`, `403` otherwise) so ordinary web pages cannot enqueue downloads. Requests
-without `Origin` (curl, scripts) are allowed with a valid token. Cookies are never echoed back.
+without `Origin` (curl, scripts) are allowed with a valid token. Cookies are never echoed back and
+never written to the log.
+
+### Automatic pairing (no token copying)
+
+The browser extension pairs itself: it discovers the API on `127.0.0.1:17890..17899` and calls
+`POST /v1/pair` with `{name, version, extension_id}`. Artery approves the **first** extension
+automatically and persists it in `paired.json` next to `state.json`:
+
+```json
+{"extension_id":"chrome-extension://<id>","name":"Artery Download Helper","version":"0.3.0","secret":"<32 hex>","paired_at_ms":1798248610719}
+```
+
+- Same extension id later (after an Artery restart, a browser restart or an extension reload) →
+  approved again with `"paired":"known"` and the current per-run token.
+- A different extension id while paired → `403 ALREADY_PAIRED` with a hint to run
+  `artery.exe --unpair` (or **Reset pairing** in the extension options).
+- `POST /v1/pair` requires an extension origin (`chrome-extension://<id>` or `moz-extension://<uuid>`);
+  with no `Origin` header it only accepts `X-Artery-Extension-Id: <32 chars [a-p]>` (Chrome's
+  extension id alphabet). Web origins (`https://...`, `null`) are rejected with `FORBIDDEN_ORIGIN`.
+- The extension re-pairs automatically when a request returns `401` (token rotated by an Artery
+  restart) or the connection fails (app restarted on another port).
+- `api.json` still holds the per-run token for scripts and helpers (`tools/rakuten-drive.mjs`).
+
+### Diagnostics (`--doctor`, `--logs`, `--unpair`)
+
+Every request, pairing decision, add, job lifecycle event (queued → started → completed/failed, plus
+requeues) and CLI handoff is appended as JSONL to `artery.log` next to `state.json` (rotated to
+`artery.log.1` past 512 KiB). Tokens, cookies and `Authorization` values are never logged.
+
+```powershell
+.\artery.exe --doctor          # OK/FAIL report: API, pairing, counts, failed jobs, log tail; exit 1 on FAIL
+.\artery.exe --logs --tail 50  # print the last 50 log lines
+.\artery.exe --unpair          # reset pairing (via the running instance when present, always removes paired.json)
+```
+
+`--doctor` output looks like:
+
+```
+[OK] artery 0.1.0
+[OK] state dir: C:\Users\<you>\AppData\Local\Artery
+[OK] api.json: C:\Users\<you>\AppData\Local\Artery\api.json (port 17890)
+[OK] api: http://127.0.0.1:17890 (paired: yes)
+[OK] paired extension: Artery Download Helper (chrome-extension://<id>)
+[OK] jobs: 1 completed, 0 failed, 0 active, 0 queued
+[OK] log: C:\Users\<you>\AppData\Local\Artery\artery.log
+  | {"ts":...,"level":"info","src":"engine","msg":"job completed","detail":{"id":1,"bytes":10485760,"elapsed_ms":2314}}
+```
+
+Typical fixes: `[FAIL] api: not reachable` → start `artery.exe` (or `artery.exe --api-only`);
+`[FAIL] pairing` → open the extension popup and click **Connect**; `[FAIL] job …` → read the
+error message in the log.
 
 Headless mode (no window; useful for scripts and the extension):
 
@@ -297,20 +365,21 @@ curl -s -X POST http://127.0.0.1:17890/v1/add \
 
 [`browser-extension/`](browser-extension/) is a plain MV3 extension (no build step):
 
-1. Start Artery (`artery.exe` or `artery.exe --api-only`) and copy `port` + `token` from `api.json`.
+1. Start Artery (`artery.exe` or `artery.exe --api-only`).
 2. Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click
    **Load unpacked** and pick `browser-extension/`.
-3. Open the extension **Options**, paste the port and token, optionally enable **Intercept browser
-   downloads**, and click **Test connection**.
+3. Click the toolbar icon → **Connect**. No token copying: the extension discovers the port and
+   pairs automatically (the options page also connects on first open).
 
-Click the toolbar icon to open the **popup link grabber**: it scans the active tab for downloadable
-links (archives, media, documents, installers, `video`/`audio`/`img` sources and media resources
-seen by the browser), lets you tick the ones you want and queues them in one batch. Right-click a
-link → **Download with Artery**, or right-click the page → **Download all links on page with
-Artery** (up to 50). Enable interception so a site's own download button (including
-session-protected flows) is cancelled in the browser and downloaded by Artery instead. See
-[`browser-extension/README.md`](browser-extension/README.md) for Firefox notes, permissions
-rationale and security details.
+**Intercept browser downloads** is on by default: downloads the browser starts are cancelled and
+handed to Artery with the session cookies, referrer and User-Agent attached. The popup shows the
+connection status, the last handoff result, the intercept toggle and the **popup link grabber** —
+it scans the active tab for downloadable links (archives, media, documents, installers,
+`video`/`audio`/`img` sources and media resources seen by the browser), lets you tick the ones you
+want and queues them in one batch. Right-click a link → **Download with Artery**, or right-click
+the page → **Download all links on page with Artery** (up to 50). Failures show a notification with
+the app's error message and hint. See [`browser-extension/README.md`](browser-extension/README.md)
+for Firefox notes, troubleshooting, permissions rationale and security details.
 
 ### Rakuten Drive helper (`tools/rakuten-drive.mjs`)
 
@@ -366,10 +435,10 @@ in `state.json`, never the expiring signed URL, so a paused job re-resolves on r
 URL expires while a job is running (HTTP 403/410), the engine re-resolves it and requeues the job
 once (at most twice) and resumes from the preserved segment progress.
 
-Expired or unknown keys return `404 {"ok":false,"error":"This transfer link has expired or does not
-exist."}`. The catalog is also exposed to the UI as `Snapshot.link_catalog` / `link_catalog_error` /
-`link_catalog_url` via `Command.ResolveLink`, `Command.AddResolved` and `Command.ClearCatalog`
-(the file picker UI comes in a separate PR).
+Expired or unknown keys return `404` with code `NOT_FOUND` and message `This transfer link has
+expired or does not exist.`. The catalog is also exposed to the UI as `Snapshot.link_catalog` /
+`link_catalog_error` / `link_catalog_url` via `Command.ResolveLink`, `Command.AddResolved` and
+`Command.ClearCatalog` (the file picker UI comes in a separate PR).
 
 ## Contributing
 
