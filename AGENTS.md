@@ -31,6 +31,7 @@ artery/
   main.blood         Entry point: boots engine on a worker task, then runs the UI
 native/              C/ObjC FFI sources: folder picker (picker_win.c, picker_mac.m, picker_linux.c)
                      and desktop integration (sys_win.c, sys_mac.m, sys_linux.c)
+assets/              App icon: icon.svg (source), icon.png (512), icon-256.png (256), icon.ico (256 PNG)
   bench.blood        Engine CLI: benchmark + pause/resume/restart verification (prints BLAKE3)
   smoke.blood        Headless end-to-end: UI state machine -> Command.Add -> engine -> toasts
 browser-extension/   MV3 browser extension (background.js, options.html/js, README): handoff + interception

@@ -69,6 +69,13 @@ pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, s
             artery.ui_screen.on_snapshot(mut state)
             r.invalidate(ui.app.MAIN)
         }
+        // Toasts created by `on_snapshot` happen outside `update`, so arm the TTL tick here;
+        // `Msg.Tick` re-arms itself while any toast remains and clears `tick_pending` otherwise.
+        if state.toasts.len() > 0u64 && !state.tick_pending {
+            let _ = r.send(mut state, ui.app.MAIN, artery.ui_screen.Msg.Tick, |mut st, move m, mut cmds| {
+                artery.ui_screen.update(mut st, move m, mut cmds)
+            })
+        }
     }
     0u8
 }

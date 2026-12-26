@@ -1,5 +1,5 @@
 /// Headless end-to-end smoke: drives the real engine through the real UI state machine
-/// (New Download dialog -> Command.Add -> engine -> snapshot -> row + completion toast).
+/// (New download dialog -> Command.Add -> engine -> snapshot -> row + completion toast).
 /// Usage: smoke.exe <url> [connections]
 namespace artery.smoke
 
@@ -38,7 +38,7 @@ pub fn main() -> u8 {
             let initial = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> artery.model.Snapshot { s.clone() })
             let st = artery.ui_screen.initial(move initial)
             artery.ui_screen.on_snapshot(mut st)
-            // Open the New Download dialog through the real message handler, fill fields, submit.
+            // Open the New download dialog through the real message handler, fill fields, submit.
             let c = ui.Cmds.new<artery.ui_screen.Msg>()
             artery.ui_screen.update(mut st, .OpenNew, mut c)
             st.new_url.set(url.clone())

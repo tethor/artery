@@ -29,8 +29,6 @@ pub struct Palette {
     pub info_text: ui.Color
     pub track: ui.Color
     pub scrim: ui.Color
-    pub shadow: ui.Color
-    pub ring: ui.Color
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -46,10 +44,10 @@ pub fn palette(dark: bool) -> Palette {
             border_strong: ui.Color.from_rgb(0x35353cu32, 1.0)
             text: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
             muted: ui.Color.from_rgb(0xa1a1aau32, 1.0)
-            subtle: ui.Color.from_rgb(0x7c7c87u32, 1.0)
+            subtle: ui.Color.from_rgb(0x8a8a94u32, 1.0)
             faint: ui.Color.from_rgb(0x55555fu32, 1.0)
             accent: ui.Color.from_rgb(0xdc2626u32, 1.0)
-            accent_hover: ui.Color.from_rgb(0xe5484du32, 1.0)
+            accent_hover: ui.Color.from_rgb(0xc81e24u32, 1.0)
             accent_text: ui.Color.from_rgb(0xfca5a5u32, 1.0)
             ok: ui.Color.from_rgb(0x10b981u32, 1.0)
             ok_text: ui.Color.from_rgb(0x34d399u32, 1.0)
@@ -61,8 +59,6 @@ pub fn palette(dark: bool) -> Palette {
             info_text: ui.Color.from_rgb(0x60a5fau32, 1.0)
             track: ui.Color.from_rgb(0x27272au32, 1.0)
             scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.66)
-            shadow: ui.Color.srgb(0u8, 0u8, 0u8, 0.55)
-            ring: ui.Color.from_rgb(0xf87171u32, 1.0)
         }
     } else {
         Palette {
@@ -76,7 +72,7 @@ pub fn palette(dark: bool) -> Palette {
             border_strong: ui.Color.from_rgb(0xd4d4d8u32, 1.0)
             text: ui.Color.from_rgb(0x09090bu32, 1.0)
             muted: ui.Color.from_rgb(0x52525bu32, 1.0)
-            subtle: ui.Color.from_rgb(0x71717au32, 1.0)
+            subtle: ui.Color.from_rgb(0x6b6b75u32, 1.0)
             faint: ui.Color.from_rgb(0xa1a1aau32, 1.0)
             accent: ui.Color.from_rgb(0xdc2626u32, 1.0)
             accent_hover: ui.Color.from_rgb(0xb91c1cu32, 1.0)
@@ -84,15 +80,13 @@ pub fn palette(dark: bool) -> Palette {
             ok: ui.Color.from_rgb(0x059669u32, 1.0)
             ok_text: ui.Color.from_rgb(0x047857u32, 1.0)
             warn: ui.Color.from_rgb(0xd97706u32, 1.0)
-            warn_text: ui.Color.from_rgb(0xb45309u32, 1.0)
+            warn_text: ui.Color.from_rgb(0x92400eu32, 1.0)
             danger: ui.Color.from_rgb(0xdc2626u32, 1.0)
             danger_text: ui.Color.from_rgb(0xb91c1cu32, 1.0)
             info: ui.Color.from_rgb(0x2563ebu32, 1.0)
             info_text: ui.Color.from_rgb(0x1d4ed8u32, 1.0)
             track: ui.Color.from_rgb(0xe4e4e7u32, 1.0)
             scrim: ui.Color.srgb(0x09u8, 0x09u8, 0x0bu8, 0.42)
-            shadow: ui.Color.srgb(0x09u8, 0x09u8, 0x0bu8, 0.22)
-            ring: ui.Color.from_rgb(0xdc2626u32, 1.0)
         }
     }
 }
@@ -113,14 +107,22 @@ fn text_pad() -> ui.Insets {
     ui.Insets { left: 0.0, top: 0.0, right: 2.5, bottom: 0.0 }
 }
 
+// Hug-width text with a few points of slack: DirectWrite can shape a label slightly wider than
+// the layout probe measured, which makes the renderer ellipsize a label that should fit exactly.
+const TEXT_SLACK: f32 = 4.0
+
 pub fn text<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
-    let st = v.style(ui.Style { font: font_of(size, face), color: .Some(color), pad: text_pad() })
-    v.text(key, s, st)
+    let f = font_of(size, face)
+    let w = v.measure_text(s, f) + 2.5 + TEXT_SLACK
+    let st = v.style(ui.Style { font: f, color: .Some(color), pad: text_pad() })
+    v.text_box(key, s, .Fixed { pt: w }, .Hug, st)
 }
 
 pub fn text_tab<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
-    let st = v.style(ui.Style { font: font_tab(size, face), color: .Some(color), pad: text_pad() })
-    v.text(key, s, st)
+    let f = font_tab(size, face)
+    let w = v.measure_text(s, f) + 2.5 + TEXT_SLACK
+    let st = v.style(ui.Style { font: f, color: .Some(color), pad: text_pad() })
+    v.text_box(key, s, .Fixed { pt: w }, .Hug, st)
 }
 
 pub fn text_w<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing) {
@@ -144,39 +146,9 @@ pub fn text_line_tab<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face
     v.text_box(key, s, w, .Fixed { pt: size * 1.55 }, st)
 }
 
-pub fn text_aligned<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing, align: ui.TextAlign) {
-    let st = v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(color), pad: text_pad() })
-    v.text_box(key, s, w, .Hug, st)
-}
-
-pub fn text_spaced<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, spacing: f32) {
-    let _ = spacing
+pub fn text_spaced<Msg>(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
     let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color), pad: text_pad() })
     v.text(key, s, st)
-}
-
-/// Shorten `text` with a trailing ellipsis so it measures within `max_w` points.
-/// Returns the original text unchanged when it already fits.
-pub fn fit_text<Msg>(mut v: ui.View<Msg>, text: str, max_w: f32, size: f32, face: u8) -> str {
-    if text.len == 0u64 || !(max_w > 0.0) { return "" }
-    let f = font_of(size, face)
-    if v.measure_text(text, f) <= max_w { return text.clone() }
-    let ell = "…"
-    let budget = max_w - v.measure_text(ell, f)
-    if !(budget > 0.0) { return ell.clone() }
-    let out: str = ""
-    let at: u64 = 0
-    while at < text.len {
-        let c = std.text.decode_char(text, at)
-        let next = at + c.len
-        if next > text.len { break }
-        if v.measure_text(text[0..next], f) > budget { break }
-        out = text[0..next].clone()
-        at = next
-    }
-    if out.len == 0u64 { return ell.clone() }
-    out.push(ell)
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +175,7 @@ pub enum Icon {
     Check
     Gauge
     ArrowUp
+    Bolt
 }
 
 fn ip(x: f32, y: f32, k: f32) -> ui.canvas.Pt {
@@ -216,6 +189,47 @@ fn line(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, k: f32, st: ui
 fn idot(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color, k: f32) {
     let st = ui.canvas.StrokeStyle { width: r * 2.0 * k, ink, caps: ui.CAP_ROUND }
     c.line(ip(x, y - 0.06, k), ip(x, y + 0.06, k), st)
+}
+
+/// Blood lightning bolt with a drop at its lower tip, in 16x16 units (`k = size / 16`).
+/// `bright` paints the left/upper facets and `dark` the right facets and drop shadow side.
+fn draw_bolt(mut c: ui.canvas.Ctx, k: f32, bright: ui.Color, dark: ui.Color) {
+    let a = ip(11.125, 1.625, k)
+    let b = ip(4.75, 9.125, k)
+    let c0 = ip(7.4375, 9.125, k)
+    let d = ip(6.625, 12.5, k)
+    let e = ip(11.25, 7.8125, k)
+    let f = ip(8.5, 7.8125, k)
+    // Base deep-red facets.
+    c.tri_solid(a, b, c0, dark, 0u32)
+    c.tri_solid(a, c0, f, dark, 0u32)
+    c.tri_solid(c0, d, e, dark, 0u32)
+    c.tri_solid(c0, e, f, dark, 0u32)
+    // Bright left/upper facets.
+    c.tri_solid(a, b, c0, bright, 0u32)
+    let g = ip(8.9375, 4.5, k)
+    c.tri_solid(a, c0, g, bright, 0u32)
+    let q = ip(9.34375, 8.46875, k)
+    c.tri_solid(c0, d, q, bright, 0u32)
+    // Drop bulb at the lower tip, with a dark crescent on the right.
+    let cx = 6.875 * k
+    let cy = 13.4375 * k
+    let r = 1.25 * k
+    let dst = ui.canvas.StrokeStyle { width: r * 2.0, ink: dark, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx, cy + 0.05 * k), dst)
+    let bst = ui.canvas.StrokeStyle { width: r * 1.72, ink: bright, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(cx - 0.18 * k, cy - 0.06 * k), ui.canvas.Pt.new(cx - 0.18 * k, cy + 0.02 * k), bst)
+}
+
+/// Two-tone brand bolt (bright `#ef4444` left facets, deep `#991b1b` right facets + drop).
+pub fn brand_bolt<Msg>(mut v: ui.View<Msg>, key: str, size: f32) {
+    let k = size / 16.0
+    let bright = ui.Color.from_rgb(0xef4444u32, 1.0)
+    let dark = ui.Color.from_rgb(0x991b1bu32, 1.0)
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        draw_bolt(mut c, k, bright, dark)
+    }
+    v.decorative()
 }
 
 pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, glyph: Icon, size: f32, ink: ui.Color) {
@@ -346,6 +360,7 @@ pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, glyph: Icon, size: f32, ink: ui.
                 line(mut c, 4.2, 7.2, 8.0, 3.4, k, st)
                 line(mut c, 8.0, 3.4, 11.8, 7.2, k, st)
             }
+            .Bolt => draw_bolt(mut c, k, ink, ink)
         }
     }
     v.decorative()
@@ -386,11 +401,11 @@ pub fn card_style(p: Palette, radius: f32) -> ui.Style {
     }
 }
 
-pub fn input_style(p: Palette, focus: ui.Id) -> ui.Style {
+pub fn input_style(p: Palette, focus: ui.Id, invalid: bool) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg)
         border_w: 1.0
-        border: .Some(p.border_strong)
+        border: .Some(if invalid { p.danger } else { p.border_strong })
         radius: 8.0
         pad: ui.Insets.xy(10.0, 8.0)
         color: .Some(p.text)
@@ -399,9 +414,9 @@ pub fn input_style(p: Palette, focus: ui.Id) -> ui.Style {
     }
 }
 
-pub fn input<Msg>(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField, p: Palette, send: |move ui.FieldChange| -> Msg) {
+pub fn input<Msg>(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField, p: Palette, invalid: bool, send: |move ui.FieldChange| -> Msg) {
     let id = v.scope_id().child(key)
-    let st = v.style(input_style(p, id))
+    let st = v.style(input_style(p, id, invalid))
     v.text_field(key, hint, f, ui.FieldSpec { style: st, w: .Fill, h: .Fixed { pt: 36.0 } }, |move c| send(move c))
 }
 
@@ -509,7 +524,7 @@ pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: BtnKind, siz
             opacity: 0.42
         })
         v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: h }, align: .Center, justify: .Center }, |mut v| {
-            v.describe(ui.DISABLED, "")
+            v.describe(ui.DISABLED, label)
             let tst = v.style(ui.Style { font, color: .Some(fg) })
             v.text_box("label", label, .Hug, .Hug, tst)
         })
@@ -538,6 +553,7 @@ pub fn button_icon<Msg>(mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, 
     let pt = btn_pt(size)
     let px = btn_pad_x(size)
     let py = btn_pad_y(size)
+    let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(bg)
         hover_bg: .Some(hover)
@@ -548,11 +564,12 @@ pub fn button_icon<Msg>(mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, 
         radius: 8.0
         pad: ui.Insets.xy(px, py)
         opacity: if disabled { 0.42 } else { 1.0 }
+        focus_for: id
     })
     v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: h }, align: .Center, gap: 6.0 }, |mut v| {
         if disabled {
             let _ = move msg
-            v.describe(ui.DISABLED, "")
+            v.describe(ui.DISABLED, label)
         } else {
             v.describe(0u8, label)
             v.on_click(move msg)
@@ -569,6 +586,7 @@ pub fn button_wide<Msg>(mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, 
     let pt = btn_pt(size)
     let px = btn_pad_x(size)
     let py = btn_pad_y(size)
+    let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(bg)
         hover_bg: .Some(hover)
@@ -579,11 +597,12 @@ pub fn button_wide<Msg>(mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, 
         radius: 8.0
         pad: ui.Insets.xy(px, py)
         opacity: if disabled { 0.42 } else { 1.0 }
+        focus_for: id
     })
     v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: 7.0 }, |mut v| {
         if disabled {
             let _ = move msg
-            v.describe(ui.DISABLED, "")
+            v.describe(ui.DISABLED, label)
         } else {
             v.describe(0u8, label)
             v.on_click(move msg)
@@ -618,8 +637,8 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, 
         let st = v.style(ui.Style {
             font: ui.Font.sized(0.0, 0u8)
             bg: .Some(ui.Color.clear())
-            hover_bg: .Some(p.surface2)
-            pressed_bg: .Some(p.elevated)
+            hover_bg: .Some(p.accent.with_alpha(if p.dark { 0.22 } else { 0.12 }))
+            pressed_bg: .Some(p.accent.with_alpha(if p.dark { 0.3 } else { 0.18 }))
             radius: 7.0
             pad: ui.Insets.zero()
             focus_for: action_id
@@ -794,7 +813,9 @@ pub fn switch<Msg>(mut v: ui.View<Msg>, key: str, checked: bool, p: Palette, mov
         shadow_dy: 1.0
         shadow_alpha: 0.35
     })
-    v.stack(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 } }) { mut v =>
+    let id = v.scope_id().child(key)
+    let sw_st = v.style(ui.Style { focus_for: id, radius: 11.0 })
+    v.stack(key, ui.Box { style: sw_st, w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 } }) { mut v =>
         v.describe_switch(checked)
         v.on_click(move msg)
         v.rect("track", ui.Box { w: .Fill, h: .Fill, style: track_st })
@@ -832,21 +853,27 @@ fn ext_is(name: str, list: [str]) -> bool {
     for ext in list {
         let e = ext.len
         if n > e + 1u64 {
-            let tail = name[n - e..n]
-            let dot = name[n - e - 1u64..n - e]
-            if dot == "." && tail == ext { return true }
+            if std.text.byte(name, n - e - 1u64) == 46u8 {
+                let ok = true
+                for j in 0..e {
+                    let b = std.text.byte(name, n - e + j)
+                    let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+                    if lb != std.text.byte(ext, j) { ok = false; break }
+                }
+                if ok { return true }
+            }
         }
     }
     false
 }
 
-/// Returns the short uppercase type label and tone for a file name.
+/// Returns the short uppercase type label and tone for a file name (extension is case-insensitive).
 pub fn file_info(name: str) -> (str, FileTone) {
     if ext_is(name, ["zip", "7z", "rar", "tar", "gz", "xz", "bz2"]) { return ("ZIP", .Archive) }
-    if ext_is(name, ["iso", "img", "dmg", "vhd"]) { return ("ISO", .Disk) }
-    if ext_is(name, ["mkv", "mp4", "mov", "webm", "avi", "m4v"]) { return ("MKV", .Video) }
+    if ext_is(name, ["iso", "img", "vhd"]) { return ("ISO", .Disk) }
+    if ext_is(name, ["mkv", "mp4", "mov", "webm", "avi", "m4v"]) { return ("VID", .Video) }
     if ext_is(name, ["exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage"]) { return ("EXE", .App) }
-    if ext_is(name, ["pdf", "doc", "docx", "txt", "md", "epub"]) { return ("PDF", .Doc) }
+    if ext_is(name, ["pdf", "doc", "docx", "txt", "md", "epub"]) { return ("DOC", .Doc) }
     if ext_is(name, ["png", "jpg", "jpeg", "gif", "webp", "svg"]) { return ("IMG", .Video) }
     if ext_is(name, ["mp3", "flac", "wav", "ogg"]) { return ("AUD", .Archive) }
     ("FILE", .Other)
@@ -891,7 +918,10 @@ fn unit_of(n: u64) -> (f64, str) {
 }
 
 fn split_unit(n: u64) -> (str, str) {
-    let (v, u) = unit_of(n)
+    let (v0, u0) = unit_of(n)
+    // Promote when the integer-rounded value would read as the next unit (e.g. 1048575 B -> 1.00 MB).
+    let v = if u0 != "B" && v0 >= 999.5 { v0 / 1024.0 } else { v0 }
+    let u = if u0 == "B" || v0 < 999.5 { u0 } else if u0 == "KB" { "MB" } else if u0 == "MB" { "GB" } else { "TB" }
     if u == "B" { return ("${n}", u) }
     if v < 10.0 { return (fixed(v, 2u64), u) }
     if v < 100.0 { return (fixed(v, 1u64), u) }
@@ -920,15 +950,25 @@ pub fn fmt_speed(bps: u64) -> str {
 pub fn fmt_eta(secs: u64) -> str {
     if secs == 0u64 { return "" }
     if secs < 60u64 { return "${secs}s left" }
-    if secs < 3600u64 { return "${secs / 60u64}m ${secs % 60u64}s left" }
-    "${secs / 3600u64}h ${(secs % 3600u64) / 60u64}m left"
+    if secs < 3600u64 {
+        let m = secs / 60u64
+        let s = secs % 60u64
+        if s == 0u64 { return "${m}m left" }
+        return "${m}m ${s}s left"
+    }
+    let h = secs / 3600u64
+    let m = (secs % 3600u64) / 60u64
+    if m == 0u64 { "${h}h left" } else { "${h}h ${m}m left" }
+}
+
+pub fn fmt_ratio_pct(ratio: f32) -> str {
+    if !std.f32.is_finite(ratio) { return "0%" }
+    "${std.f32.round(ui.clamp01(ratio) * 100.0).to_u64()}%"
 }
 
 pub fn fmt_pct(done: u64, total: u64) -> str {
     if total == 0u64 { return if done > 0u64 { "100%" } else { "0%" } }
-    let pct = (done.to_f64() / total.to_f64()) * 100.0
-    let clamped = if pct > 100.0 { 100.0 } else { pct }
-    "${std.f32.round(clamped.to_f32()).to_u64()}%"
+    fmt_ratio_pct(done.to_f32() / total.to_f32())
 }
 
 pub fn fmt_relative(now_ms: u64, then_ms: u64) -> str {

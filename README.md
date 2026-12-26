@@ -1,5 +1,7 @@
 # Artery — a download manager written in Blood
 
+<p align="center"><img src="assets/icon.png" width="96" alt="Artery icon"></p>
+
 Artery is a lightweight, native, multi-connection download manager (an IDM-class accelerator) built
 entirely in [Blood](https://github.com/anomalyco/blood) `v0.0.23` ([blood-lang.org](https://blood-lang.org),
 created by Kit Langton / Anomaly), with a polished shadcn-style desktop interface on Blood's own
@@ -30,7 +32,7 @@ retained UI toolkit (`pkg/ui`).
   optional download interception) and the Rakuten Drive helper; see
   [Browser integration](#browser-integration-download-with-artery).
 - **Desktop UI** — sidebar filters, KPI strip with sparkline, download rows with inline actions,
-  detail inspector with per-connection progress, New Download / Settings dialogs, toasts, status bar,
+  detail inspector with per-connection progress, New download / Settings dialogs, toasts, status bar,
   dark + light themes.
 
 [![Release](https://img.shields.io/github/v/release/tethor/artery?label=release&color=c81e32)](https://github.com/tethor/artery/releases/latest)
@@ -69,10 +71,10 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
 ## Usage
 
 1. Run `artery.exe` (portable, no installer).
-2. Press **Ctrl+N** (or **New Download**), paste a URL, pick connections (1 / 4 / 8 / 16, default 8)
+2. Press **Ctrl+N** (or **New download**), paste a URL, pick connections (1 / 4 / 8 / 16, default 8)
    and Start. Up to 3 downloads run at once; the rest queue.
 3. Files go to `%USERPROFILE%\Downloads\Artery`. Use the **Browse** button next to *Destination
-   folder* (New Download) or *Download folder* (Settings) to pick a folder with the native folder
+   folder* (New download) or *Download folder* (Settings) to pick a folder with the native folder
    chooser instead of typing it. Queue state lives in `%LOCALAPPDATA%\Artery\state.json`.
 4. Click a row to open the inspector: per-connection segment bars, transfer speed chart, metadata,
    Pause / Resume / Cancel / Retry / Reveal / Remove.
