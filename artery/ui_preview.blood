@@ -95,6 +95,13 @@ fn rich_snapshot(dark: bool) -> artery.model.Snapshot {
         speed_limit_kbps: 5120u64
         clipboard_watch: false
         shutdown_when_done: false
+        categories: [
+            artery.model.CategoryRule { name: "Videos".clone(), extensions: "mp4,mkv,webm".clone(), dir: "Videos".clone() },
+            artery.model.CategoryRule { name: "Docs".clone(), extensions: "pdf,docx".clone(), dir: "Docs".clone() },
+        ]
+        open_folder_when_done: true
+        locale: "en".clone()
+        accent: 0u64
     }
     let downloads: Vec<artery.model.DownloadView> = [
         dl(
@@ -413,6 +420,10 @@ pub fn main() -> u8 {
         s.set_notify = true
         s.set_clipboard = true
         s.set_shutdown = false
+        s.set_open_folder = true
+        s.set_locale = "en".clone()
+        s.set_accent = 0u64
+        s.set_categories = s.snap.settings.categories.clone()
         ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
     }
 }

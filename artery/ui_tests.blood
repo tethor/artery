@@ -841,9 +841,9 @@ test "catalog helpers filter, select and summarize files" {
     assert artery.ui_screen.selected_indices(files.clone(), [true]).len() == 1u64
     let (cnt, bytes) = artery.ui_screen.catalog_selection_totals(files.clone(), checked)
     assert cnt == 2u64 && bytes == 1_560_576u64
-    assert artery.ui_screen.catalog_summary(cat) == "3 files · 3.49 MB"
-    assert artery.ui_screen.expiry_hint(1_800_730_692u64) == "Expires 2027-01-23"
-    assert artery.ui_screen.expiry_hint(0u64) == ""
+    assert artery.ui_screen.catalog_summary("en", cat) == "3 files · 3.49 MB"
+    assert artery.ui_screen.expiry_hint("en", 1_800_730_692u64) == "Expires 2027-01-23"
+    assert artery.ui_screen.expiry_hint("en", 0u64) == ""
 }
 
 test "picker error state retries and cancel clears the catalog" {
@@ -990,8 +990,8 @@ test "detail shows source chip, header names and a failed error box" {
     assert artery.ui_screen.source_chip_label("HLS") == "HLS"
     assert artery.ui_screen.source_chip_label("Direct") == ""
     assert artery.ui_screen.source_chip_label("") == ""
-    assert artery.ui_screen.headers_line(["Cookie", "Referer", "User-Agent"]) == "Custom headers: Cookie, Referer, User-Agent"
-    assert artery.ui_screen.headers_line([]) == ""
+    assert artery.ui_screen.headers_line("en", ["Cookie", "Referer", "User-Agent"]) == "Custom headers: Cookie, Referer, User-Agent"
+    assert artery.ui_screen.headers_line("en", []) == ""
     assert artery.ui_screen.clamp_text("short", 10u64) == "short"
     assert artery.ui_screen.clamp_text("abcdefghij", 4u64) == "abcd…"
 
@@ -1039,8 +1039,8 @@ test "HLS URL detection, SHA-256 parsing and free-space formatting" {
     assert artery.ui_screen.sha256_invalid("abc")
     assert artery.ui_screen.sha256_invalid(bad)
 
-    assert artery.ui_screen.free_space_label(0u64) == ""
-    assert artery.ui_screen.free_space_label(536_870_912_000u64) == "500 GB free"
+    assert artery.ui_screen.free_space_label("en", 0u64) == ""
+    assert artery.ui_screen.free_space_label("en", 536_870_912_000u64) == "500 GB free"
     assert artery.ui_screen.detail_limit_choice(0u64) == 0u64
     assert artery.ui_screen.detail_limit_choice(1024u64) == 1u64
     assert artery.ui_screen.detail_limit_choice(5120u64) == 2u64
@@ -1297,8 +1297,8 @@ test "history and schedule pure helpers" {
     let by_name = artery.ui_screen.filter_history(entries.clone(), "UBUNTU")
     assert by_name.len() == 1u64 && by_name[0u64] == 2u64
     assert artery.ui_screen.filter_history(entries.clone(), "zzz").len() == 0u64
-    assert artery.ui_screen.history_clear_prompt(1u64) == "Clear 1 entry?"
-    assert artery.ui_screen.history_clear_prompt(4u64) == "Clear 4 entries?"
+    assert artery.ui_screen.history_clear_prompt("en", 1u64) == "Clear 1 entry?"
+    assert artery.ui_screen.history_clear_prompt("en", 4u64) == "Clear 4 entries?"
 
     let s = artery.ui_screen.initial(empty_snap())
     s.new_start = 2u64
@@ -1483,4 +1483,281 @@ test "detail scheduling controls emit SetStartAt and row shows Scheduled" {
     let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
     assert w.a11y.node(artery.ui_screen.id_detail_delay()) is .None
     assert w.a11y.node(artery.ui_screen.id_detail_start_now()) is .None
+}
+
+test "accent palettes are distinct and meet contrast targets" {
+    assert artery.ui_theme.accent_name(0u64) == "Crimson"
+    assert artery.ui_theme.accent_name(1u64) == "Azure"
+    assert artery.ui_theme.accent_name(2u64) == "Emerald"
+    assert artery.ui_theme.accent_name(3u64) == "Amber"
+    assert artery.ui_theme.accent_name(4u64) == "Violet"
+    assert artery.ui_theme.accent_index(2u64) == 2u64
+    assert artery.ui_theme.accent_index(9u64) == 0u64
+    let seen: Vec<u32> = []
+    for i in 0..artery.ui_theme.ACCENT_COUNT {
+        let base = artery.ui_theme.accent_base_hex(i)
+        for j in 0..seen.len() { assert seen[j] != base }
+        seen.push(base)
+        for d in 0..2u64 {
+            let dark = d == 0u64
+            let hov = artery.ui_theme.accent_hover_hex(dark, i)
+            let prs = artery.ui_theme.accent_pressed_hex(dark, i)
+            assert hov != base && prs != base && hov != prs
+            // White text on accent/hover/pressed must reach WCAG AA normal text (4.5:1).
+            assert artery.ui_theme.contrast_ratio(0xffffffu32, base) >= 4.5
+            assert artery.ui_theme.contrast_ratio(0xffffffu32, hov) >= 4.5
+            assert artery.ui_theme.contrast_ratio(0xffffffu32, prs) >= 4.5
+            // Accent must stay visible against the surface it sits on (non-text 3:1).
+            let surface = if dark { 0x0b0b0du32 } else { 0xfafafau32 }
+            assert artery.ui_theme.contrast_ratio(base, surface) >= 3.0
+            let p = artery.ui_theme.palette(dark, i)
+            let p_next = artery.ui_theme.palette(dark, (i + 1u64) % artery.ui_theme.ACCENT_COUNT)
+            assert p.accent != p_next.accent
+            let tk = artery.ui_theme.accent_tokens(dark, i)
+            assert p.accent == tk.accent && p.accent_hover == tk.accent_hover
+        }
+    }
+    assert artery.ui_theme.relative_luminance(0x000000u32) == 0.0
+    assert artery.ui_theme.contrast_ratio(0xffffffu32, 0x000000u32) > 20.9
+    assert artery.ui_theme.contrast_ratio(0x808080u32, 0x808080u32) > 0.99
+    // Default accent (0) is still crimson #dc2626.
+    assert artery.ui_theme.accent_base_hex(0u64) == 0xdc2626u32
+}
+
+test "i18n tables cover every key and fall back cleanly" {
+    let keys = artery.ui_screen.i18n_keys()
+    assert keys.len() >= 290u64
+    for k in keys {
+        assert artery.ui_screen.t("en", k.clone()) != k
+        assert artery.ui_screen.t("es", k.clone()) != k
+    }
+    assert artery.ui_screen.t("en", "nav.all") == "All downloads"
+    assert artery.ui_screen.t("es", "nav.all") == "Todas las descargas"
+    assert artery.ui_screen.t("es", "new.title") == "Nueva descarga"
+    assert artery.ui_screen.t("es", "settings.title") == "Ajustes"
+    assert artery.ui_screen.t("es", "status.completed") == "Completada"
+    assert artery.ui_screen.t("es", "history.title") == "Historial"
+    assert artery.ui_screen.t("es", "settings.apply") == "Aplicar"
+    assert artery.ui_screen.t("es", "new.limit.default") == "Predeterminado"
+    assert artery.ui_screen.t("es", "new.hint.multi") == "{n} enlaces — se añadirán como descargas separadas"
+    assert artery.ui_screen.tf("es", "new.hint.multi", "{n}", "3") == "3 enlaces — se añadirán como descargas separadas"
+    assert artery.ui_screen.t("es", "settings.diag_title") == "NAVEGADOR Y DIAGNÓSTICO"
+    assert artery.ui_screen.t("fr", "nav.all") == artery.ui_screen.t("en", "nav.all")
+    assert artery.ui_screen.t("es-ES", "nav.all") == artery.ui_screen.t("es", "nav.all")
+    assert artery.ui_screen.norm_locale("ES") == "es"
+    assert artery.ui_screen.norm_locale("es-MX") == "es"
+    assert artery.ui_screen.norm_locale("fr") == "en"
+    assert artery.ui_screen.norm_locale("") == "en"
+    assert artery.ui_screen.t("es", "no.such.key") == "no.such.key"
+    assert artery.ui_screen.t("en", "no.such.key") == "no.such.key"
+    assert artery.ui_screen.replace_all("a-b-a", "a", "x") == "x-b-x"
+    assert artery.ui_screen.free_space_label("es", 536_870_912_000u64) == "500 GB libres"
+    assert artery.ui_screen.expiry_hint("es", 1_800_730_692u64) == "Caduca el 2027-01-23"
+    assert artery.ui_screen.catalog_summary("es", test_catalog()) == "3 archivos · 3.49 MB"
+    assert artery.ui_screen.headers_line("es", ["Cookie", "Referer"]) == "Cabeceras: Cookie, Referer"
+    assert artery.ui_screen.history_clear_prompt("es", 2u64) == "¿Borrar 2 entradas?"
+}
+
+test "category rule helpers normalize, validate and dedupe names" {
+    assert artery.ui_screen.parse_category_extensions("ZIP, rar ,.7z") == "zip,rar,7z"
+    assert artery.ui_screen.parse_category_extensions("mp4, MP4, .mp4") == "mp4"
+    assert artery.ui_screen.parse_category_extensions(" , , ") == ""
+    assert artery.ui_screen.validate_category_rule("", "zip", "Videos") == "categories.err.name"
+    assert artery.ui_screen.validate_category_rule("Videos", "", "Videos") == "categories.err.ext"
+    assert artery.ui_screen.validate_category_rule("Videos", "zip", "  ") == "categories.err.dir"
+    assert artery.ui_screen.validate_category_rule("Videos", "zip", "Videos") == ""
+
+    let rules: Vec<artery.model.CategoryRule> = []
+    rules = artery.ui_screen.add_category_rule(rules, " Videos ", "MP4, mkv", " Videos ")
+    assert rules.len() == 1u64
+    assert rules[0u64].name == "Videos" && rules[0u64].extensions == "mp4,mkv" && rules[0u64].dir == "Videos"
+    rules = artery.ui_screen.add_category_rule(rules, "Videos", ".mp4", "Videos2")
+    assert rules.len() == 2u64 && rules[1u64].name == "Videos 2"
+    rules = artery.ui_screen.add_category_rule(rules, "Videos", "avi", "Videos3")
+    assert rules.len() == 3u64 && rules[2u64].name == "Videos 3"
+    rules = artery.ui_screen.update_category_rule(rules, 1u64, "Videos", "webm", "Clips")
+    assert rules[1u64].name == "Videos 2" && rules[1u64].extensions == "webm" && rules[1u64].dir == "Clips"
+    rules = artery.ui_screen.update_category_rule(rules, 0u64, "Videos", "mp4", "Videos")
+    assert rules[0u64].name == "Videos"
+    assert artery.ui_screen.category_rule_label(rules[0u64]) == "Videos · mp4 → Videos"
+    let removed = artery.ui_screen.remove_category_rule(rules.clone(), 1u64)
+    assert removed.len() == 2u64 && removed[1u64].name == "Videos 3"
+    assert artery.ui_screen.remove_category_rule(rules.clone(), 99u64).len() == 3u64
+}
+
+fn cat_rule(move name: str, move exts: str, move dir: str) -> artery.model.CategoryRule {
+    artery.model.CategoryRule { name: name, extensions: exts, dir: dir }
+}
+
+fn replace_into(mut w: ui.Scene<artery.ui_screen.Msg>, mut app: artery.ui_screen.UiState, id: ui.Id, cur_len: u64, text: str) {
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    w.input_with(mut app, .Focus { id: id }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let change = ui.FieldChange { operation: .Paste, text: text.clone(), selection: ui.FieldSelection { anchor: cur_len, caret: 0u64 } }
+    assert w.edit_field_with(mut app, id, change, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+}
+
+test "settings categories editor, accent and language emit UpdateSettings" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let snap = snap_of(mixed_snap().downloads.clone())
+    let cats: Vec<artery.model.CategoryRule> = [
+        cat_rule("Videos", "mp4,mkv", "Videos"),
+        cat_rule("Docs", "pdf", "Docs"),
+    ]
+    snap.settings.categories = cats
+    snap.settings.locale = "en".clone()
+    snap.settings.accent = 0u64
+    snap.settings.open_folder_when_done = false
+    let app = artery.ui_screen.initial(snap)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_settings() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.set_categories.len() == 2u64 && app.set_accent == 0u64
+
+    // Appearance section: accent swatch emits UpdateSettings immediately, keeping every field.
+    w.input_with(mut app, .Wheel { x: 600.0, y: 420.0, dy: 300.0 }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_set_accent(1u64)) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_accent(1u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.accent == 1u64 && app.set_accent == 1u64
+    let c1 = artery.ui_screen.take_commands(mut app)
+    assert c1.len() == 1u64
+    match c1[0u64].clone() {
+        .UpdateSettings(s) => {
+            assert s.accent == 1u64 && s.locale == "en"
+            assert s.categories.len() == 2u64 && s.categories[0u64].name == "Videos"
+            assert !s.open_folder_when_done
+            assert s.max_concurrent == 3u64
+        }
+        _ => assert false
+    }
+
+    // Language segmented switches the UI to Spanish and persists the locale.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_lang("Español") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.locale == "es" && app.set_locale == "es"
+    let c2 = artery.ui_screen.take_commands(mut app)
+    assert c2.len() == 1u64
+    match c2[0u64].clone() {
+        .UpdateSettings(s) => assert s.locale == "es" && s.accent == 1u64 && s.categories.len() == 2u64,
+        _ => assert false,
+    }
+
+    // Behaviour section: open-folder toggle.
+    w.input_with(mut app, .Wheel { x: 600.0, y: 420.0, dy: -500.0 }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_set_open_folder()) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_open_folder() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.set_open_folder
+
+    // Categories section: expand, edit rule 0, remove rule 1, add a new rule.
+    w.input_with(mut app, .Wheel { x: 600.0, y: 420.0, dy: 600.0 }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_set_cat_toggle()) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_cat_toggle() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.cat_open
+    assert w.a11y.node(artery.ui_screen.id_set_cat_row(0u64)) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_set_cat_row(1u64)) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_cat_edit(0u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.cat_form_open && app.cat_editing is .Some(0u64)
+    assert app.cat_name.value == "Videos" && app.cat_exts.value == "mp4,mkv" && app.cat_dir.value == "Videos"
+    w.input_with(mut app, .Wheel { x: 600.0, y: 420.0, dy: 2000.0 }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_set_cat_exts()) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_set_cat_dir()) is .Some(_)
+    replace_into(mut w, mut app, artery.ui_screen.id_set_cat_exts(), 7u64, "WEBM, .mkv")
+    replace_into(mut w, mut app, artery.ui_screen.id_set_cat_dir(), 6u64, "Clips")
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_cat_save() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert !app.cat_form_open && app.cat_error == ""
+    assert app.set_categories.len() == 2u64
+    assert app.set_categories[0u64].extensions == "webm,mkv" && app.set_categories[0u64].dir == "Clips"
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_cat_remove(1u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.set_categories.len() == 1u64 && app.set_categories[0u64].name == "Videos"
+
+    // Add category: empty name is rejected with a localized hint; then a valid rule is normalized.
+    w.input_with(mut app, .Wheel { x: 600.0, y: 420.0, dy: 900.0 }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_cat_add() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.cat_form_open && app.cat_editing is .None
+    w.input_with(mut app, .Wheel { x: 600.0, y: 420.0, dy: 900.0 }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_cat_save() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.cat_error == "categories.err.name"
+    assert w.a11y.node(artery.ui_screen.id_set_cat_error()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_set_cat_error()), "El nombre es obligatorio")
+    type_into(mut w, mut app, artery.ui_screen.id_set_cat_name(), "Audio")
+    type_into(mut w, mut app, artery.ui_screen.id_set_cat_exts(), "MP3, .flac")
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_cat_browse() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.browse_request is .Some(.CatDir)
+    artery.ui_screen.apply_browse(mut app, .Some("Music"))
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.cat_dir.value == "Music"
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_cat_save() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert !app.cat_form_open && app.cat_error == ""
+    assert app.set_categories.len() == 2u64
+    assert app.set_categories[1u64].name == "Audio" && app.set_categories[1u64].extensions == "mp3,flac" && app.set_categories[1u64].dir == "Music"
+
+    // Apply persists categories, open-folder, accent and locale together.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_apply() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    let c3 = artery.ui_screen.take_commands(mut app)
+    assert c3.len() == 1u64
+    match c3[0u64].clone() {
+        .UpdateSettings(s) => {
+            assert s.categories.len() == 2u64
+            assert s.categories[0u64].name == "Videos" && s.categories[0u64].dir == "Clips"
+            assert s.categories[1u64].name == "Audio" && s.categories[1u64].extensions == "mp3,flac"
+            assert s.open_folder_when_done
+            assert s.accent == 1u64 && s.locale == "es"
+        }
+        _ => assert false,
+    }
+    // Sidebar is now Spanish.
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_nav(artery.ui_screen.ViewFilter.All)), "Todas las descargas")
+}
+
+test "Spanish locale and accent from the snapshot localize the main window" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let snap = snap_of(mixed_snap().downloads.clone())
+    snap.settings.locale = "es".clone()
+    snap.settings.accent = 2u64
+    let app = artery.ui_screen.initial(snap)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.locale == "es" && app.accent == 2u64
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_nav(artery.ui_screen.ViewFilter.All)), "Todas las descargas")
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_new()), "Nueva descarga")
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_row_line(2u64)), "guardado")
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_row_line(4u64)), "Reanuda para continuar")
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_new_start_opt("+1 hora")) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_new_start_hint()), "Empieza en cuanto haya un hueco libre")
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_cancel() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    // Snapshot changes to locale/accent are mirrored while no settings dialog is open.
+    app.snap.settings.locale = "en".clone()
+    app.snap.settings.accent = 4u64
+    artery.ui_screen.on_snapshot(mut app)
+    assert app.locale == "en" && app.accent == 4u64
 }
