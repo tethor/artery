@@ -23,11 +23,17 @@ fn state_dir() -> str needs { std.sys.Env } {
 
 pub fn main() -> u8 {
     provide { ui.WindowHost, artery.picker.PickerSys, std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let api_only = false
+        for a in args {
+            if a == "--api-only" { api_only = true }
+        }
         let dir = default_download_dir()
         let sdir = state_dir()
         let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
         let _ = std.sys.Fs.make_dir_all(sdir) catch { _ => () }
         let state_path = artery.engine.join_path(sdir, "state.json")
+        let api_path = artery.engine.join_path(sdir, "api.json")
         let settings = artery.model.Settings { max_active: 3u64, connections: 8u64, dir: dir.clone(), dark: true, notify: true }
         let snap = std.sync.Shared.new_mutex(artery.model.Snapshot {
             downloads: [],
@@ -44,19 +50,33 @@ pub fn main() -> u8 {
             version: 0u64,
         })
         let cmds = std.sync.Shared.new_mutex(Vec.new<artery.model.Command>())
+        let stop = std.sync.Shared.new_mutex<bool>(false)
         let code = 0u8
         scope {
             let eng = fork {
                 artery.engine.engine_main(cmds, snap, settings.clone(), state_path.clone())
+            }
+            let api = fork {
+                let _ = artery.api.serve(api_path.clone(), cmds, stop, api_only)
+            }
+            if api_only {
+                // Headless service mode: keep the engine + loopback API alive until the process
+                // is killed. No window is created.
+                while true {
+                    let _ = std.tasks.sleep(std.time.seconds(1)) catch { _ => () }
+                }
             }
             // Give the engine a moment to load persisted state and publish its first snapshot.
             let _ = std.tasks.sleep(std.time.millis(150)) catch { _ => () }
             let initial = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> artery.model.Snapshot { s.clone() })
             code = artery.ui.run(cmds, snap, move initial)
             std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(artery.model.Command.Shutdown) })
+            std.sync.Shared.with_mutex(stop, |mut s: bool| -> () { s = true })
             eng.join_ok()
+            api.join_ok()
         }
         std.sync.Shared.release_mutex(move cmds)
+        std.sync.Shared.release_mutex(move stop)
         std.sync.Shared.release_mutex(move snap)
         code
     }

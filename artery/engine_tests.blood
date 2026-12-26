@@ -145,3 +145,188 @@ test "engine public entry points are reachable" {
     let _h: fn(str) -> bool = artery.engine.is_html_content_type
     let _i: fn(str, str, str) -> bool = artery.engine.is_html_landing
 }
+
+test "redirect_headers keeps headers on the same host and strips credentials across hosts" {
+    let hs: Vec<artery.model.Header> = []
+    hs.push(artery.model.Header { name: "Referer", value: "https://a.example/page" })
+    hs.push(artery.model.Header { name: "User-Agent", value: "Test/1" })
+    hs.push(artery.model.Header { name: "Cookie", value: "sid=1" })
+    hs.push(artery.model.Header { name: "Authorization", value: "Bearer x" })
+    hs.push(artery.model.Header { name: "X-Api-Key", value: "k" })
+
+    let same = artery.engine.redirect_headers(hs.clone(), "cdn.example", "CDN.example")
+    assert same.len() == 5u64
+
+    let moved = artery.engine.redirect_headers(hs.clone(), "a.example", "b.example")
+    assert moved.len() == 3u64
+    assert artery.engine.header_value(moved, "Cookie") == ""
+    assert artery.engine.header_value(moved, "authorization") == ""
+    assert artery.engine.header_value(moved, "Referer") == "https://a.example/page"
+    assert artery.engine.header_value(moved, "X-Api-Key") == "k"
+}
+
+test "header name and value validation follows RFC 9110" {
+    assert artery.engine.valid_header_name("X-Artery-Token")
+    assert artery.engine.valid_header_name("!#$%&'*+-.^_`|~")
+    assert !artery.engine.valid_header_name("")
+    assert !artery.engine.valid_header_name("Bad Name")
+    assert !artery.engine.valid_header_name("Bad:Name")
+    assert artery.engine.valid_header_value("Bearer abc.def")
+    assert artery.engine.valid_header_value("tab\there")
+    assert !artery.engine.valid_header_value("bad\r\nvalue")
+    assert !artery.engine.valid_header_value("nul\x00byte")
+
+    let dirty: Vec<artery.model.Header> = []
+    dirty.push(artery.model.Header { name: "X-Ok", value: "1" })
+    dirty.push(artery.model.Header { name: "Bad Name", value: "2" })
+    dirty.push(artery.model.Header { name: "X-Bad-Value", value: "a\nb" })
+    assert !artery.engine.headers_valid(dirty)
+    let clean = artery.engine.sanitize_headers(dirty)
+    assert clean.len() == 1u64
+    assert clean[0u64].name == "X-Ok"
+}
+
+test "api request head parsing splits request line and headers" {
+    let raw = "POST /v1/add?x=1 HTTP/1.1\r\nHost: 127.0.0.1:17890\r\nX-Artery-Token: abc\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    match artery.api.parse_request_head(raw) {
+        .Some(h) => {
+            assert h.method == "POST"
+            assert h.path == "/v1/add"
+            assert artery.api.header_get(h.headers, "x-artery-token") == "abc"
+            assert artery.api.header_get(h.headers, "Host") == "127.0.0.1:17890"
+            assert artery.api.header_get(h.headers, "Content-Length") == "2"
+            assert artery.api.header_get(h.headers, "Missing") == ""
+        },
+        .None => assert false,
+    }
+    assert artery.api.find_head_end(b"GET / HTTP/1.1\r\n\r\nbody") == 18u64
+    assert artery.api.find_head_end(b"GET / HTTP/1.1\r\n") == 0u64
+}
+
+test "api health route and method checks" {
+    let empty: Vec<artery.api.AddHeader> = []
+    match artery.api.route("GET", "/v1/health", empty, "", "tok") {
+        .Respond(r) => {
+            assert r.status == 200u16
+            assert std.text.contains(r.body, "\"ok\":true")
+            assert std.text.contains(r.body, "\"name\":\"artery\"")
+        },
+        .Add(_) => assert false,
+    }
+    match artery.api.route("POST", "/v1/health", empty, "", "tok") {
+        .Respond(r) => assert r.status == 405u16,
+        .Add(_) => assert false,
+    }
+    match artery.api.route("GET", "/nope", empty, "", "tok") {
+        .Respond(r) => assert r.status == 404u16,
+        .Add(_) => assert false,
+    }
+    match artery.api.route("GET", "/v1/add", empty, "", "tok") {
+        .Respond(r) => assert r.status == 405u16,
+        .Add(_) => assert false,
+    }
+}
+
+test "api add validates token, origin, size, content type, JSON and URL" {
+    let body = "{\"url\":\"https://example.com/file.bin\",\"filename\":\"file.bin\",\"referrer\":\"https://example.com/\",\"user_agent\":\"Test/1\",\"cookies\":\"sid=abc\",\"headers\":[{\"name\":\"X-Test\",\"value\":\"1\"}]}"
+    match artery.api.validate_add("tok", "tok", "", "application/json", body.len(), body) {
+        .Ok(p) => {
+            assert p.url == "https://example.com/file.bin"
+            assert p.filename == "file.bin"
+            assert p.referrer == "https://example.com/"
+            assert p.user_agent == "Test/1"
+            assert p.cookies == "sid=abc"
+            assert p.headers.len() == 1u64
+            match artery.api.build_command(p) {
+                .AddRequest { url, dir, connections, file_name, headers } => {
+                    assert url == "https://example.com/file.bin"
+                    assert dir == ""
+                    assert connections == 0u64
+                    assert file_name == "file.bin"
+                    assert artery.engine.header_value(headers, "Cookie") == "sid=abc"
+                    assert artery.engine.header_value(headers, "Referer") == "https://example.com/"
+                    assert artery.engine.header_value(headers, "User-Agent") == "Test/1"
+                    assert artery.engine.header_value(headers, "X-Test") == "1"
+                },
+                _ => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+
+    // Origin: extension origins are accepted, web origins are refused, absent is fine.
+    match artery.api.validate_add("tok", "tok", "chrome-extension://abcdef", "application/json", body.len(), body) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    match artery.api.validate_add("tok", "tok", "moz-extension://1234-5678", "application/json", body.len(), body) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    match artery.api.validate_add("tok", "tok", "https://evil.example", "application/json", body.len(), body) {
+        .Err(e) => assert e == artery.api.ApiError.Forbidden,
+        .Ok(_) => assert false,
+    }
+    match artery.api.validate_add("tok", "tok", "null", "application/json", body.len(), body) {
+        .Err(e) => assert e == artery.api.ApiError.Forbidden,
+        .Ok(_) => assert false,
+    }
+
+    // Token, size, content type.
+    match artery.api.validate_add("tok", "wrong", "", "application/json", body.len(), body) {
+        .Err(e) => assert e == artery.api.ApiError.Unauthorized,
+        .Ok(_) => assert false,
+    }
+    match artery.api.validate_add("", "", "", "application/json", body.len(), body) {
+        .Err(e) => assert e == artery.api.ApiError.Unauthorized,
+        .Ok(_) => assert false,
+    }
+    match artery.api.validate_add("tok", "tok", "", "application/json", 65_537u64, body) {
+        .Err(e) => assert e == artery.api.ApiError.PayloadTooLarge,
+        .Ok(_) => assert false,
+    }
+    match artery.api.validate_add("tok", "tok", "", "text/plain", body.len(), body) {
+        .Err(e) => assert e == artery.api.ApiError.UnsupportedMediaType,
+        .Ok(_) => assert false,
+    }
+    match artery.api.validate_add("tok", "tok", "", "application/json; charset=utf-8", body.len(), body) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+
+    // Body content.
+    let bad_json = "{not json"
+    match artery.api.validate_add("tok", "tok", "", "application/json", bad_json.len(), bad_json) {
+        .Err(e) => assert e == artery.api.ApiError.BadRequest("invalid json"),
+        .Ok(_) => assert false,
+    }
+    let ftp = "{\"url\":\"ftp://example.com/file.bin\"}"
+    match artery.api.validate_add("tok", "tok", "", "application/json", ftp.len(), ftp) {
+        .Err(e) => assert e == artery.api.ApiError.BadRequest("url must be http or https"),
+        .Ok(_) => assert false,
+    }
+    let missing = "{\"filename\":\"x.bin\"}"
+    match artery.api.validate_add("tok", "tok", "", "application/json", missing.len(), missing) {
+        .Err(e) => assert e == artery.api.ApiError.BadRequest("url must be http or https"),
+        .Ok(_) => assert false,
+    }
+    let bad_header = "{\"url\":\"https://example.com/x\",\"headers\":[{\"name\":\"Bad Name\",\"value\":\"1\"}]}"
+    match artery.api.validate_add("tok", "tok", "", "application/json", bad_header.len(), bad_header) {
+        .Err(e) => assert e == artery.api.ApiError.BadRequest("invalid header"),
+        .Ok(_) => assert false,
+    }
+    let bad_cookie = "{\"url\":\"https://example.com/x\",\"cookies\":\"a=b\\u000aX: y\"}"
+    match artery.api.validate_add("tok", "tok", "", "application/json", bad_cookie.len(), bad_cookie) {
+        .Err(e) => assert e == artery.api.ApiError.BadRequest("invalid cookies"),
+        .Ok(_) => assert false,
+    }
+    let minimal = "{\"url\":\"http://example.com/x\"}"
+    match artery.api.validate_add("tok", "tok", "", "", minimal.len(), minimal) {
+        .Ok(p) => {
+            assert p.url == "http://example.com/x"
+            assert p.filename == ""
+            assert p.headers.len() == 0u64
+        },
+        .Err(_) => assert false,
+    }
+}

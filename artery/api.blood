@@ -1,0 +1,427 @@
+/// Local loopback HTTP API for browser handoff (extension, scripts and helpers).
+///
+/// Listens on `127.0.0.1` (port 17890, or the next free port in 17891..17899) and writes
+/// `api.json` next to `state.json` with the bound port and a per-run token. Requests must
+/// present `X-Artery-Token: <token>`; an `Origin` header, when present, must be a browser
+/// extension origin (`chrome-extension://` or `moz-extension://`) so web pages cannot enqueue
+/// downloads. The request/response handling is pure and unit-tested; only `serve` touches I/O.
+namespace artery.api
+
+pub const API_PORT_START: u16 = 17890
+pub const API_PORT_END: u16 = 17899
+pub const MAX_BODY_BYTES: u64 = 65_536
+const MAX_HEAD_BYTES: u64 = 16_384
+
+/// One custom header entry as sent by the browser extension / helper scripts.
+@derive(std.Json, Eq, Show) pub struct AddHeader {
+    pub name: str
+    pub value: str
+}
+
+/// JSON body of `POST /v1/add`. Every field is optional except `url`.
+@derive(std.Json, Eq, Show) pub struct AddPayload {
+    pub url: str = ""
+    pub filename: str = ""
+    pub referrer: str = ""
+    pub user_agent: str = ""
+    pub cookies: str = ""
+    pub headers: Vec<AddHeader> = []
+}
+
+/// Contents of `api.json` (the running instance's port and bearer token).
+@derive(std.Json, Eq, Show) pub struct ApiInfo {
+    pub port: u64
+    pub token: str
+}
+
+@derive(std.Eq, Show) pub enum ApiError {
+    Unauthorized,
+    Forbidden,
+    PayloadTooLarge,
+    UnsupportedMediaType,
+    BadRequest(str),
+}
+
+@derive(std.Eq, Show) pub struct Response {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Result of routing one request: either a direct HTTP response or a validated add payload
+/// that the transport layer enqueues into the engine command queue.
+@derive(std.Eq, Show) pub enum Action {
+    Respond(Response),
+    Add(AddPayload),
+}
+
+@derive(Eq) pub struct RequestHead {
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<AddHeader>,
+}
+
+// ───────────────────────────── pure parsing helpers ─────────────────────────────
+
+fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = a.len()
+    let i: u64 = 0
+    while i < n {
+        let x = ab[i]
+        let y = bb[i]
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if lx != ly { return false }
+        i += 1
+    }
+    true
+}
+
+fn lower_trim(s: str) -> str {
+    let t = std.text.trim(s)
+    let out = ""
+    let bytes: [u8] = t
+    for i in 0..t.len() {
+        let b = bytes[i]
+        let c = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, c)
+    }
+    out
+}
+
+/// Case-insensitive header lookup; returns `""` when absent.
+pub fn header_get(headers: Vec<AddHeader>, name: str) -> str {
+    for h in headers {
+        if eq_ci(h.name, name) { return h.value.clone() }
+    }
+    ""
+}
+
+/// Parses the lines of an HTTP header block (`\r\n` or `\n` separated, without the request
+/// line). Lines without a colon and empty lines are ignored.
+pub fn parse_headers_block(block: str) -> Vec<AddHeader> {
+    let norm = std.text.replace(block, "\r\n", "\n")
+    let out: Vec<AddHeader> = []
+    let pos: u64 = 0
+    let len = norm.len()
+    while pos < len {
+        let nl = std.text.find_from(norm, "\n", pos) catch { _ => len }
+        let line = norm[pos..nl]
+        if line.len() > 0 {
+            let colon = std.text.find(line, ":") catch { _ => line.len() }
+            if colon < line.len() {
+                let name = std.text.trim(line[0..colon]).clone()
+                let value = std.text.trim(line[colon + 1..line.len()]).clone()
+                if name.len() > 0 { out.push(AddHeader { name, value }) }
+            }
+        }
+        pos = if nl < len { nl + 1 } else { len }
+    }
+    out
+}
+
+/// Parses `METHOD TARGET HTTP/1.x` plus the following headers. The query string is stripped
+/// from the path.
+pub fn parse_request_head(text: str) -> Option<RequestHead> {
+    let first_end = std.text.find(text, "\r\n") catch { _ => std.text.find(text, "\n") catch { _ => text.len() } }
+    if first_end == 0u64 { return Option.None }
+    let line = text[0..first_end]
+    let sp1 = std.text.find(line, " ") catch { _ => return Option.None }
+    if sp1 == 0u64 { return Option.None }
+    let method = line[0..sp1].clone()
+    let rest = line[sp1 + 1..line.len()]
+    let sp2 = std.text.find(rest, " ") catch { _ => rest.len() }
+    let target = rest[0..sp2]
+    let q = std.text.find(target, "?") catch { _ => target.len() }
+    let path = target[0..q].clone()
+    let block_start = if first_end + 2u64 <= text.len() && text.len() > first_end {
+        if text.byte(first_end) == 13u8 { first_end + 2u64 } else { first_end + 1u64 }
+    } else {
+        text.len()
+    }
+    let headers = if block_start < text.len() { parse_headers_block(text[block_start..text.len()]) } else { [] }
+    Option.Some(RequestHead { method, path, headers })
+}
+
+/// Index just past the `\r\n\r\n` header terminator, or `0` when it has not arrived yet.
+pub fn find_head_end(bytes: [u8]) -> u64 {
+    if bytes.len() < 4u64 { return 0u64 }
+    let i: u64 = 0
+    while i + 3u64 < bytes.len() {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 && bytes[i + 2u64] == 13u8 && bytes[i + 3u64] == 10u8 {
+            return i + 4u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+// ───────────────────────────── request validation ─────────────────────────────
+
+/// Validates a `POST /v1/add` request and decodes its body. Pure: used by both the transport
+/// loop and unit tests.
+pub fn validate_add(token: str, header_token: str, origin: str, content_type: str, body_len: u64, body: str) -> Result<AddPayload, ApiError> {
+    if token.len() == 0 || header_token != token { return Result.Err(.Unauthorized) }
+    if origin.len() > 0 {
+        if !(origin.starts_with("chrome-extension://") || origin.starts_with("moz-extension://")) {
+            return Result.Err(.Forbidden)
+        }
+    }
+    if body_len > MAX_BODY_BYTES { return Result.Err(.PayloadTooLarge) }
+    let ct = lower_trim(content_type)
+    if ct.len() > 0 && !ct.starts_with("application/json") {
+        return Result.Err(.UnsupportedMediaType)
+    }
+    let p = match try std.json.decode<AddPayload>(body) {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err(.BadRequest("invalid json")),
+    }
+    let u = std.text.trim(p.url)
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Result.Err(.BadRequest("url must be http or https"))
+    }
+    for h in p.headers {
+        if !artery.engine.valid_header_name(h.name) || !artery.engine.valid_header_value(h.value) {
+            return Result.Err(.BadRequest("invalid header"))
+        }
+    }
+    if p.referrer.len() > 0 && !artery.engine.valid_header_value(p.referrer) {
+        return Result.Err(.BadRequest("invalid referrer"))
+    }
+    if p.user_agent.len() > 0 && !artery.engine.valid_header_value(p.user_agent) {
+        return Result.Err(.BadRequest("invalid user_agent"))
+    }
+    if p.cookies.len() > 0 && !artery.engine.valid_header_value(p.cookies) {
+        return Result.Err(.BadRequest("invalid cookies"))
+    }
+    Result.Ok(AddPayload {
+        url: u.clone(),
+        filename: p.filename.clone(),
+        referrer: p.referrer.clone(),
+        user_agent: p.user_agent.clone(),
+        cookies: p.cookies.clone(),
+        headers: p.headers.clone(),
+    })
+}
+
+/// Translates a validated payload into the engine command, mapping the convenience fields to
+/// request headers. `dir: ""` and `connections: 0` let the engine use the current settings.
+pub fn build_command(p: AddPayload) -> artery.model.Command {
+    let hs: Vec<artery.model.Header> = []
+    if p.referrer.len() > 0 { hs.push(artery.model.Header { name: "Referer", value: p.referrer.clone() }) }
+    if p.user_agent.len() > 0 { hs.push(artery.model.Header { name: "User-Agent", value: p.user_agent.clone() }) }
+    if p.cookies.len() > 0 { hs.push(artery.model.Header { name: "Cookie", value: p.cookies.clone() }) }
+    for h in p.headers {
+        hs.push(artery.model.Header { name: h.name.clone(), value: h.value.clone() })
+    }
+    artery.model.Command.AddRequest {
+        url: p.url.clone(),
+        dir: "",
+        connections: 0u64,
+        file_name: p.filename.clone(),
+        headers: hs,
+    }
+}
+
+pub fn error_response(e: ApiError) -> Response {
+    match e {
+        .Unauthorized => Response { status: 401, body: "{\"ok\":false,\"error\":\"unauthorized\"}" },
+        .Forbidden => Response { status: 403, body: "{\"ok\":false,\"error\":\"forbidden origin\"}" },
+        .PayloadTooLarge => Response { status: 413, body: "{\"ok\":false,\"error\":\"payload too large\"}" },
+        .UnsupportedMediaType => Response { status: 415, body: "{\"ok\":false,\"error\":\"unsupported media type\"}" },
+        .BadRequest(_) => Response { status: 400, body: "{\"ok\":false,\"error\":\"bad request\"}" },
+    }
+}
+
+/// Routes one HTTP request. Pure: the transport loop performs the returned action.
+pub fn route(method: str, path: str, headers: Vec<AddHeader>, body: str, token: str) -> Action {
+    if path == "/v1/health" {
+        if method != "GET" {
+            return Action.Respond(Response { status: 405, body: "{\"ok\":false,\"error\":\"method not allowed\"}" })
+        }
+        return Action.Respond(Response { status: 200, body: "{\"ok\":true,\"name\":\"artery\",\"version\":\"0.1.0\"}" })
+    }
+    if path == "/v1/add" {
+        if method != "POST" {
+            return Action.Respond(Response { status: 405, body: "{\"ok\":false,\"error\":\"method not allowed\"}" })
+        }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        let ct = header_get(headers, "Content-Type")
+        match validate_add(token, htoken, origin, ct, body.len(), body) {
+            .Ok(p) => Action.Add(p),
+            .Err(e) => Action.Respond(error_response(e)),
+        }
+    } else {
+        Action.Respond(Response { status: 404, body: "{\"ok\":false,\"error\":\"not found\"}" })
+    }
+}
+
+// ───────────────────────────── token & transport ─────────────────────────────
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// 32 lowercase hex characters: 16 bytes from the OS random source, or a splitmix64 stream over
+/// clocks if entropy is unavailable.
+pub fn gen_token() -> str needs { std.sys.Random, std.sys.Clock } {
+    let out = ""
+    let ok = true
+    match try std.sys.Random.bytes(16u64) {
+        .Ok(raw) => {
+            if raw.len() < 16u64 {
+                ok = false
+            } else {
+                for i in 0..16u64 {
+                    let b = raw[i]
+                    std.text.push_byte(mut out, hex_digit(b >> 4u8))
+                    std.text.push_byte(mut out, hex_digit(b & 15u8))
+                }
+            }
+        },
+        .Err(_) => { ok = false },
+    }
+    if ok && out.len() == 32u64 { return out }
+    let state = std.perf.now_ns() ^ (std.time.wall_ns().to_u64().wrapping_mul(0x9E3779B97F4A7C15u64))
+    let fallback = ""
+    let i: u64 = 0
+    while i < 16u64 {
+        state = state.wrapping_add(0x9E3779B97F4A7C15u64)
+        let z0 = state
+        let z1 = (z0 ^ (z0 >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+        let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+        let z = z2 ^ (z2 >> 31u64)
+        let b = (z & 255u64).to_u8()
+        std.text.push_byte(mut fallback, hex_digit(b >> 4u8))
+        std.text.push_byte(mut fallback, hex_digit(b & 15u8))
+        i += 1u64
+    }
+    fallback
+}
+
+fn open_listener() -> Option<std.os.Fd> needs { std.sys.Net } {
+    let p: u16 = API_PORT_START
+    while p <= API_PORT_END {
+        match try std.sys.Net.listen(std.sys.SocketAddr.localhost(p), std.sys.ListenOptions { backlog: 32 }) {
+            .Ok(fd) => return Option.Some(fd),
+            .Err(_) => (),
+        }
+        p += 1u16
+    }
+    Option.None
+}
+
+fn send_response(conn: std.os.Fd, resp: Response) needs { std.sys.Net } {
+    let body = resp.body.clone()
+    let head = "HTTP/1.1 ${resp.status} ${status_text(resp.status)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    let full = "${head}${body}"
+    let bytes: [u8] = full
+    let _ = std.sys.Net.send(conn, bytes) catch { _ => () }
+}
+
+fn status_text(code: u16) -> str {
+    if code == 200u16 { return "OK" }
+    if code == 201u16 { return "Created" }
+    if code == 400u16 { return "Bad Request" }
+    if code == 401u16 { return "Unauthorized" }
+    if code == 403u16 { return "Forbidden" }
+    if code == 404u16 { return "Not Found" }
+    if code == 405u16 { return "Method Not Allowed" }
+    if code == 413u16 { return "Payload Too Large" }
+    if code == 415u16 { return "Unsupported Media Type" }
+    "Error"
+}
+
+fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>)
+    needs { std.sys.Net, std.tasks.Tasks } {
+    let _ = std.sys.Net.set_nonblocking(conn, true) catch { _ => () }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns() + 5_000_000_000u64
+    let head_end: u64 = 0u64
+    let closed = false
+    while head_end == 0u64 && !closed {
+        if std.perf.now_ns() > deadline { break }
+        let all: [u8] = rx.view_of()
+        let found = find_head_end(all)
+        if found > 0u64 { head_end = found; break }
+        if rx.len() >= MAX_HEAD_BYTES { break }
+        match try std.sys.Net.recv_upto(conn, mut rx, 4096u64) {
+            .Ok(n) => { if n == 0u64 { closed = true } },
+            .Err(_) => { let _ = std.tasks.sleep(std.time.millis(5)) catch { _ => () } },
+        }
+    }
+    if head_end == 0u64 { return }
+    let head_text = std.bytes.Bytes.to_str_range(rx, 0u64, head_end) catch { _ => return }
+    let head = match parse_request_head(head_text) {
+        .Some(h) => h,
+        .None => return,
+    }
+    let cl_text = header_get(head.headers, "Content-Length")
+    let cl: u64 = if cl_text.len() > 0 { std.text.parse_u64(cl_text) catch { _ => 0u64 } } else { 0u64 }
+    if cl > MAX_BODY_BYTES {
+        let _ = std.sys.Net.set_nonblocking(conn, false) catch { _ => () }
+        send_response(conn, Response { status: 413, body: "{\"ok\":false,\"error\":\"payload too large\"}" })
+        return
+    }
+    let want = head_end + cl
+    let body_deadline = std.perf.now_ns() + 5_000_000_000u64
+    while rx.len() < want {
+        if std.perf.now_ns() > body_deadline { return }
+        match try std.sys.Net.recv_upto(conn, mut rx, 4096u64) {
+            .Ok(n) => { if n == 0u64 { break } },
+            .Err(_) => { let _ = std.tasks.sleep(std.time.millis(5)) catch { _ => () } },
+        }
+    }
+    if rx.len() < want { return }
+    let body_text = std.bytes.Bytes.to_str_range(rx, head_end, want) catch { _ => return }
+    let action = route(head.method, head.path, head.headers, body_text, token)
+    let _ = std.sys.Net.set_nonblocking(conn, false) catch { _ => () }
+    match action {
+        .Respond(r) => send_response(conn, r),
+        .Add(p) => {
+            let cmd = build_command(p)
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+            send_response(conn, Response { status: 201, body: "{\"id\":0,\"queued\":true}" })
+        },
+    }
+}
+
+/// Runs the loopback API until `stop` becomes true. Writes `api.json` before accepting
+/// connections and removes it on a clean exit. Returns the bound port (`0` if none was free).
+pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, announce: bool) -> u16
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } {
+    let listener = match open_listener() {
+        .Some(fd) => fd,
+        .None => return 0u16,
+    }
+    let port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
+    let token = gen_token()
+    let info = ApiInfo { port: port.to_u64(), token: token.clone() }
+    let encoded = std.json.encode<ApiInfo>(info)
+    let _ = std.sys.Fs.write_atomic(api_path, encoded) catch { _ => () }
+    if announce {
+        std.sys.Stdio.eprintln("API listening on http://127.0.0.1:$port token=$token")
+        std.sys.Stdio.eprintln("api.json: $api_path")
+    }
+    let _ = std.sys.Net.set_nonblocking(listener, true) catch { _ => () }
+    let running = true
+    while running {
+        let halt = std.sync.Shared.with_mutex(stop, |mut s: bool| -> bool { s })
+        if halt { break }
+        match try std.sys.Net.accept(listener) {
+            .Ok(conn) => {
+                conn_handle(conn, token.clone(), cmds)
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => {
+                let _ = std.tasks.sleep(std.time.millis(20)) catch { _ => () }
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sys.Fs.remove(api_path) catch { _ => () }
+    port
+}

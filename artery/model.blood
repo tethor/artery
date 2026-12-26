@@ -3,6 +3,13 @@ namespace artery.model
 
 @derive(std.Json, Copy, Eq, Show) pub enum Status { Queued, Connecting, Downloading, Paused, Completed, Failed, Cancelled }
 
+/// One custom HTTP request header attached to a download job (for example `Referer`,
+/// `User-Agent`, `Cookie` or an API-specific header required by the origin server).
+@derive(std.Json, Eq, Show) pub struct Header {
+    pub name: str
+    pub value: str
+}
+
 @derive(std.Json) pub struct Settings {
     pub max_active: u64 = 3
     pub connections: u64 = 8
@@ -54,6 +61,8 @@ pub struct Snapshot {
 
 pub enum Command {
     Add { url: str, dir: str, connections: u64, file_name: str }
+    /// Enqueue a download with custom request headers. `connections == 0` uses the settings default.
+    AddRequest { url: str, dir: str, connections: u64, file_name: str, headers: Vec<Header> }
     Pause(u64)
     Resume(u64)
     Cancel(u64)
