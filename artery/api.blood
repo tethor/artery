@@ -744,11 +744,12 @@ pub struct StatusData {
     pub failed: u64,
     pub downloads: Vec<artery.model.DownloadView>,
     pub last_error: str,
+    pub settings: artery.model.Settings,
 }
 
 /// Full `GET /v1/status` body. Pure: the transport gathers the snapshot, pairing and log lines.
 pub fn status_json(port: u64, paths: ApiPaths, data: StatusData, paired: Option<artery.pairing.Pairing>, log_lines: Vec<str>, free_space: u64) -> str {
-    "{\"ok\":true,\"name\":\"artery\",\"version\":\"${VERSION}\",\"port\":${port},\"api_json\":\"${json_escape(paths.api_path)}\",\"state_path\":\"${json_escape(paths.state_path)}\",\"log_path\":\"${json_escape(paths.log_path)}\",\"paired\":${paired_json(paired)},\"counts\":{\"active\":${data.active},\"queued\":${data.queued},\"completed\":${data.completed},\"failed\":${data.failed}},\"jobs\":${jobs_array_json(data.downloads)},\"free_space\":${free_space},\"last_error\":\"${json_escape(data.last_error)}\",\"log_tail\":${string_array_json(log_lines)}}"
+    "{\"ok\":true,\"name\":\"artery\",\"version\":\"${VERSION}\",\"port\":${port},\"api_json\":\"${json_escape(paths.api_path)}\",\"state_path\":\"${json_escape(paths.state_path)}\",\"log_path\":\"${json_escape(paths.log_path)}\",\"paired\":${paired_json(paired)},\"counts\":{\"active\":${data.active},\"queued\":${data.queued},\"completed\":${data.completed},\"failed\":${data.failed}},\"jobs\":${jobs_array_json(data.downloads)},\"free_space\":${free_space},\"settings\":${std.json.encode<artery.model.Settings>(data.settings.clone())},\"last_error\":\"${json_escape(data.last_error)}\",\"log_tail\":${string_array_json(log_lines)}}"
 }
 
 /// Short, secret-free label for the request log: `extension`, `web`, `none` or `other`.
@@ -1037,6 +1038,7 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
                     failed: s.failed_count,
                     downloads: s.downloads.clone(),
                     last_error: s.last_api_error.clone(),
+                    settings: s.settings.clone(),
                 }
             })
             let lines = artery.log.tail(paths.log_path, 30u64)

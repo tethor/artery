@@ -144,6 +144,146 @@ pub fn space_ok(free: u64, need: u64) -> bool {
     free >= need + 67_108_864u64
 }
 
+fn is_absolute_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\\\") { return true }
+    if p.len() >= 3u64 && p.byte(1u64) == 58u8 && (p.byte(2u64) == 92u8 || p.byte(2u64) == 47u8) { return true }
+    false
+}
+
+/// Lowercase extension (without the dot) of a file name or URL path:
+/// `"https://x/a.ZIP?y=1"` -> `"zip"`; `""` when there is no extension (or it is not 1..=16
+/// ASCII alphanumerics).
+pub fn extension_of_name(name: str) -> str {
+    let s = std.text.trim(name)
+    if s.len() == 0u64 { return "" }
+    let q = std.text.find(s, "?") catch { _ => s.len() }
+    let h = std.text.find(s, "#") catch { _ => s.len() }
+    let end = if q < h { q } else { h }
+    let path = s[0..end]
+    let base_start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { base_start = i + 1u64 }
+        i += 1u64
+    }
+    let base = path[base_start..path.len()]
+    let dot: u64 = 0
+    let has_dot = false
+    let j: u64 = 0
+    while j < base.len() {
+        if base.byte(j) == 46u8 { dot = j; has_dot = true }
+        j += 1u64
+    }
+    if !has_dot || dot + 1u64 >= base.len() { return "" }
+    let ext = base[dot + 1u64..base.len()]
+    if ext.len() > 16u64 { return "" }
+    let out = ""
+    let k: u64 = 0
+    while k < ext.len() {
+        let c = ext.byte(k)
+        if c >= 65u8 && c <= 90u8 {
+            std.text.push_byte(mut out, c + 32u8)
+        } else if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
+            std.text.push_byte(mut out, c)
+        } else {
+            return ""
+        }
+        k += 1u64
+    }
+    out
+}
+
+/// Splits a comma-separated extension list (`"zip, rar ,.7Z"`) into lowercase entries without
+/// leading dots; empty entries are dropped.
+pub fn split_extensions(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let i: u64 = 0
+    while i <= list.len() {
+        if i == list.len() || list.byte(i) == 44u8 {
+            let t = std.text.trim(cur).clone()
+            let clean = if t.starts_with(".") && t.len() > 1u64 { t[1u64..t.len()].clone() } else { t }
+            if clean.len() > 0u64 {
+                let low = ""
+                let k: u64 = 0
+                while k < clean.len() {
+                    let c = clean.byte(k)
+                    if c >= 65u8 && c <= 90u8 { std.text.push_byte(mut low, c + 32u8) } else { std.text.push_byte(mut low, c) }
+                    k += 1u64
+                }
+                out.push(low)
+            }
+            cur = ""
+        } else {
+            std.text.push_byte(mut cur, list.byte(i))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Normalizes category rules: trims fields and drops rules without a directory or extensions.
+pub fn sanitize_categories(rules: Vec<artery.model.CategoryRule>) -> Vec<artery.model.CategoryRule> {
+    let out: Vec<artery.model.CategoryRule> = []
+    for r in rules {
+        let d = std.text.trim(r.dir).clone()
+        let exts = split_extensions(r.extensions.clone())
+        if d.len() == 0u64 || exts.len() == 0u64 { continue }
+        let joined = ""
+        let k: u64 = 0
+        while k < exts.len() {
+            if k > 0u64 { std.text.push(mut joined, ",") }
+            std.text.push(mut joined, exts[k].clone())
+            k += 1u64
+        }
+        out.push(artery.model.CategoryRule { name: std.text.trim(r.name).clone(), extensions: joined, dir: d })
+    }
+    out
+}
+
+/// First category rule matching `url` (path extension) or `file_name` (explicit extension), in
+/// declaration order. Rules without a dir or extensions are ignored.
+pub fn pick_category(settings: artery.model.Settings, url: str, file_name: str) -> Option<artery.model.CategoryRule> {
+    let url_ext = extension_of_name(url)
+    let name_ext = extension_of_name(file_name)
+    for r in settings.categories {
+        if r.dir.len() == 0u64 { continue }
+        for e in split_extensions(r.extensions.clone()) {
+            if (url_ext.len() > 0u64 && e == url_ext) || (name_ext.len() > 0u64 && e == name_ext) {
+                return Option.Some(r.clone())
+            }
+        }
+    }
+    Option<artery.model.CategoryRule>.None
+}
+
+/// Folder for a job added without an explicit dir: the first matching category rule's dir
+/// (absolute kept as-is, relative joined under `settings.dir`), or `""` when no rule matches.
+pub fn category_dir(settings: artery.model.Settings, url: str, file_name: str) -> str {
+    match pick_category(settings, url, file_name) {
+        .Some(r) => {
+            if is_absolute_path(r.dir.clone()) { r.dir.clone() } else { join_path(settings.dir.clone(), r.dir.clone()) }
+        },
+        .None => "",
+    }
+}
+
+/// True when a job that reached `status` should reveal its file in the OS file manager.
+pub fn should_reveal(settings: artery.model.Settings, status: artery.model.Status) -> bool {
+    settings.open_folder_when_done && status == .Completed
+}
+
+/// Destination folder for a new job: an explicit `dir` always wins; otherwise the first matching
+/// category rule under `settings.dir`, else `settings.dir` itself.
+fn job_dir(settings: artery.model.Settings, explicit_dir: str, url: str, file_name: str) -> str {
+    let e = std.text.trim(explicit_dir).clone()
+    if e.len() > 0u64 { return e }
+    let cat = category_dir(settings.clone(), url.clone(), file_name.clone())
+    if cat.len() > 0u64 { return cat }
+    settings.dir.clone()
+}
+
 /// True when `s` is a 64-character hexadecimal SHA-256 digest.
 pub fn valid_sha256_hex(s: str) -> bool {
     if s.len() != 64u64 { return false }
@@ -1870,7 +2010,7 @@ fn hls_concat(path: str, tmp_dir: str, has_init: bool, count: u64) -> Option<u64
 /// (no `#EXT-X-ENDLIST`) are re-fetched until ENDLIST, cancel or a 6 hour cap; a cancelled
 /// recording keeps the segments downloaded so far. Resume restarts HLS jobs from scratch.
 fn run_hls_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64, playlist_url: str, headers: Vec<artery.model.Header>)
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, artery.sys.SysNative } {
     let old_path = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].path.clone(), .None => "" }
     })
@@ -2148,6 +2288,13 @@ fn run_hls_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u6
         }
     })
     artery.log.write_event(logp, "info", "engine", "job completed", "{\"id\":${job_id},\"bytes\":${final_bytes},\"hls\":true}")
+    let reveal_path = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
+        if should_reveal(c.settings.clone(), .Completed) { path.clone() } else { "" }
+    })
+    if reveal_path.len() > 0u64 {
+        let _ = artery.sys.reveal_file(reveal_path.clone())
+        artery.log.write_event(logp, "info", "engine", "reveal requested", "{\"id\":${job_id},\"path\":\"${artery.log.json_escape(reveal_path)}\"}")
+    }
 }
 
 // ───────────────────────────── supervisor ─────────────────────────────
@@ -2525,6 +2672,13 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         let elapsed = if ms >= added_ms { ms - added_ms } else { 0u64 }
         let done_bytes = if final_done > 0 { final_done } else { 0u64 }
         artery.log.write_event(core_log_path(core), "info", "engine", "job completed", "{\"id\":${job_id},\"bytes\":${done_bytes},\"elapsed_ms\":${elapsed}}")
+        let reveal_path = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
+            if should_reveal(c.settings.clone(), .Completed) { path.clone() } else { "" }
+        })
+        if reveal_path.len() > 0u64 {
+            let _ = artery.sys.reveal_file(reveal_path.clone())
+            artery.log.write_event(core_log_path(core), "info", "engine", "reveal requested", "{\"id\":${job_id},\"path\":\"${artery.log.json_escape(reveal_path)}\"}")
+        }
     } else {
         let msg = if err_msg.len() > 0 { err_msg } else { "download failed" }
         // A resumed segment got HTTP 200 despite `If-Range` (the remote changed between the
@@ -2723,6 +2877,10 @@ fn load_state(state_path: str, defaults: artery.model.Settings) -> PersistState 
     if ps.settings.max_concurrent < 1 { ps.settings.max_concurrent = 3 }
     if ps.settings.max_concurrent > 16 { ps.settings.max_concurrent = 16 }
     if ps.settings.max_active < 1 { ps.settings.max_active = ps.settings.max_concurrent }
+    let loc = std.text.trim(ps.settings.locale).clone()
+    if loc.len() > 0u64 { ps.settings.locale = loc } else { ps.settings.locale = "en".clone() }
+    if ps.settings.accent > 1000u64 { ps.settings.accent = 1000u64 }
+    ps.settings.categories = sanitize_categories(ps.settings.categories.clone())
     ps
 }
 
@@ -2775,7 +2933,7 @@ fn enqueue_job(core: std.sync.Shared<std.sync.Mutex<Core>>, url: str, dir: str, 
         c.next_id += 1
         let wanted = if connections < 1 { c.settings.connections } else { connections }
         let conn = if wanted < 1 { 1 } else if wanted > 16 { 16 } else { wanted }
-        let d = if dir.len() > 0 { dir.clone() } else { c.settings.dir.clone() }
+        let d = job_dir(c.settings.clone(), dir.clone(), u.clone(), file_name.clone())
         match find_duplicate(c.jobs, u, d) {
             .Some(_) => return,
             .None => (),
@@ -2828,7 +2986,7 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                 let id = c.next_id
                 c.next_id += 1
                 let conn = if connections < 1 { 1 } else if connections > 16 { 16 } else { connections }
-                let d = if dir.len() > 0 { dir.clone() } else { c.settings.dir.clone() }
+                let d = job_dir(c.settings.clone(), dir.clone(), u.clone(), file_name.clone())
                 match find_duplicate(c.jobs, u, d) {
                     .Some(_) => return,
                     .None => (),
@@ -3093,6 +3251,9 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                 let max_c = if mc_raw < 1 { 1 } else if mc_raw > 16 { 16 } else { mc_raw }
                 let conn = if s.connections < 1 { 1 } else if s.connections > 16 { 16 } else { s.connections }
                 let limit = if s.speed_limit_kbps > 1_000_000 { 1_000_000 } else { s.speed_limit_kbps }
+                let loc_raw = std.text.trim(s.locale).clone()
+                let loc = if loc_raw.len() > 0u64 { loc_raw } else { "en".clone() }
+                let acc = if s.accent > 1000u64 { 1000u64 } else { s.accent }
                 c.settings = artery.model.Settings {
                     max_active: max_c,
                     connections: conn,
@@ -3103,6 +3264,10 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                     speed_limit_kbps: limit,
                     clipboard_watch: s.clipboard_watch,
                     shutdown_when_done: s.shutdown_when_done,
+                    categories: sanitize_categories(s.categories.clone()),
+                    open_folder_when_done: s.open_folder_when_done,
+                    locale: loc,
+                    accent: acc,
                 }
                 c.dirty = true
                 c.version += 1
