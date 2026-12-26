@@ -9,7 +9,7 @@ Artery ships a Manifest V3 extension in [`browser-extension/`](../browser-extens
 3. Click the toolbar icon → **Connect**. No token copying is needed: the extension discovers the API on `127.0.0.1:17890..17899`, pairs once through `POST /v1/pair`, and refreshes the per-run token automatically after restarts. The options page also connects on first open.
 4. Optional: run `artery.exe --install-native-host` so the extension can launch Artery when it is closed. Without it, the popup shows “Artery is not running” and the hint to install the host.
 
-The extension is versioned independently (currently 0.4.0) and pairs with Artery 0.2.0+. See [API.md](API.md#automatic-pairing) for pairing rules and [API.md](API.md#native-messaging-auto-launch) for the native host.
+The extension is versioned independently (currently 0.4.0) and pairs with Artery 0.3.0+. See [API.md](API.md#automatic-pairing) for pairing rules and [API.md](API.md#native-messaging-auto-launch) for the native host.
 
 ## Download interception
 

@@ -29,7 +29,7 @@ Codes: `UNAUTHORIZED` (401), `FORBIDDEN_ORIGIN` / `ALREADY_PAIRED` (403), `BAD_R
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `GET` | `/v1/health` | none | `{"ok":true,"name":"artery","version":"0.2.0","port":<n>,"paired":<bool>,"active":<n>,"queued":<n>}` |
+| `GET` | `/v1/health` | none | `{"ok":true,"name":"artery","version":"0.3.0","port":<n>,"paired":<bool>,"active":<n>,"queued":<n>}` |
 | `POST` | `/v1/pair` | extension origin or `X-Artery-Extension-Id` | Pair the extension; returns the current token and `"paired":"new"\|"known"` |
 | `POST` | `/v1/unpair` | `X-Artery-Token` | Forget the paired extension (`paired.json`) |
 | `GET` | `/v1/status` | `X-Artery-Token` | Paths, pairing, counts, jobs, `free_space`, `last_error`, settings and the last 30 log lines |

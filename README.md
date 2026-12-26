@@ -19,7 +19,7 @@ zero runtime, zero GC, zero `unsafe`.
 
 | Platform | Status | Package |
 | --- | --- | --- |
-| **Windows x64** (10/11, Direct3D 12) | ✅ **Available — v0.2.0** | [`artery-0.2.0-windows-x64.zip`](https://github.com/tethor/artery/releases/download/v0.2.0/artery-0.2.0-windows-x64.zip) — portable (`artery.exe` + docs) · [`artery.exe`](https://github.com/tethor/artery/releases/download/v0.2.0/artery.exe) · [`SHA256SUMS.txt`](https://github.com/tethor/artery/releases/download/v0.2.0/SHA256SUMS.txt) |
+| **Windows x64** (10/11, Direct3D 12) | ✅ **Available — v0.3.0** | [`artery-0.3.0-windows-x64.zip`](https://github.com/tethor/artery/releases/download/v0.3.0/artery-0.3.0-windows-x64.zip) — portable (`artery.exe` + docs) · [`artery.exe`](https://github.com/tethor/artery/releases/download/v0.3.0/artery.exe) · [`SHA256SUMS.txt`](https://github.com/tethor/artery/releases/download/v0.3.0/SHA256SUMS.txt) |
 | **Linux x86_64** | 🚧 **Coming soon** | Builds and passes tests in CI; no release package yet |
 | **macOS arm64** | 🚧 **Coming soon** | Not verified yet — no macOS toolchain or host build tested |
 
@@ -72,8 +72,8 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
   download again from the **History** dialog, `--history` or `GET /v1/history`.
 - **Categories and post-download reveal** — `Settings.categories` rules pick a folder by extension
   when no destination is given (first match wins; relative folders join the download folder);
-  `open_folder_when_done` reveals finished files. Both are editable in **Settings** and through
-  `state.json`/API.
+  `open_folder_when_done` reveals finished files. Both are editable in **Settings** and persisted in
+  `state.json` (exposed by `GET /v1/status`).
 - **Lifecycle** — pause, resume, cancel, retry, pause all, resume all, retry all failed and clear
   completed; partial files stay for resume.
 

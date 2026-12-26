@@ -16,7 +16,7 @@ pub const API_PORT_START: u16 = 17890
 pub const API_PORT_END: u16 = 17899
 pub const MAX_BODY_BYTES: u64 = 65_536
 const MAX_HEAD_BYTES: u64 = 16_384
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 /// One custom header entry as sent by the browser extension / helper scripts.
 @derive(std.Json, Eq, Show) pub struct AddHeader {

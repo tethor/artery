@@ -45,7 +45,8 @@ Artery is one native process: a worker-pool engine plus a desktop UI on Blood's 
 ## UI (`artery/ui_theme.blood`, `artery/ui_screen.blood`, `artery/ui.blood`)
 
 - `ui_screen` is a pure state machine: `UiState`, `Msg`, `draw`, `update`, `on_snapshot`, `take_commands`. It never touches the network, files, or the engine; it emits `model.Command` values and consumes `model.Snapshot` values.
-- `ui_theme` holds design tokens (zinc dark/light palettes, crimson accent `#dc2626`, emerald/amber/red status colors, radii, typography) and widgets built directly on `ui.View` (cards, buttons, badges, progress bars, canvas icons, sparklines, inputs, segmented controls).
+- `ui_theme` holds design tokens (zinc dark/light palettes, five accent schemes, emerald/amber/red status colors, radii, typography) and widgets built directly on `ui.View` (cards, buttons, badges, progress bars, canvas icons, sparklines, inputs, segmented controls).
+- `ui_screen` also owns the pure English/Español string table (`t`, `i18n_keys`), accent selection, and the Settings categories editor; the engine persists `Settings.categories`, `open_folder_when_done`, `locale` and `accent`.
 - `ui.blood` pumps `ui.app.Runner` turns, pushes pending commands into the shared queue, feeds fresh snapshots into `on_snapshot`, implements “Reveal in folder” (`explorer.exe /select,<path>` on Windows, `open -R` on macOS, `xdg-open` on Linux), and runs the native folder chooser (`artery/picker.blood` + `native/picker_*.c|.m`).
 - `artery/api.blood` is the loopback transport; request routing, pairing decisions, payload validation and JSON builders are pure and unit-tested. `artery/native_host.blood` is the native-messaging stdio host used for browser auto-launch.
 
