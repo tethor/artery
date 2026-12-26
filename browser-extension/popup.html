@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Artery Download Helper</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 13px/1.45 system-ui, sans-serif; width: 380px; margin: 0; padding: 12px; }
+      header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      h1 { font-size: 15px; margin: 0; }
+      .status { font-size: 12px; opacity: 0.75; margin: 4px 0 8px; }
+      .status.bad { color: #c53030; }
+      .toolbar { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+      button { padding: 5px 10px; font: inherit; cursor: pointer; }
+      button.primary { font-weight: 600; }
+      button:disabled { opacity: 0.5; cursor: default; }
+      label.check { display: flex; align-items: center; gap: 6px; margin: 8px 0; }
+      #list { max-height: 300px; overflow: auto; border: 1px solid rgba(127,127,127,0.3); border-radius: 6px; }
+      .row { display: flex; gap: 8px; align-items: flex-start; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,0.15); }
+      .row:last-child { border-bottom: 0; }
+      .row input { margin-top: 2px; }
+      .meta { min-width: 0; flex: 1; }
+      .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .sub { font-size: 11px; opacity: 0.7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .empty { padding: 14px; opacity: 0.75; text-align: center; }
+      .result { margin-top: 8px; font-size: 12px; white-space: pre-wrap; }
+      a { color: inherit; }
+      footer { margin-top: 10px; font-size: 12px; display: flex; justify-content: space-between; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Artery Download Helper</h1>
+      <button id="refresh" type="button" title="Scan the page again">Refresh</button>
+    </header>
+    <div id="status" class="status">Checking connection...</div>
+
+    <label class="check" for="intercept">
+      <input id="intercept" type="checkbox" />
+      <span>Intercept browser downloads</span>
+    </label>
+
+    <div class="toolbar">
+      <button id="selectAll" type="button">All</button>
+      <button id="selectNone" type="button">None</button>
+      <span id="count" class="status" style="margin: 0"></span>
+    </div>
+
+    <div id="list" aria-live="polite"></div>
+
+    <div class="toolbar" style="margin-top: 8px">
+      <button id="download" class="primary" type="button" disabled>Download selected with Artery</button>
+    </div>
+    <div id="result" class="result"></div>
+
+    <footer>
+      <span>Token/port live in <code>api.json</code></span>
+      <a href="#" id="options">Options</a>
+    </footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
