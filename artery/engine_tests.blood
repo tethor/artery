@@ -878,3 +878,147 @@ test "parse_cli_args supports --logs/--tail/--doctor/--unpair" {
     assert std.text.contains(artery.cli.usage_text(), "--logs")
     assert std.text.contains(artery.cli.usage_text(), "--unpair")
 }
+
+test "hls detection helpers recognise m3u8 URLs and content types" {
+    assert artery.hls.is_hls_url("https://cdn.example/live/index.m3u8")
+    assert artery.hls.is_hls_url("https://cdn.example/live/INDEX.M3U8?token=1#x")
+    assert !artery.hls.is_hls_url("https://cdn.example/file.mp4")
+    assert !artery.hls.is_hls_url("https://cdn.example/m3u8")
+    assert artery.hls.is_hls_content_type("application/vnd.apple.mpegurl")
+    assert artery.hls.is_hls_content_type("Application/X-MpegURL; charset=utf-8")
+    assert artery.hls.is_hls_content_type("audio/mpegurl")
+    assert !artery.hls.is_hls_content_type("text/html")
+    assert !artery.hls.is_hls_content_type("")
+}
+
+test "hls resolve_uri handles absolute, root, protocol-relative and directory URIs" {
+    let base = "https://cdn.example/a/b/index.m3u8?token=1"
+    assert artery.hls.resolve_uri(base, "seg1.ts") == "https://cdn.example/a/b/seg1.ts"
+    assert artery.hls.resolve_uri(base, "../c/seg2.ts") == "https://cdn.example/a/c/seg2.ts"
+    assert artery.hls.resolve_uri(base, "/root/seg3.ts") == "https://cdn.example/root/seg3.ts"
+    assert artery.hls.resolve_uri(base, "//other.example/seg4.ts") == "https://other.example/seg4.ts"
+    assert artery.hls.resolve_uri(base, "https://abs.example/seg5.ts") == "https://abs.example/seg5.ts"
+    assert artery.hls.resolve_uri("https://cdn.example", "seg.ts") == "https://cdn.example/seg.ts"
+}
+
+test "hls attr_get parses quoted and bare attributes" {
+    let attrs = "BANDWIDTH=1280000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\",NAME=\"HD\""
+    assert artery.hls.attr_get(attrs, "BANDWIDTH") == "1280000"
+    assert artery.hls.attr_get(attrs, "RESOLUTION") == "1280x720"
+    assert artery.hls.attr_get(attrs, "CODECS") == "avc1.4d401f,mp4a.40.2"
+    assert artery.hls.attr_get(attrs, "NAME") == "HD"
+    assert artery.hls.attr_get(attrs, "MISSING") == ""
+}
+
+test "hls master playlist picks highest bandwidth variant and default audio" {
+    let text = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"audio/en.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Commentary\",DEFAULT=NO,URI=\"audio/cc.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\nhigh/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480\nmid/index.m3u8\n"
+    let base = "https://cdn.example/vod/master.m3u8"
+    let master = artery.hls.parse_master_playlist(text, base)
+    assert master.variants.len() == 3u64
+    assert master.variants[0u64].url == "https://cdn.example/vod/low/index.m3u8"
+    assert master.variants[0u64].bandwidth == 800000u64
+    assert master.variants[1u64].resolution == "1280x720"
+    assert master.audio.len() == 2u64
+    assert master.audio[0u64].default
+    assert master.audio[0u64].url == "https://cdn.example/vod/audio/en.m3u8"
+    let best = artery.hls.pick_variant(master.clone())
+    match best {
+        .Some(v) => {
+            assert v.url == "https://cdn.example/vod/high/index.m3u8"
+            assert v.bandwidth == 2500000u64
+            assert v.resolution == "1280x720"
+        },
+        .None => assert false,
+    }
+    match artery.hls.pick_audio(master.clone()) {
+        .Some(a) => {
+            assert a.name == "English"
+            assert a.url == "https://cdn.example/vod/audio/en.m3u8"
+        },
+        .None => assert false,
+    }
+    // Equal bandwidth keeps the first variant.
+    let tie = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=100\nb.m3u8\n"
+    let tm = artery.hls.parse_master_playlist(tie, base)
+    match artery.hls.pick_variant(tm) {
+        .Some(v) => assert v.url == "https://cdn.example/vod/a.m3u8",
+        .None => assert false,
+    }
+    let empty = artery.hls.parse_master_playlist("#EXTM3U\n", base)
+    assert empty.variants.len() == 0u64
+    assert artery.hls.pick_variant(empty) == Option.None
+}
+
+test "hls media playlist parses segments, byterange, map, live and encryption" {
+    let text = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.5,\nseg0.m4s\n#EXTINF:6.0,title\nseg1.m4s\n#EXT-X-BYTERANGE:1024@0\nseg2.m4s\n#EXT-X-BYTERANGE:2048\nseg2.m4s\n#EXT-X-ENDLIST\n"
+    let base = "https://cdn.example/vod/index.m3u8"
+    let media = artery.hls.parse_media_playlist(text, base)
+    assert media.segments.len() == 4u64
+    assert media.init == "https://cdn.example/vod/init.mp4"
+    assert media.encrypted == ""
+    assert !media.live
+    assert media.target_duration_ms == 6000u64
+    assert media.segments[0u64].url == "https://cdn.example/vod/seg0.m4s"
+    assert media.segments[0u64].duration_ms == 5500u64
+    assert media.segments[0u64].byte_range == Option<(u64, u64)>.None
+    assert media.segments[1u64].duration_ms == 6000u64
+    assert media.segments[2u64].byte_range == Option.Some((1024u64, 0u64))
+    assert media.segments[3u64].byte_range == Option.Some((2048u64, 1024u64))
+
+    let live_text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhttps://cdn.example/live/s1.ts\n#EXTINF:2.0,\ns2.ts\n"
+    let live = artery.hls.parse_media_playlist(live_text, "https://cdn.example/live/index.m3u8")
+    assert live.live
+    assert live.segments.len() == 2u64
+    assert live.segments[0u64].url == "https://cdn.example/live/s1.ts"
+    assert live.segments[1u64].url == "https://cdn.example/live/s2.ts"
+    assert live.init == ""
+
+    let enc = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:2.0,\ns1.ts\n#EXT-X-ENDLIST\n"
+    let em = artery.hls.parse_media_playlist(enc, "https://cdn.example/x/index.m3u8")
+    assert em.encrypted == "AES-128"
+    let none = "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2.0,\ns1.ts\n#EXT-X-ENDLIST\n"
+    assert artery.hls.parse_media_playlist(none, "https://cdn.example/x/index.m3u8").encrypted == ""
+
+    let comments = artery.hls.parse_media_playlist("#EXTM3U\n# only comments\n", "https://cdn.example/x/index.m3u8")
+    assert comments.segments.len() == 0u64
+    // The parser treats any non-# line as a URI; callers require `#EXTM3U` before parsing.
+    let raw = artery.hls.parse_media_playlist("not a playlist", "https://cdn.example/x/index.m3u8")
+    assert raw.segments.len() == 1u64
+    assert raw.segments[0u64].url == "https://cdn.example/x/not a playlist"
+}
+
+test "hls output names derive from the playlist URL and init map" {
+    assert artery.hls.output_name("https://cdn.example/vod/index.m3u8?token=1", false) == "index.ts"
+    assert artery.hls.output_name("https://cdn.example/vod/master.m3u8", true) == "master.mp4"
+    assert artery.hls.output_name("https://cdn.example/", false) == "stream.ts"
+    assert artery.hls.output_name("https://cdn.example/bad%20name:m3u8/x.m3u8", false) == "x.ts"
+    assert artery.hls.output_name("https://cdn.example/stream.m3u8", false) == "stream.ts"
+    assert artery.hls.audio_output_name("C:\\dl\\movie.mp4", true) == "movie.audio.m4a"
+    assert artery.hls.audio_output_name("/dl/movie.mp4", false) == "movie.audio.aac"
+}
+
+test "api cancel route validates token and job id" {
+    let auth: Vec<artery.api.AddHeader> = []
+    auth.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    auth.push(artery.api.AddHeader { name: "Content-Type", value: "application/json" })
+    match artery.api.route("POST", "/v1/cancel", "", auth, "{\"id\":7}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Cancel { id } => assert id == 7u64,
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/cancel", "", auth, "{\"id\":0}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => {
+            assert r.status == 400u16
+            assert artery.api.extract_code(r.body) == "BAD_REQUEST"
+        },
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/cancel", "", auth, "{\"id\":7}", "wrong", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 401u16,
+        _ => assert false,
+    }
+    let empty: Vec<artery.api.AddHeader> = []
+    match artery.api.route("GET", "/v1/cancel", "", empty, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 405u16,
+        _ => assert false,
+    }
+}

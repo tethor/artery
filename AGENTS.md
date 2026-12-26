@@ -18,7 +18,8 @@ artery/
   pairing.blood      Persistent extension pairing (paired.json): origin/id validation + pair_decision
   log.blood          JSONL diagnostics log (artery.log, 512 KiB rotation), json_escape, log_line, tail
   cli.blood          Pure CLI parser: Gui | ApiOnly | Add | Resolve | Logs | Doctor | Unpair | Help | HeadlessRender
-  rakuten.blood      Rakuten Drive transfer adapter: URL/JSON parsers, catalog fetch (query + paginated list), signed /view URLs
+  rakuten.blood      Rakuten Drive transfer adapter: URL/JSON parsers, catalog fetch (query + paginated list), signed /view URLs, binary http_get_bytes
+  hls.blood          HLS playlists: master/media parsers, variant/audio pick, URI resolution, output naming
   engine_tests.blood Pure unit tests for engine helpers, CLI parsing, API validation and Rakuten parsing (no network, no fs)
   ui_theme.blood     Design tokens (dark/light palettes), canvas icons, styled primitives, formatters
   ui_screen.blood    Pure UI state machine: UiState, Msg, draw, update, on_snapshot, take_commands
@@ -88,7 +89,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 41 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 48 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 18 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -215,6 +216,14 @@ alignment or overflow before claiming the UI is done.
   requeue, at most twice via `Job.re_resolves`, when a probe/worker sees HTTP 403/410).
   `Snapshot.link_catalog`/`link_catalog_error`/`link_catalog_url` expose the catalog to the UI
   (picker UI is a separate PR; do not edit `ui_screen.blood` for engine-only changes).
+- **HLS** (`artery/hls.blood` + `run_hls_job` in `engine.blood`): detected by `.m3u8` URL suffix or
+  an HLS `Content-Type` in `probe` (`Probe.hls`); the job's `Source.Hls { playlist_url }` is
+  persisted (resume restarts from scratch). Segments go to `<path>.hls/seg_N.part` via parallel
+  strided workers (`hls_download_segments`), then `hls_concat` prepends `init.part` and concatenates
+  in order; live playlists re-fetch until `#EXT-X-ENDLIST`/cancel/6 h; a default AUDIO rendition is
+  saved as `<stem>.audio.m4a`/`.aac`. `POST /v1/cancel {"id":N}` maps to `Command.Cancel`. Keep the
+  parsers pure and tested; encrypted playlists must fail with the clear `encrypted HLS (METHOD=…)`
+  message. HLS jobs are not resumable.
 - **UTF-8 names**: `std.text.push_byte` requires bytes < 128. When sanitizing/lowercasing strings
   that may contain non-ASCII UTF-8 (file names, directories, JSON), push ASCII runs with
   `std.text.push` and only use `push_byte` for ASCII bytes (`sanitize_file_name`, `norm_dir`,

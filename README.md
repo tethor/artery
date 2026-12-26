@@ -37,6 +37,10 @@ retained UI toolkit (`pkg/ui`).
 - **Browser integration** — local loopback API, MV3 extension (automatic pairing, download
   interception on by default, link-grabber popup, context menus) and the Rakuten Drive helper; see
   [Browser integration](#browser-integration-download-with-artery).
+- **HLS streams** — `.m3u8` URLs (or any response with an HLS content type) are recorded
+  segment-by-segment in parallel: master playlists pick the highest-bandwidth variant, `#EXT-X-MAP`
+  init segments make fMP4 (`.mp4`), otherwise MPEG-TS (`.ts`), live playlists are re-fetched until
+  `#EXT-X-ENDLIST` or cancel, and a default `AUDIO` rendition is saved as `<stem>.audio.m4a`/`.aac`.
 - **Diagnostics** — JSONL request/job log (`artery.log`), `--doctor` OK/FAIL report, `--logs`,
   `--unpair` and a uniform API error envelope (`code`/`message`/`hint`).
 - **Desktop UI** — sidebar filters, KPI strip with sparkline, download rows with inline actions,
@@ -252,6 +256,7 @@ Endpoints:
 | `GET` | `/v1/jobs` | `X-Artery-Token` | `{"ok":true,"jobs":[...]}` (status, bytes, error, source, header names) |
 | `GET` | `/v1/logs?tail=N` | `X-Artery-Token` | Last `N` lines of `artery.log` (default 100, cap 500) |
 | `POST` | `/v1/add` | `X-Artery-Token` | Enqueue a download; returns `201 {"id":0,"queued":true}` |
+| `POST` | `/v1/cancel` | `X-Artery-Token` | Cancel a job by id: `{"id":<n>}` → `{"ok":true,"cancelled":true}` |
 | `POST` | `/v1/resolve` | `X-Artery-Token` | Resolve a Rakuten Drive transfer link into its file catalog |
 
 All errors share one envelope (with the usual HTTP status):
@@ -439,6 +444,41 @@ Expired or unknown keys return `404` with code `NOT_FOUND` and message `This tra
 expired or does not exist.`. The catalog is also exposed to the UI as `Snapshot.link_catalog` /
 `link_catalog_error` / `link_catalog_url` via `Command.ResolveLink`, `Command.AddResolved` and
 `Command.ClearCatalog` (the file picker UI comes in a separate PR).
+
+## HLS / live streams
+
+Artery records HLS (`.m3u8`) streams itself — pass the playlist URL to `--add`, the UI, the
+extension popup or `POST /v1/add`:
+
+```bash
+curl -s -X POST http://127.0.0.1:17890/v1/add \
+  -H "X-Artery-Token: <token>" -H "Content-Type: application/json" \
+  -d '{"url":"https://cdn.example/live/index.m3u8","dir":"C:\\Downloads\\Artery"}'
+```
+
+- **Detection**: URL path ending in `.m3u8` (query/fragment ignored) or a probe response whose
+  `Content-Type` is `application/vnd.apple.mpegurl`, `application/x-mpegurl` or `audio/mpegurl`.
+- **Master playlists**: the highest-`BANDWIDTH` `#EXT-X-STREAM-INF` variant is used (first on ties).
+  A default `AUDIO` rendition (`#EXT-X-MEDIA:TYPE=AUDIO,DEFAULT=YES`) is downloaded as a second
+  file next to the video (`<stem>.audio.m4a` when it has an `#EXT-X-MAP`, else `<stem>.audio.aac`);
+  other renditions (subtitles, alternate audio) are ignored.
+- **Media playlists**: segments are downloaded in parallel (up to the job's `connections`, subject
+  to `max_concurrent` and the global speed limit) into `<path>.hls/seg_N.part`, then concatenated
+  in playlist order into the output file. `#EXT-X-MAP` init segments are prepended (fMP4 → `.mp4`);
+  without a map the output is MPEG-TS (`.ts`). `#EXT-X-BYTERANGE` segments are fetched with `Range`.
+  The output name comes from the playlist URL (`index.m3u8` → `index.mp4`/`index.ts`), with the
+  usual collision suffixing (`index (1).ts`).
+- **Live playlists** (no `#EXT-X-ENDLIST`): the playlist is re-fetched every `min(target/2, 3 s)`
+  and new segments are downloaded as they appear, until `#EXT-X-ENDLIST` (then the job completes),
+  the job is cancelled (then the segments recorded so far are concatenated and kept; status
+  `Cancelled`) or a 6 hour cap is reached. Recording a live stream is cancelable with
+  `POST /v1/cancel {"id":<n>}` (or Pause/Cancel in the UI).
+- **Not supported**: encrypted playlists (`#EXT-X-KEY:METHOD=AES-128` / `SAMPLE-AES` fail with
+  `encrypted HLS (METHOD=…) is not supported`), re-encoding/muxing, and `#EXT-X-DISCONTINUITY`
+  remuxing (segments are concatenated as-is). HLS jobs are not resumable: resuming restarts the
+  stream from the first segment. While recording, `total` stays `0` (unknown) and becomes the final
+  byte count on completion.
+- The extension's link collector flags `.m3u8` links with an `HLS` label in the popup.
 
 ## Contributing
 

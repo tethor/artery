@@ -47,6 +47,11 @@ pub const VERSION: str = "0.1.0"
     pub url: str = ""
 }
 
+/// JSON body of `POST /v1/cancel`.
+@derive(std.Json, Eq, Show) pub struct JobIdPayload {
+    pub id: u64 = 0
+}
+
 /// JSON body of `POST /v1/pair`.
 @derive(std.Json, Eq, Show) pub struct PairPayload {
     pub name: str = ""
@@ -108,6 +113,7 @@ pub const VERSION: str = "0.1.0"
     Status,
     Jobs,
     Logs { tail: u64 },
+    Cancel { id: u64 },
 }
 
 @derive(Eq) pub struct RequestHead {
@@ -366,6 +372,24 @@ pub fn route(method: str, path: str, query: str, headers: Vec<AddHeader>, body: 
             .Ok(_) => return Action.Unpair,
             .Err(e) => return Action.Respond(error_response(e)),
         }
+    }
+    if path == "/v1/cancel" {
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        let ct = header_get(headers, "Content-Type")
+        match validate_envelope(token, htoken, origin, ct, body.len()) {
+            .Ok(_) => (),
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+        let p = match try std.json.decode<JobIdPayload>(body) {
+            .Ok(v) => v,
+            .Err(_) => return Action.Respond(error_response(.BadRequest("invalid json"))),
+        }
+        if p.id == 0u64 {
+            return Action.Respond(error_response(.BadRequest("id must be a job id")))
+        }
+        return Action.Cancel { id: p.id }
     }
     if path == "/v1/status" || path == "/v1/jobs" || path == "/v1/logs" {
         if method != "GET" { return Action.Respond(error_response(.MethodNotAllowed)) }
@@ -807,6 +831,12 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
         .Logs { tail } => {
             let lines = artery.log.tail(paths.log_path, tail)
             Response { status: 200, body: "{\"ok\":true,\"lines\":${string_array_json(lines)}}" }
+        },
+        .Cancel { id } => {
+            let cmd = artery.model.Command.Cancel(id)
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+            artery.log.write_event(paths.log_path, "info", "api", "cancel requested", "{\"id\":${id}}")
+            Response { status: 200, body: "{\"ok\":true,\"cancelled\":true}" }
         },
     }
     let final_resp = finish_request(snap, paths.log_path, head.method, head.path, origin, resp, started)

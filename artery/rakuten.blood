@@ -56,6 +56,12 @@ const HTTP_ATTEMPTS: u64 = 3
     pub body: str,
 }
 
+@derive(Eq, Show) pub struct HttpBytesReply {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub content_type: str,
+}
+
 @derive(std.Json) priv struct ListResponse {
     pub files: Vec<CatalogFile> = []
 }
@@ -268,6 +274,45 @@ pub fn http_request(url: str, headers: Vec<artery.model.Header>, body: str) -> O
     http.HttpStream.close(move s)
     let text = std.bytes.Bytes.into_str_lossy(move buf)
     Option.Some(HttpReply { status, body: text })
+}
+
+/// Buffered binary GET (HLS playlists/segments). Returns raw bytes plus the status and
+/// Content-Type; `None` on connection/protocol errors. Bodies above 256 MiB are truncated.
+pub fn http_get_bytes(url: str, headers: Vec<artery.model.Header>) -> Option<HttpBytesReply>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let req0 = http.ClientRequest.get(url)
+    let req2 = match try client_with_headers(req0, headers) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let req = req2.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, total_ms: 0, idle_ms: 15_000 })
+    let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 65_536 }
+    let s = match try http.HttpStream.open(req, cfg) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let status = http.HttpStream.status(s)
+    let ct = match http.HttpStream.header(s, "content-type") {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let reading = true
+    while reading {
+        let chunk_opt: Option<Vec<u8>> = http.HttpStream.next_chunk(mut s) catch { _ => { reading = false; Option.None } }
+        match chunk_opt {
+            .Some(chunk) => {
+                if buf.len() + chunk.len() > 268_435_456u64 {
+                    reading = false
+                } else {
+                    buf.push_bytes(chunk.view_of())
+                }
+            },
+            .None => { reading = false },
+        }
+    }
+    http.HttpStream.close(move s)
+    Option.Some(HttpBytesReply { status, body: std.bytes.Bytes.into_vec(move buf), content_type: ct })
 }
 
 fn with_json_header(headers: Vec<artery.model.Header>) -> Vec<artery.model.Header> {

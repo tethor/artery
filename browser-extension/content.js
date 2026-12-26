@@ -2,7 +2,7 @@
 // "Download all links on page" context menu. Runs in the isolated world; answers messages only.
 (() => {
   const EXT_RE =
-    /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|pdf|exe|msi|dmg|pkg|iso|img|apk|deb|rpm|mp4|mkv|avi|mov|webm|mp3|flac|wav|m4a|ogg|jpg|jpeg|png|gif|webp|bmp|svg|doc|docx|xls|xlsx|ppt|pptx|csv|epub|bin|dat|torrent)(\?|#|$)/i;
+    /\.(m3u8|mpd|zip|rar|7z|tar|gz|tgz|bz2|xz|pdf|exe|msi|dmg|pkg|iso|img|apk|deb|rpm|mp4|mkv|avi|mov|webm|mp3|flac|wav|m4a|ogg|jpg|jpeg|png|gif|webp|bmp|svg|doc|docx|xls|xlsx|ppt|pptx|csv|epub|bin|dat|torrent)(\?|#|$)/i;
 
   function absUrl(raw) {
     try {
