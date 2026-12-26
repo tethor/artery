@@ -31,6 +31,12 @@ retained UI toolkit (`pkg/ui`).
   the finished file; a mismatch fails the job with `checksum mismatch: expected <exp>, got <act>`
   and keeps the file on disk. The computed digest is exposed as `checksum` in `/v1/jobs` and
   `/v1/status` (HLS jobs skip verification).
+- **History archive** — every job that ends in `Completed`, `Failed` or `Cancelled` is appended to
+  `history.json` next to `state.json` (newest first, capped at 500, deduplicated by job id, survives
+  `ClearCompleted` and app restarts). Entries keep id, url, file name, path, dir, bytes, status,
+  error, timestamps, checksum, source and host. Read it with `GET /v1/history?limit=N` or
+  `artery.exe --history [--limit N]` (UTC time, status, size, name, path/error); clear it with
+  `POST /v1/history/clear` (the UI Clear-completed action does not touch history).
 - **Expert controls in the UI** — Settings exposes max concurrent downloads (1/2/3/4/6/8), the
   global speed limit (Unlimited / 1 / 5 / 10 MB/s), clipboard watch, shut down when done and
   one-click `artery://` protocol registration, plus a **Browser & diagnostics** card (paired
@@ -137,7 +143,9 @@ Command line: `artery.exe --help` lists all flags. `artery.exe https://example.c
 the URL in the running instance through the loopback API and exits, or starts the UI and queues it
 when no instance is running (`--limit-kbps` sets a per-task speed limit, `--sha256` verifies the
 finished file).
-`artery.exe --api-only` runs the engine and local API with no window.
+`artery.exe --history [--limit N]` prints the last N finished jobs (default 20) from `history.json`
+as `YYYY-MM-DD HH:MM:SS  Status  Size  name  -> path` (UTC, with the error in parentheses when
+present). `artery.exe --api-only` runs the engine and local API with no window.
 
 ## Architecture
 
@@ -186,7 +194,8 @@ The file map and contracts live in [`AGENTS.md`](AGENTS.md); the short version:
   before every open and after every chunk (and on idle timeout), close their streams, and return —
   partial bytes stay in the file and in `segs[].done`.
 - **Persistence**: `PersistState { settings, jobs, next_id }` is JSON-encoded and written via
-  `Fs.write_atomic`. On load, `Downloading`/`Connecting` jobs become `Paused` and keep their segment
+  `Fs.write_atomic`; the history archive is a separate `history.json` (`Vec<HistoryEntry>`, cap
+  500, newest first) written whenever a job reaches a terminal state (2 s cadence and shutdown). On load, `Downloading`/`Connecting` jobs become `Paused` and keep their segment
   map; `Queued` jobs auto-start. The file is re-validated on resume (exists, size == total) and
   restarted from zero if it was modified. The probe's `ETag` (preferred) or `Last-Modified` and
   total are stored on the job; on resume they must match the new probe (`resume_valid`), otherwise
@@ -285,13 +294,15 @@ Endpoints:
 | `POST` | `/v1/pair` | extension origin (or `X-Artery-Extension-Id`) | Pair the browser extension; returns the current token + `"paired":"new"\|"known"` |
 | `POST` | `/v1/unpair` | `X-Artery-Token` | Forget the paired extension (`paired.json`) |
 | `GET` | `/v1/status` | `X-Artery-Token` | Paths, pairing, counts, jobs, `free_space`, `last_error`, last 30 log lines |
-| `GET` | `/v1/jobs` | `X-Artery-Token` | `{"ok":true,"jobs":[...]}` (status, bytes, error, source, header names) |
+| `GET` | `/v1/jobs` | `X-Artery-Token` | `{"ok":true,"jobs":[...]}` (status, bytes, error, source, header names, checksum, speed_limit_kbps) |
 | `GET` | `/v1/logs?tail=N` | `X-Artery-Token` | Last `N` lines of `artery.log` (default 100, cap 500) |
 | `POST` | `/v1/add` | `X-Artery-Token` | Enqueue a download; returns `201 {"id":0,"queued":true}`. Batch: `{"urls":[...]}` (same options for every URL) → `200 {"ok":true,"queued":<n>}` |
 | `POST` | `/v1/cancel` | `X-Artery-Token` | Cancel a job by id: `{"id":<n>}` → `{"ok":true,"cancelled":true}` |
 | `POST` | `/v1/pause` | `X-Artery-Token` | Pause a job by id: `{"id":<n>}` → `{"ok":true,"paused":true}` |
 | `POST` | `/v1/resume` | `X-Artery-Token` | Resume a paused job by id: `{"id":<n>}` → `{"ok":true,"resumed":true}` |
 | `POST` | `/v1/speed` | `X-Artery-Token` | Set a job's per-task speed limit: `{"id":<n>,"kbps":<n>}` (0 = unlimited) |
+| `GET` | `/v1/history?limit=N` | `X-Artery-Token` | `{"ok":true,"history":[...]}` — finished jobs, newest first (default 100, cap 500) |
+| `POST` | `/v1/history/clear` | `X-Artery-Token` | Clear the history archive → `{"ok":true,"cleared":true}` |
 | `POST` | `/v1/resolve` | `X-Artery-Token` | Resolve a Rakuten Drive transfer link into its file catalog |
 
 All errors share one envelope (with the usual HTTP status):

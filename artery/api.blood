@@ -132,6 +132,8 @@ pub const VERSION: str = "0.1.0"
     Resume { id: u64 },
     SetSpeed { id: u64, kbps: u64 },
     AddBatch(AddPayload),
+    History { limit: u64 },
+    ClearHistory,
 }
 
 @derive(Eq) pub struct RequestHead {
@@ -245,6 +247,16 @@ pub fn find_head_end(bytes: [u8]) -> u64 {
         i += 1u64
     }
     0u64
+}
+
+/// Parses a `key=<u64>` query parameter (`0` when absent or malformed).
+pub fn query_u64(query: str, key: str) -> u64 {
+    let needle = "${key}="
+    let pos = std.text.find(query, needle.clone()) catch { _ => return 0u64 }
+    let rest = query[pos + needle.len()..query.len()]
+    let amp = std.text.find(rest, "&") catch { _ => rest.len() }
+    let raw = rest[0..amp]
+    std.text.parse_u64(raw) catch { _ => 0u64 }
 }
 
 /// `?tail=N` for `GET /v1/logs`: default 100, capped at 500, `0` treated as default.
@@ -481,6 +493,28 @@ pub fn route(method: str, path: str, query: str, headers: Vec<AddHeader>, body: 
         }
         return Action.SetSpeed { id: p.id, kbps: p.kbps }
     }
+    if path == "/v1/history" {
+        if method != "GET" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        match validate_envelope(token, htoken, origin, "", 0u64) {
+            .Ok(_) => (),
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+        let lim = query_u64(query, "limit")
+        return Action.History { limit: lim }
+    }
+    if path == "/v1/history/clear" {
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        let ct = header_get(headers, "Content-Type")
+        match validate_envelope(token, htoken, origin, ct, body.len()) {
+            .Ok(_) => (),
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+        return Action.ClearHistory
+    }
     if path == "/v1/status" || path == "/v1/jobs" || path == "/v1/logs" {
         if method != "GET" { return Action.Respond(error_response(.MethodNotAllowed)) }
         let htoken = header_get(headers, "X-Artery-Token")
@@ -598,7 +632,27 @@ fn string_array_json(items: Vec<str>) -> str {
 
 /// One job in the `/v1/status` and `/v1/jobs` shape (header names only, never values).
 pub fn job_json(j: artery.model.DownloadView) -> str {
-    "{\"id\":${j.id},\"name\":\"${json_escape(j.file_name)}\",\"url\":\"${json_escape(short_url(j.url, 120u64))}\",\"status\":\"${status_name(j.status)}\",\"downloaded\":${j.downloaded},\"total\":${j.total},\"error\":\"${json_escape(j.error)}\",\"source\":\"${json_escape(j.source_kind)}\",\"headers\":${string_array_json(j.header_names.clone())},\"checksum\":\"${json_escape(j.checksum)}\"}"
+    "{\"id\":${j.id},\"name\":\"${json_escape(j.file_name)}\",\"url\":\"${json_escape(short_url(j.url, 120u64))}\",\"status\":\"${status_name(j.status)}\",\"downloaded\":${j.downloaded},\"total\":${j.total},\"error\":\"${json_escape(j.error)}\",\"source\":\"${json_escape(j.source_kind)}\",\"headers\":${string_array_json(j.header_names.clone())},\"checksum\":\"${json_escape(j.checksum)}\",\"speed_limit_kbps\":${j.speed_limit_kbps}}"
+}
+
+/// One history entry in the `GET /v1/history` shape.
+pub fn history_entry_json(e: artery.model.HistoryEntry) -> str {
+    "{\"id\":${e.id},\"url\":\"${json_escape(short_url(e.url, 200u64))}\",\"file_name\":\"${json_escape(e.file_name)}\",\"path\":\"${json_escape(e.path)}\",\"dir\":\"${json_escape(e.dir)}\",\"total\":${e.total},\"downloaded\":${e.downloaded},\"status\":\"${json_escape(e.status)}\",\"error\":\"${json_escape(e.error)}\",\"added_ms\":${e.added_ms},\"completed_ms\":${e.completed_ms},\"checksum\":\"${json_escape(e.checksum)}\",\"source_kind\":\"${json_escape(e.source_kind)}\",\"host\":\"${json_escape(e.host)}\"}"
+}
+
+/// `GET /v1/history` body: newest first, default 100 entries, capped at 500. Pure.
+pub fn history_json(entries: Vec<artery.model.HistoryEntry>, limit: u64) -> str {
+    let n = if limit == 0u64 { 100u64 } else if limit > 500u64 { 500u64 } else { limit }
+    let out = "{\"ok\":true,\"history\":["
+    let i: u64 = 0
+    for e in entries {
+        if i >= n { break }
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, history_entry_json(e))
+        i += 1u64
+    }
+    std.text.push(mut out, "]}")
+    out
 }
 
 pub fn jobs_array_json(dls: Vec<artery.model.DownloadView>) -> str {
@@ -934,6 +988,16 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
         .Logs { tail } => {
             let lines = artery.log.tail(paths.log_path, tail)
             Response { status: 200, body: "{\"ok\":true,\"lines\":${string_array_json(lines)}}" }
+        },
+        .History { limit } => {
+            let entries = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> Vec<artery.model.HistoryEntry> { s.history.clone() })
+            Response { status: 200, body: history_json(entries, limit) }
+        },
+        .ClearHistory => {
+            let cmd = artery.model.Command.ClearHistory
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+            artery.log.write_event(paths.log_path, "info", "api", "history clear requested", "{}")
+            Response { status: 200, body: "{\"ok\":true,\"cleared\":true}" }
         },
         .Cancel { id } => {
             let cmd = artery.model.Command.Cancel(id)

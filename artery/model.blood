@@ -65,6 +65,27 @@ pub struct DownloadView {
     pub header_names: Vec<str> = []
     /// SHA-256 computed after the download completed (`""` until then / for HLS jobs).
     pub checksum: str = ""
+    /// The job's per-task speed limit in KiB/s (`0` = none).
+    pub speed_limit_kbps: u64 = 0
+}
+
+/// One finished job kept in the persistent history archive (`history.json` next to `state.json`).
+@derive(std.Json, Eq, Show) pub struct HistoryEntry {
+    pub id: u64 = 0,
+    pub url: str = "",
+    pub file_name: str = "",
+    pub path: str = "",
+    pub dir: str = "",
+    pub total: u64 = 0,
+    pub downloaded: u64 = 0,
+    /// `"Completed"`, `"Failed"` or `"Cancelled"`.
+    pub status: str = "",
+    pub error: str = "",
+    pub added_ms: u64 = 0,
+    pub completed_ms: u64 = 0,
+    pub checksum: str = "",
+    pub source_kind: str = "",
+    pub host: str = "",
 }
 
 pub struct Snapshot {
@@ -90,6 +111,8 @@ pub struct Snapshot {
     pub api_online: bool = true
     pub paired_extension: str = ""
     pub last_api_error: str = ""
+    /// Persistent archive of finished jobs (newest first, capped at 500).
+    pub history: Vec<HistoryEntry> = []
 }
 
 pub enum Command {
@@ -112,6 +135,8 @@ pub enum Command {
     Remove(u64)
     Retry(u64)
     ClearCompleted
+    /// Drop every entry from the persistent history archive (`history.json`).
+    ClearHistory
     UpdateSettings(Settings)
     Shutdown
 }

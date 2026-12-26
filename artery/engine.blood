@@ -170,6 +170,67 @@ pub fn rate_delay_ms(limit_kbps: u64, bytes_in_window: u64, elapsed_ms: u64) -> 
     (bytes_in_window - allowed).wrapping_mul(1000u64) / (limit_kbps.wrapping_mul(1024u64))
 }
 
+/// Status label stored in history entries.
+pub fn history_status_name(st: artery.model.Status) -> str {
+    match st {
+        .Queued => "Queued".clone(),
+        .Connecting => "Connecting".clone(),
+        .Downloading => "Downloading".clone(),
+        .Paused => "Paused".clone(),
+        .Completed => "Completed".clone(),
+        .Failed => "Failed".clone(),
+        .Cancelled => "Cancelled".clone(),
+    }
+}
+
+/// Inserts `e` at the front of `entries` (newest first), replacing any older entry with the same
+/// job id, and caps the list at `cap` entries (`cap == 0` keeps everything).
+pub fn history_add(entries: Vec<artery.model.HistoryEntry>, e: artery.model.HistoryEntry, cap: u64) -> Vec<artery.model.HistoryEntry> {
+    let eid = e.id
+    let out: Vec<artery.model.HistoryEntry> = []
+    out.push(e.clone())
+    for x in entries {
+        if x.id == eid { continue }
+        if cap > 0u64 && out.len() >= cap { break }
+        out.push(x.clone())
+    }
+    out
+}
+
+/// `history.json` next to `state.json`.
+pub fn history_path_for(state_path: str) -> str {
+    let n = state_path.len()
+    if n >= 10u64 && state_path[n - 10u64..n] == "state.json" {
+        return "${state_path[0..n - 10u64]}history.json"
+    }
+    "${state_path}.history.json"
+}
+
+/// Builds a history entry from a job in a terminal state.
+pub fn history_entry_from_job(j: Job) -> artery.model.HistoryEntry {
+    let sk = match j.source {
+        .Rakuten { .. } => "Rakuten".clone(),
+        .Hls { .. } => "HLS".clone(),
+        .Direct => "Direct".clone(),
+    }
+    artery.model.HistoryEntry {
+        id: j.id,
+        url: j.url.clone(),
+        file_name: j.file_name.clone(),
+        path: j.path.clone(),
+        dir: j.dir.clone(),
+        total: j.total,
+        downloaded: j.downloaded,
+        status: history_status_name(j.status),
+        error: j.error.clone(),
+        added_ms: j.added_ms,
+        completed_ms: j.completed_ms,
+        checksum: j.checksum_actual.clone(),
+        source_kind: sk,
+        host: j.host.clone(),
+    }
+}
+
 fn resolve_url(base: str, loc: str) -> str fails { DlError } {
     let b = http.parse_url(base) catch { _ => fail DlError { message: "invalid base url", retryable: false } }
     let u = http.resolve_location(b, loc) catch { _ => fail DlError { message: "invalid redirect location", retryable: false } }
@@ -1104,6 +1165,9 @@ pub struct Core {
     pub catalog_error: str,
     pub catalog_url: str,
     pub log_path: str,
+    pub history: Vec<artery.model.HistoryEntry>,
+    pub history_path: str,
+    pub history_dirty: bool,
 }
 
 pub struct Running {
@@ -1117,7 +1181,7 @@ pub struct SegResult {
     pub message: str,
 }
 
-pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64, log_path: str) -> Core {
+pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64, log_path: str, history: Vec<artery.model.HistoryEntry>, history_path: str) -> Core {
     Core {
         jobs: jobs.clone(),
         settings: settings.clone(),
@@ -1136,7 +1200,20 @@ pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64, l
         catalog_error: "",
         catalog_url: "",
         log_path: log_path.clone(),
+        history: history.clone(),
+        history_path: history_path.clone(),
+        history_dirty: false,
     }
+}
+
+/// Appends a terminal job (Completed/Failed/Cancelled) to the in-memory history archive. The
+/// archive is written to `history.json` by `save_history` (dirty flag, every 2 s and at shutdown).
+fn record_history(mut c: Core, ji: u64) {
+    let st = c.jobs[ji].status
+    if st != .Completed && st != .Failed && st != .Cancelled { return }
+    let e = history_entry_from_job(c.jobs[ji])
+    c.history = history_add(c.history.clone(), e, 500u64)
+    c.history_dirty = true
 }
 
 fn core_log_path(core: std.sync.Shared<std.sync.Mutex<Core>>) -> str {
@@ -1829,6 +1906,7 @@ fn run_hls_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u6
                 c.jobs[ji].resumable = false
                 c.dirty = true
                 c.version += 1
+                record_history(mut c, ji)
             },
             .None => (),
         }
@@ -1865,6 +1943,7 @@ fn fail_or_requeue(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen
                     c.jobs[ji].eta_s = 0
                     c.dirty = true
                     c.version += 1
+                    record_history(mut c, ji)
                 }
             },
             .None => (),
@@ -1885,6 +1964,7 @@ fn set_status(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, status: 
                 c.jobs[ji].error = error.clone()
                 c.dirty = true
                 c.version += 1
+                record_history(mut c, ji)
             },
             .None => (),
         }
@@ -2166,6 +2246,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                         c.jobs[ji].eta_s = 0
                         c.dirty = true
                         c.version += 1
+                        record_history(mut c, ji)
                     },
                     .None => (),
                 }
@@ -2189,6 +2270,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                     c.jobs[ji].eta_s = 0
                     c.dirty = true
                     c.version += 1
+                    record_history(mut c, ji)
                 },
                 .None => (),
             }
@@ -2321,6 +2403,7 @@ fn build_snapshot(c: Core) -> artery.model.Snapshot {
             source_kind: sk,
             header_names: hnames,
             checksum: j.checksum_actual.clone(),
+            speed_limit_kbps: j.speed_limit_kbps,
         })
         match j.status {
             .Downloading | .Connecting => active += 1,
@@ -2346,6 +2429,7 @@ fn build_snapshot(c: Core) -> artery.model.Snapshot {
         link_catalog: c.catalog.clone(),
         link_catalog_error: c.catalog_error.clone(),
         link_catalog_url: c.catalog_url.clone(),
+        history: c.history.clone(),
     }
 }
 
@@ -2367,6 +2451,7 @@ fn publish(core: std.sync.Shared<std.sync.Mutex<Core>>, snap: std.sync.Shared<st
         s.link_catalog = fresh.link_catalog
         s.link_catalog_error = fresh.link_catalog_error
         s.link_catalog_url = fresh.link_catalog_url
+        s.history = fresh.history
     })
 }
 
@@ -2391,6 +2476,24 @@ fn load_state(state_path: str, defaults: artery.model.Settings) -> PersistState 
     if ps.settings.max_concurrent > 16 { ps.settings.max_concurrent = 16 }
     if ps.settings.max_active < 1 { ps.settings.max_active = ps.settings.max_concurrent }
     ps
+}
+
+fn load_history(path: str) -> Vec<artery.model.HistoryEntry> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return [] }
+    let v = std.json.decode<Vec<artery.model.HistoryEntry>>(text) catch { _ => return [] }
+    v
+}
+
+/// Writes `history.json` when the archive changed since the last save.
+pub fn save_history(core: std.sync.Shared<std.sync.Mutex<Core>>, path: str) needs { std.sys.Fs } {
+    let dirty = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { c.history_dirty })
+    if !dirty { return }
+    let entries = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<artery.model.HistoryEntry> {
+        c.history_dirty = false
+        c.history.clone()
+    })
+    let text = std.json.encode<Vec<artery.model.HistoryEntry>>(entries)
+    let _ = std.sys.Fs.write_atomic(path, text) catch { _ => () }
 }
 
 pub fn save_state(core: std.sync.Shared<std.sync.Mutex<Core>>, state_path: str) needs { std.sys.Fs } {
@@ -2656,6 +2759,7 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                             c.jobs[ji].eta_s = 0
                             c.dirty = true
                             c.version += 1
+                            record_history(mut c, ji)
                         }
                     },
                     .None => (),
@@ -2709,6 +2813,14 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                 c.version += 1
             })
         },
+        .ClearHistory => {
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                c.history = []
+                c.history_dirty = true
+                c.version += 1
+            })
+            artery.log.write_event(core_log_path(core), "info", "engine", "history cleared", "{}")
+        },
         .UpdateSettings(s) => {
             std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
                 let mc_raw = if s.max_concurrent < 1 { s.max_active } else { s.max_concurrent }
@@ -2739,7 +2851,9 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
 pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, defaults: artery.model.Settings, state_path: str, log_path: str)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, artery.sys.SysNative } {
     let ps = load_state(state_path, defaults)
-    let core = std.sync.Shared.new_mutex<Core>(core_new(ps.settings, ps.jobs, ps.next_id, log_path.clone()))
+    let hpath = history_path_for(state_path.clone())
+    let hist = load_history(hpath.clone())
+    let core = std.sync.Shared.new_mutex<Core>(core_new(ps.settings, ps.jobs, ps.next_id, log_path.clone(), hist, hpath.clone()))
     artery.log.write_event(log_path, "info", "engine", "engine started", "{\"jobs\":${ps.jobs.len()}}")
     publish(core, snap)
     scope {
@@ -2808,6 +2922,7 @@ pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command
                 last_save = now
                 let dirty = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { c.dirty })
                 if dirty { save_state(core, state_path) }
+                save_history(core, hpath.clone())
             }
             let _ = std.tasks.sleep(std.time.millis(40)) catch { _ => () }
         }
@@ -2835,6 +2950,7 @@ pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command
         let drained = std.sync.Channel.into_vec<u64>(move done_ch)
         let _ = drained.len()
         save_state(core, state_path)
+        save_history(core, hpath.clone())
         publish(core, snap)
     }
     artery.log.write_event(log_path, "info", "engine", "engine stopped", "{}")

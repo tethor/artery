@@ -212,6 +212,14 @@ pub fn main() -> u8 {
             for l in lines { print_line(l) }
             return 0u8
         }
+        if cli.action is .History {
+            let hpath = artery.engine.join_path(sdir, "history.json")
+            let text = std.sys.Fs.read_text(hpath) catch { _ => "[]".clone() }
+            let entries = std.json.decode<Vec<artery.model.HistoryEntry>>(text) catch { _ => [] }
+            let out: [u8] = artery.cli.format_history(entries, cli.limit)
+            let _ = std.sys.Stdio.write_out(out) catch { _ => () }
+            return 0u8
+        }
         if cli.action is .Unpair {
             print_line(run_unpair(api_path.clone(), paired_path.clone()))
             return 0u8
