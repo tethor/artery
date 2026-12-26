@@ -31,6 +31,12 @@ retained UI toolkit (`pkg/ui`).
   the finished file; a mismatch fails the job with `checksum mismatch: expected <exp>, got <act>`
   and keeps the file on disk. The computed digest is exposed as `checksum` in `/v1/jobs` and
   `/v1/status` (HLS jobs skip verification).
+- **Scheduler ("download later")** — `Job.start_at_ms` (epoch ms, `0` = now) holds a queued job
+  until its start time; the supervisor re-checks queued jobs every tick (`job_ready`) and starts
+  them when due and a slot is free. Set it at add time (`start_at_ms`, or `start_in` seconds in
+  `POST /v1/add`, `--start-at <epoch_ms | +Nm>` in the CLI) or later on a queued job with
+  `POST /v1/schedule {"id":<n>,"at_ms":<n>}` (`at_ms: 0` clears the schedule). `start_at_ms` is
+  exposed in `/v1/jobs`.
 - **History archive** — every job that ends in `Completed`, `Failed` or `Cancelled` is appended to
   `history.json` next to `state.json` (newest first, capped at 500, deduplicated by job id, survives
   `ClearCompleted` and app restarts). Entries keep id, url, file name, path, dir, bytes, status,
@@ -139,10 +145,11 @@ Statuses: `Queued` → `Connecting` → `Downloading` → `Completed` / `Failed`
 (failed, paused and cancelled jobs can be resumed or retried; partial files are kept for resume).
 
 Command line: `artery.exe --help` lists all flags. `artery.exe https://example.com/file.zip` or
-`artery.exe --add <url> [--dir <folder>] [--conns 1-16] [--limit-kbps N] [--sha256 <hex>]` queues
-the URL in the running instance through the loopback API and exits, or starts the UI and queues it
-when no instance is running (`--limit-kbps` sets a per-task speed limit, `--sha256` verifies the
-finished file).
+`artery.exe --add <url> [--dir <folder>] [--conns 1-16] [--limit-kbps N] [--sha256 <hex>]
+[--start-at <epoch_ms | +Nm>]` queues the URL in the running instance through the loopback API and
+exits, or starts the UI and queues it when no instance is running (`--limit-kbps` sets a per-task
+speed limit, `--sha256` verifies the finished file, `--start-at` schedules the download: an
+absolute epoch in milliseconds or `+Nm` for N minutes from now).
 `artery.exe --history [--limit N]` prints the last N finished jobs (default 20) from `history.json`
 as `YYYY-MM-DD HH:MM:SS  Status  Size  name  -> path` (UTC, with the error in parentheses when
 present). `artery.exe --api-only` runs the engine and local API with no window.
@@ -202,6 +209,9 @@ The file map and contracts live in [`AGENTS.md`](AGENTS.md); the short version:
   the partial file is discarded and the download restarts from zero. Ranged resume requests send
   `If-Range: <etag|last-modified>`, and a `200` answer to a range request triggers the same clean
   restart.
+- **Scheduler**: the loop only offers queued jobs to `next_to_start` when `job_ready(job, now_ms)`
+  (status `Queued` and `start_at_ms == 0 || start_at_ms <= now_ms`), so a scheduled job waits in
+  `Queued` and starts on the first tick after its time when a slot is free.
 - **Metrics**: 100 ms tick computes per-job instant speed, EMA-smoothed speed (α = 0.2), ETA, total
   speed, peak, session bytes and a 60-sample history (one sample per 200 ms). Snapshots are published
   only when the version changes.
@@ -294,13 +304,14 @@ Endpoints:
 | `POST` | `/v1/pair` | extension origin (or `X-Artery-Extension-Id`) | Pair the browser extension; returns the current token + `"paired":"new"\|"known"` |
 | `POST` | `/v1/unpair` | `X-Artery-Token` | Forget the paired extension (`paired.json`) |
 | `GET` | `/v1/status` | `X-Artery-Token` | Paths, pairing, counts, jobs, `free_space`, `last_error`, last 30 log lines |
-| `GET` | `/v1/jobs` | `X-Artery-Token` | `{"ok":true,"jobs":[...]}` (status, bytes, error, source, header names, checksum, speed_limit_kbps) |
+| `GET` | `/v1/jobs` | `X-Artery-Token` | `{"ok":true,"jobs":[...]}` (status, bytes, error, source, header names, checksum, speed_limit_kbps, start_at_ms) |
 | `GET` | `/v1/logs?tail=N` | `X-Artery-Token` | Last `N` lines of `artery.log` (default 100, cap 500) |
 | `POST` | `/v1/add` | `X-Artery-Token` | Enqueue a download; returns `201 {"id":0,"queued":true}`. Batch: `{"urls":[...]}` (same options for every URL) → `200 {"ok":true,"queued":<n>}` |
 | `POST` | `/v1/cancel` | `X-Artery-Token` | Cancel a job by id: `{"id":<n>}` → `{"ok":true,"cancelled":true}` |
 | `POST` | `/v1/pause` | `X-Artery-Token` | Pause a job by id: `{"id":<n>}` → `{"ok":true,"paused":true}` |
 | `POST` | `/v1/resume` | `X-Artery-Token` | Resume a paused job by id: `{"id":<n>}` → `{"ok":true,"resumed":true}` |
 | `POST` | `/v1/speed` | `X-Artery-Token` | Set a job's per-task speed limit: `{"id":<n>,"kbps":<n>}` (0 = unlimited) |
+| `POST` | `/v1/schedule` | `X-Artery-Token` | Schedule/unschedule a queued job: `{"id":<n>,"at_ms":<epoch_ms>}` (`0` = start now) → `{"ok":true,"id":<n>,"start_at_ms":<ms>}` |
 | `GET` | `/v1/history?limit=N` | `X-Artery-Token` | `{"ok":true,"history":[...]}` — finished jobs, newest first (default 100, cap 500) |
 | `POST` | `/v1/history/clear` | `X-Artery-Token` | Clear the history archive → `{"ok":true,"cleared":true}` |
 | `POST` | `/v1/resolve` | `X-Artery-Token` | Resolve a Rakuten Drive transfer link into its file catalog |
@@ -331,9 +342,15 @@ Codes: `UNAUTHORIZED` (401), `FORBIDDEN_ORIGIN` / `ALREADY_PAIRED` (403), `BAD_R
   "path": "optional catalog path or file name",
   "urls": ["optional", "batch of http(s) urls; url is ignored when non-empty"],
   "speed_limit_kbps": 0,
-  "sha256": "optional 64-hex expected SHA-256; job fails with checksum mismatch on difference"
+  "sha256": "optional 64-hex expected SHA-256; job fails with checksum mismatch on difference",
+  "start_at_ms": 0,
+  "start_in": 0
 }
 ```
+
+`start_at_ms` (epoch ms) schedules the job; `start_in` (seconds from now, max 31536000) is a
+relative alternative that is ignored when `start_at_ms` is non-zero. Jobs with a future start time
+stay `Queued` (and keep their FIFO position) until the engine's supervisor sees them due.
 
 When `url` is a Rakuten Drive transfer link, `/v1/add` enqueues the selected catalog entries
 (`indices`, 0-based, or `path`); at least one is required, so a link never expands to every file

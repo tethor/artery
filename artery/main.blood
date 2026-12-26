@@ -267,7 +267,8 @@ pub fn main() -> u8 {
         let api_only = cli.action is .ApiOnly
         // `--add`/positional URLs: hand them to a running instance when one is listening.
         if !api_only && cli.urls.len() > 0 {
-            match artery.api.handoff_to_running(api_path.clone(), cli.urls.clone(), cli.dir.clone(), cli.conns, cli.limit_kbps, cli.sha256.clone()) {
+            let cli_start_ms = if cli.start_at_ms > 0u64 { cli.start_at_ms } else if cli.start_in_min > 0u64 { let ns = std.time.wall_ns(); (if ns > 0 { ns.to_u64() / 1_000_000 } else { 0u64 }) + cli.start_in_min * 60_000u64 } else { 0u64 }
+            match artery.api.handoff_to_running(api_path.clone(), cli.urls.clone(), cli.dir.clone(), cli.conns, cli.limit_kbps, cli.sha256.clone(), cli_start_ms) {
                 .Queued => return 0u8,
                 .Failed => return 1u8,
                 .NoInstance => (),
@@ -303,8 +304,9 @@ pub fn main() -> u8 {
             if cli.urls.len() > 0 {
                 for u in cli.urls {
                     std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () {
-                        if cli.limit_kbps > 0u64 || cli.sha256.len() > 0u64 {
-                            q.push(artery.model.Command.AddChecked { url: u.clone(), dir: cli.dir.clone(), connections: cli.conns, file_name: "", headers: [], sha256: cli.sha256.clone(), speed_limit_kbps: cli.limit_kbps })
+                        let start_ms = if cli.start_at_ms > 0u64 { cli.start_at_ms } else if cli.start_in_min > 0u64 { let ns = std.time.wall_ns(); (if ns > 0 { ns.to_u64() / 1_000_000 } else { 0u64 }) + cli.start_in_min * 60_000u64 } else { 0u64 }
+                        if cli.limit_kbps > 0u64 || cli.sha256.len() > 0u64 || start_ms > 0u64 {
+                            q.push(artery.model.Command.AddChecked { url: u.clone(), dir: cli.dir.clone(), connections: cli.conns, file_name: "", headers: [], sha256: cli.sha256.clone(), speed_limit_kbps: cli.limit_kbps, start_at_ms: start_ms })
                         } else {
                             q.push(artery.model.Command.AddRequest { url: u.clone(), dir: cli.dir.clone(), connections: cli.conns, file_name: "", headers: [] })
                         }

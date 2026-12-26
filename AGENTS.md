@@ -98,7 +98,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 74 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 77 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 24 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -260,6 +260,16 @@ alignment or overflow before claiming the UI is done.
   `Job.checksum_actual` → `DownloadView.checksum` → `/v1/jobs` `checksum`. `artery.sys.SysNative`
   is `shareable` so workers may call `free_space`/`hash_file`. `/v1/status` includes `free_space`.
   CLI: `--limit-kbps N`, `--sha256 <hex>`.
+- **Scheduler** (`model.blood` + `engine.blood` + `api.blood` + `cli.blood`): `Job.start_at_ms` /
+  `DownloadView.start_at_ms` (epoch ms, `0` = now); pure `job_ready(job, now_ms)` filters the
+  queued ids offered to `next_to_start` in the engine loop (re-checked every 40 ms tick, so
+  scheduled jobs start on time without extra timers). `Command.AddChecked` carries a defaulted
+  `start_at_ms` (omitted fields stay valid); `Command.SetStartAt { id, at_ms }` updates a queued
+  job (ignored for other statuses; `at_ms = 0` unschedules). API `POST /v1/add` accepts
+  `start_at_ms` and `start_in` (seconds; resolved by pure `resolve_start(p, now_ms)` in the
+  transport); `POST /v1/schedule {"id","at_ms"}` → `Action.SetStartAt`; `job_json` includes
+  `start_at_ms`. CLI `--start-at <epoch_ms | +Nm>` (the `+Nm` form is converted with
+  `std.time.wall_ns()` before building commands or calling `handoff_to_running`).
 - **History archive** (`engine.blood` + `api.blood` + `cli.blood`): `HistoryEntry` (model.blood,
   `@derive(std.Json)`) lives in `history.json` next to `state.json` (`history_path_for`); `Core.history`
   + `history_dirty`, saved by `save_history` every 2 s and at shutdown. `record_history(mut c, ji)`
