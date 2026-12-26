@@ -26,6 +26,10 @@ const MAX_HEAD_BYTES: u64 = 16_384
     pub user_agent: str = ""
     pub cookies: str = ""
     pub headers: Vec<AddHeader> = []
+    /// Destination directory; empty uses the engine's configured download folder.
+    pub dir: str = ""
+    /// Connections per download; 0 uses the engine's configured default.
+    pub connections: u64 = 0
 }
 
 /// Contents of `api.json` (the running instance's port and bearer token).
@@ -203,6 +207,8 @@ pub fn validate_add(token: str, header_token: str, origin: str, content_type: st
         user_agent: p.user_agent.clone(),
         cookies: p.cookies.clone(),
         headers: p.headers.clone(),
+        dir: p.dir.clone(),
+        connections: p.connections,
     })
 }
 
@@ -218,8 +224,8 @@ pub fn build_command(p: AddPayload) -> artery.model.Command {
     }
     artery.model.Command.AddRequest {
         url: p.url.clone(),
-        dir: "",
-        connections: 0u64,
+        dir: p.dir.clone(),
+        connections: p.connections,
         file_name: p.filename.clone(),
         headers: hs,
     }
@@ -235,13 +241,14 @@ pub fn error_response(e: ApiError) -> Response {
     }
 }
 
-/// Routes one HTTP request. Pure: the transport loop performs the returned action.
-pub fn route(method: str, path: str, headers: Vec<AddHeader>, body: str, token: str) -> Action {
+/// Routes one HTTP request. Pure: the transport loop performs the returned action. `active` and
+/// `queued` are the engine's current download counts, reported by `GET /v1/health`.
+pub fn route(method: str, path: str, headers: Vec<AddHeader>, body: str, token: str, active: u64, queued: u64) -> Action {
     if path == "/v1/health" {
         if method != "GET" {
             return Action.Respond(Response { status: 405, body: "{\"ok\":false,\"error\":\"method not allowed\"}" })
         }
-        return Action.Respond(Response { status: 200, body: "{\"ok\":true,\"name\":\"artery\",\"version\":\"0.1.0\"}" })
+        return Action.Respond(Response { status: 200, body: "{\"ok\":true,\"name\":\"artery\",\"version\":\"0.1.0\",\"active\":$active,\"queued\":$queued}" })
     }
     if path == "/v1/add" {
         if method != "POST" {
@@ -335,7 +342,12 @@ fn status_text(code: u16) -> str {
     "Error"
 }
 
-fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>)
+@derive(Eq, Show) pub struct HealthCounts {
+    pub active: u64,
+    pub queued: u64,
+}
+
+fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>)
     needs { std.sys.Net, std.tasks.Tasks } {
     let _ = std.sys.Net.set_nonblocking(conn, true) catch { _ => () }
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -377,7 +389,10 @@ fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex
     }
     if rx.len() < want { return }
     let body_text = std.bytes.Bytes.to_str_range(rx, head_end, want) catch { _ => return }
-    let action = route(head.method, head.path, head.headers, body_text, token)
+    let counts = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> HealthCounts {
+        HealthCounts { active: s.active_count, queued: s.queued_count }
+    })
+    let action = route(head.method, head.path, head.headers, body_text, token, counts.active, counts.queued)
     let _ = std.sys.Net.set_nonblocking(conn, false) catch { _ => () }
     match action {
         .Respond(r) => send_response(conn, r),
@@ -391,7 +406,7 @@ fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex
 
 /// Runs the loopback API until `stop` becomes true. Writes `api.json` before accepting
 /// connections and removes it on a clean exit. Returns the bound port (`0` if none was free).
-pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, announce: bool) -> u16
+pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, announce: bool) -> u16
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } {
     let listener = match open_listener() {
         .Some(fd) => fd,
@@ -413,7 +428,7 @@ pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.mode
         if halt { break }
         match try std.sys.Net.accept(listener) {
             .Ok(conn) => {
-                conn_handle(conn, token.clone(), cmds)
+                conn_handle(conn, token.clone(), cmds, snap)
                 std.sys.Net.close_quiet(move conn)
             },
             .Err(_) => {
@@ -424,4 +439,100 @@ pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.mode
     std.sys.Net.close_quiet(move listener)
     let _ = std.sys.Fs.remove(api_path) catch { _ => () }
     port
+}
+
+// ───────────────────────────── CLI handoff client ─────────────────────────────
+
+@derive(Eq, Show) pub struct HttpReply {
+    pub status: u16,
+    pub body: str,
+}
+
+@derive(Eq, Show) pub enum Handoff {
+    NoInstance,
+    Queued,
+    Failed,
+}
+
+fn client_with_headers(move req: http.ClientRequest, headers: Vec<artery.model.Header>) -> http.ClientRequest fails { http.InvalidHeader } {
+    let cur: http.ClientRequest = move req
+    for h in headers {
+        cur = cur.with_header(h.name, h.value)?
+    }
+    cur
+}
+
+/// Minimal buffered HTTP request used for local API calls (health checks and `--add` handoff).
+/// Empty `body` sends a GET; a non-empty body sends a JSON POST. Returns `None` on any
+/// connection or protocol error.
+pub fn http_request(url: str, headers: Vec<artery.model.Header>, body: str) -> Option<HttpReply>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let req0 = if body.len() > 0 { http.ClientRequest.post(url) } else { http.ClientRequest.get(url) }
+    let req1 = if body.len() > 0 { req0.with_json_body(body.clone()) } else { req0 }
+    let req2 = match try client_with_headers(req1, headers) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let req = req2.with_timeout(http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, total_ms: 10_000, idle_ms: 5_000 })
+    let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 16_384 }
+    let s = match try http.HttpStream.open(req, cfg) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let status = http.HttpStream.status(s)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let reading = true
+    while reading {
+        let chunk_opt: Option<Vec<u8>> = http.HttpStream.next_chunk(mut s) catch { _ => { reading = false; Option.None } }
+        match chunk_opt {
+            .Some(chunk) => {
+                if buf.len() + chunk.len() > 1_048_576u64 {
+                    reading = false
+                } else {
+                    buf.push_bytes(chunk.view_of())
+                }
+            },
+            .None => { reading = false },
+        }
+    }
+    http.HttpStream.close(move s)
+    let text = std.bytes.Bytes.into_str_lossy(move buf)
+    Option.Some(HttpReply { status, body: text })
+}
+
+/// Hands `urls` to an already running Artery instance discovered through `api_path`. Returns
+/// `.NoInstance` when `api.json` is missing/stale or nothing answers `/v1/health`, `.Queued`
+/// when every URL was accepted, and `.Failed` when the API was reachable but a request failed.
+pub fn handoff_to_running(api_path: str, urls: Vec<str>, dir: str, conns: u64) -> Handoff
+    needs { std.sys.Fs, std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let text = std.sys.Fs.read_text(api_path) catch { _ => return .NoInstance }
+    let info = std.json.decode<ApiInfo>(text) catch { _ => return .NoInstance }
+    if info.port == 0u64 || info.token.len() == 0 { return .NoInstance }
+    let base = "http://127.0.0.1:${info.port}"
+    match http_request("${base}/v1/health", [], "") {
+        .Some(r) => { if r.status != 200u16 { return .NoInstance } },
+        .None => return .NoInstance,
+    }
+    let failed = false
+    for u in urls {
+        let body = std.json.encode<AddPayload>(AddPayload { url: u.clone(), dir: dir.clone(), connections: conns })
+        let hs: Vec<artery.model.Header> = []
+        hs.push(artery.model.Header { name: "X-Artery-Token", value: info.token.clone() })
+        hs.push(artery.model.Header { name: "Content-Type", value: "application/json" })
+        match http_request("${base}/v1/add", hs, body) {
+            .Some(r) => {
+                if r.status == 201u16 || r.status == 200u16 {
+                    std.sys.Stdio.eprintln("queued: $u -> job 0")
+                } else {
+                    std.sys.Stdio.eprintln("error: $u -> HTTP ${r.status}")
+                    failed = true
+                }
+            },
+            .None => {
+                std.sys.Stdio.eprintln("error: $u -> no response from the Artery API")
+                failed = true
+            },
+        }
+    }
+    if failed { .Failed } else { .Queued }
 }

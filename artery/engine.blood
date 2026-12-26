@@ -33,6 +33,10 @@ fn sleep_ms(ms: u64) needs { std.tasks.Tasks } {
     let _ = std.tasks.sleep(std.time.millis(ms.to_i64())) catch { _ => () }
 }
 
+fn sleep_ns(ns: u64) needs { std.tasks.Tasks } {
+    let _ = std.tasks.sleep(std.time.nanos(ns)) catch { _ => () }
+}
+
 fn resolve_url(base: str, loc: str) -> str fails { DlError } {
     let b = http.parse_url(base) catch { _ => fail DlError { message: "invalid base url", retryable: false } }
     let u = http.resolve_location(b, loc) catch { _ => fail DlError { message: "invalid redirect location", retryable: false } }
@@ -145,6 +149,95 @@ fn apply_headers(move req: http.ClientRequest, headers: Vec<artery.model.Header>
         cur = cur.with_header(h.name, h.value) catch { _ => fail DlError { message: "bad header", retryable: false } }
     }
     cur
+}
+
+// ───────────────────────────── queue, speed limit, names ─────────────────────────────
+
+/// Free download slots given `running` active supervisors and the concurrency limit.
+/// `max_concurrent` is clamped to 1..16.
+pub fn slots_free(running: u64, max_concurrent: u64) -> u64 {
+    let limit = if max_concurrent < 1 { 1 } else if max_concurrent > 16 { 16 } else { max_concurrent }
+    if running >= limit { 0 } else { limit - running }
+}
+
+/// Picks the next queued job ids to start, in FIFO order (the order of `queued_ids`), that fit
+/// in the free concurrency slots.
+pub fn next_to_start(queued_ids: Vec<u64>, running: u64, max_concurrent: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let free = slots_free(running, max_concurrent)
+    let i: u64 = 0
+    while i < queued_ids.len() && out.len() < free {
+        out.push(queued_ids[i])
+        i += 1
+    }
+    out
+}
+
+/// Pacing helper for the global speed limit (`limit_kbps` kilobytes per second, 1024 bytes each;
+/// 0 = unlimited). `sent_bytes` have been transferred in the current rate window after
+/// `elapsed_ns`; returns how many nanoseconds a worker should wait so the aggregate rate stays at
+/// or below the limit.
+pub fn throttle_delay_ns(limit_kbps: u64, sent_bytes: u64, elapsed_ns: u64) -> u64 {
+    if limit_kbps == 0 { return 0 }
+    let rate_bps = limit_kbps * 1024u64
+    if rate_bps == 0 { return 0 }
+    let expected = sent_bytes.wrapping_mul(1_000_000_000u64) / rate_bps
+    if expected > elapsed_ns { expected - elapsed_ns } else { 0 }
+}
+
+fn name_taken(name: str, taken: Vec<str>) -> bool {
+    for t in taken {
+        if eq_ci(t, name) { return true }
+    }
+    false
+}
+
+/// Returns `name` if it is not in `taken` (case-insensitive), otherwise `stem (1).ext`,
+/// `stem (2).ext`, ... keeping the extension after the last dot. Names without an extension
+/// (including dotfiles such as `.env`) become `name (1)`.
+pub fn dedupe_name(name: str, taken: Vec<str>) -> str {
+    if !name_taken(name, taken) { return name.clone() }
+    let dot = std.text.rfind(name, ".") catch { _ => name.len() }
+    let has_ext = dot > 0u64 && dot < name.len()
+    let stem = if has_ext { name[0..dot] } else { name }
+    let ext = if has_ext { name[dot..name.len()] } else { "" }
+    let n: u64 = 1
+    while n < 1000 {
+        let cand = if has_ext { "${stem} ($n)${ext}" } else { "${stem} ($n)" }
+        if !name_taken(cand, taken) { return cand }
+        n += 1
+    }
+    name.clone()
+}
+
+fn norm_dir(d: str) -> str {
+    let t = std.text.trim_end(d)
+    let s = std.text.replace(t, "\\", "/")
+    let out = ""
+    let bytes: [u8] = s
+    for i in 0..s.len() {
+        let b = bytes[i]
+        let c = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, c)
+    }
+    let end = out.len()
+    let k: u64 = 0
+    while k + 1u64 < end && out.byte(end - 1u64 - k) == 47u8 { k += 1u64 }
+    if k > 0u64 { return out[0..end - k].clone() }
+    out
+}
+
+/// Finds an existing job with the same URL and target directory that is still active
+/// (Queued, Connecting, Downloading or Paused). Completed/Failed/Cancelled jobs do not block
+/// re-adding the same URL.
+pub fn find_duplicate(jobs: Vec<Job>, url: str, dir: str) -> Option<u64> {
+    let u = std.text.trim(url)
+    let d = norm_dir(dir)
+    for j in jobs {
+        let active = j.status == .Queued || j.status == .Connecting || j.status == .Downloading || j.status == .Paused
+        if active && j.url == u && norm_dir(j.dir) == d { return Option.Some(j.id) }
+    }
+    Option.None
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -455,6 +548,8 @@ pub struct Core {
     pub version: u64,
     pub dirty: bool,
     pub history_div: u64,
+    pub rate_start_ns: u64,
+    pub rate_bytes: u64,
 }
 
 pub struct Running {
@@ -481,6 +576,8 @@ pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64) -
         version: 1,
         dirty: false,
         history_div: 0,
+        rate_start_ns: 0,
+        rate_bytes: 0,
     }
 }
 
@@ -634,6 +731,18 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
             done += n
             let keep = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { report_progress(mut c, job_id, seg_idx, done, n, gen) })
             if !keep { cancelled = true; break }
+            // Global speed limit: pace every worker against the shared rate window.
+            let delay_ns = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+                if c.settings.speed_limit_kbps == 0 { return 0u64 }
+                let now = std.perf.now_ns()
+                if c.rate_start_ns == 0 || now < c.rate_start_ns || now - c.rate_start_ns >= 1_000_000_000u64 {
+                    c.rate_start_ns = now
+                    c.rate_bytes = 0
+                }
+                c.rate_bytes += n
+                throttle_delay_ns(c.settings.speed_limit_kbps, c.rate_bytes, now - c.rate_start_ns)
+            })
+            if delay_ns > 0 { sleep_ns(delay_ns) }
         }
         http.HttpStream.close(move s)
         if cancelled || !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
@@ -674,22 +783,27 @@ fn set_status(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, status: 
     })
 }
 
-fn choose_unique_path(dir: str, name: str) -> str needs { std.sys.Fs } {
+/// Picks a destination file name that is neither reserved by another job nor already present in
+/// `dir`, using `dedupe_name` (`file.zip`, `file (1).zip`, ...).
+fn choose_path(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, dir: str, name: str) -> str needs { std.sys.Fs } {
     let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
-    let first = join_path(dir, name)
-    let exists = std.sys.Fs.exists(first) catch { _ => false }
-    if !exists { return first }
-    let dot = std.text.rfind(name, ".") catch { _ => name.len() }
-    let stem = name[0..dot]
-    let ext = name[dot..name.len()]
-    let n: u64 = 1
-    while n < 1000 {
-        let cand = join_path(dir, "${stem} ($n)${ext}")
-        let e = std.sys.Fs.exists(cand) catch { _ => false }
-        if !e { return cand }
-        n += 1
+    let taken: Vec<str> = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<str> {
+        let v: Vec<str> = []
+        for j in c.jobs {
+            if j.id != job_id && j.path.len() > 0 { v.push(base_name(j.path)) }
+        }
+        v
+    })
+    let cand = dedupe_name(name, taken)
+    let tries: u64 = 0
+    while tries < 1000 {
+        let exists = std.sys.Fs.exists(join_path(dir, cand)) catch { _ => false }
+        if !exists { return cand }
+        taken.push(cand.clone())
+        cand = dedupe_name(name, taken)
+        tries += 1
     }
-    first
+    cand
 }
 
 fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
@@ -729,7 +843,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].connections, .None => 1 }
     })
     let name = if old_file_name.len() > 0 { old_file_name.clone() } else { p.filename.clone() }
-    let path = if old_path.len() > 0 { old_path.clone() } else { choose_unique_path(dir, name) }
+    let path = if old_path.len() > 0 { old_path.clone() } else { join_path(dir, choose_path(core, job_id, dir, name.clone())) }
     let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
     // Validate the partial file state for resume.
     let fresh = old_path.len() == 0 || old_total != p.total
@@ -757,14 +871,22 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].segs.clone(), .None => [] }
     })
     let segs = plan_segments(p.total, conns, p.resumable, old_segs, reset)
-    // Publish plan into core.
-    let still_alive = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool {
+    // Publish plan into core. The path is reserved here, under the lock: if another job claimed
+    // the same name between `choose_path` and now, bump to the next `name (n)` suffix.
+    let final_path = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
         match find_job_idx(c, job_id) {
             .Some(ji) => {
-                if c.jobs[ji].cancel_gen != gen { return false }
+                if c.jobs[ji].cancel_gen != gen { return "" }
+                let reserved = path.clone()
+                let taken: Vec<str> = []
+                for k in 0..c.jobs.len() {
+                    if c.jobs[k].id != job_id && c.jobs[k].path.len() > 0 { taken.push(base_name(c.jobs[k].path)) }
+                }
+                let bn = base_name(reserved)
+                if name_taken(bn, taken) { reserved = join_path(dir, dedupe_name(bn, taken)) }
                 c.jobs[ji].final_url = p.final_url.clone()
-                c.jobs[ji].file_name = name.clone()
-                c.jobs[ji].path = path.clone()
+                c.jobs[ji].file_name = base_name(reserved)
+                c.jobs[ji].path = reserved.clone()
                 c.jobs[ji].total = p.total
                 c.jobs[ji].resumable = p.resumable
                 c.jobs[ji].segs = segs.clone()
@@ -775,12 +897,13 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                 c.jobs[ji].completed_ms = 0
                 c.dirty = true
                 c.version += 1
-                true
+                reserved
             },
-            .None => false,
+            .None => "",
         }
     })
-    if !still_alive { return }
+    if final_path.len() == 0 { return }
+    let path = final_path
     // Fan out segment workers.
     let count = segs.len()
     let use_range = p.resumable && p.total > 0
@@ -796,7 +919,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
             let t = fork {
                 let c2 = core.share()
                 defer std.sync.Shared.release_mutex(move c2)
-                seg_worker(c2, job_id, i, gen, p.final_url, path, seg_start, seg_end, seg_done, use_range, headers.clone())
+                seg_worker(c2, job_id, i, gen, p.final_url, path.clone(), seg_start, seg_end, seg_done, use_range, headers.clone())
             }
             tasks.push_linear(move t)
             i += 1
@@ -998,6 +1121,10 @@ fn load_state(state_path: str, defaults: artery.model.Settings) -> PersistState 
     }
     if ps.next_id <= max_id { ps.next_id = max_id + 1 }
     if ps.settings.dir.len() == 0 { ps.settings.dir = defaults.dir.clone() }
+    if ps.settings.max_concurrent < 1 { ps.settings.max_concurrent = ps.settings.max_active }
+    if ps.settings.max_concurrent < 1 { ps.settings.max_concurrent = 3 }
+    if ps.settings.max_concurrent > 16 { ps.settings.max_concurrent = 16 }
+    if ps.settings.max_active < 1 { ps.settings.max_active = ps.settings.max_concurrent }
     ps
 }
 
@@ -1024,6 +1151,10 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                 c.next_id += 1
                 let conn = if connections < 1 { 1 } else if connections > 16 { 16 } else { connections }
                 let d = if dir.len() > 0 { dir.clone() } else { c.settings.dir.clone() }
+                match find_duplicate(c.jobs, u, d) {
+                    .Some(_) => return,
+                    .None => (),
+                }
                 let fnm = if file_name.len() > 0 { sanitize_file_name(file_name) } else { "" }
                 c.jobs.push(Job {
                     id,
@@ -1063,6 +1194,10 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                 let wanted = if connections < 1 { c.settings.connections } else { connections }
                 let conn = if wanted < 1 { 1 } else if wanted > 16 { 16 } else { wanted }
                 let d = if dir.len() > 0 { dir.clone() } else { c.settings.dir.clone() }
+                match find_duplicate(c.jobs, u, d) {
+                    .Some(_) => return,
+                    .None => (),
+                }
                 let fnm = if file_name.len() > 0 { sanitize_file_name(file_name) } else { "" }
                 c.jobs.push(Job {
                     id,
@@ -1193,9 +1328,21 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
         },
         .UpdateSettings(s) => {
             std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
-                let max_a = if s.max_active < 1 { 1 } else if s.max_active > 8 { 8 } else { s.max_active }
+                let mc_raw = if s.max_concurrent < 1 { s.max_active } else { s.max_concurrent }
+                let max_c = if mc_raw < 1 { 1 } else if mc_raw > 16 { 16 } else { mc_raw }
                 let conn = if s.connections < 1 { 1 } else if s.connections > 16 { 16 } else { s.connections }
-                c.settings = artery.model.Settings { max_active: max_a, connections: conn, dir: s.dir.clone(), dark: s.dark, notify: s.notify }
+                let limit = if s.speed_limit_kbps > 1_000_000 { 1_000_000 } else { s.speed_limit_kbps }
+                c.settings = artery.model.Settings {
+                    max_active: max_c,
+                    connections: conn,
+                    dir: s.dir.clone(),
+                    dark: s.dark,
+                    notify: s.notify,
+                    max_concurrent: max_c,
+                    speed_limit_kbps: limit,
+                    clipboard_watch: s.clipboard_watch,
+                    shutdown_when_done: s.shutdown_when_done,
+                }
                 c.dirty = true
                 c.version += 1
             })
@@ -1243,20 +1390,13 @@ pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command
                     }
                 }
             }
+            let running_now = running.len()
             let to_start: Vec<u64> = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<u64> {
-                let ids: Vec<u64> = []
-                let active: u64 = 0
+                let queued: Vec<u64> = []
                 for j in c.jobs {
-                    if j.status == .Connecting || j.status == .Downloading { active += 1 }
+                    if j.status == .Queued { queued.push(j.id) }
                 }
-                let budget = if c.settings.max_active > active { c.settings.max_active - active } else { 0 }
-                for j in c.jobs {
-                    if budget > 0 && j.status == .Queued {
-                        ids.push(j.id)
-                        budget -= 1
-                    }
-                }
-                ids
+                next_to_start(queued, running_now, c.settings.max_concurrent)
             })
             for id in to_start {
                 let gen = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {

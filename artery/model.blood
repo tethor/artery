@@ -16,6 +16,14 @@ namespace artery.model
     pub dir: str = ""
     pub dark: bool = true
     pub notify: bool = true
+    /// Maximum downloads running at once; the rest wait in `Status.Queued` (FIFO).
+    pub max_concurrent: u64 = 3
+    /// Global download cap in kilobytes per second (0 = unlimited), shared by all workers.
+    pub speed_limit_kbps: u64 = 0
+    /// Watch the clipboard for new URLs (UI hook; not wired yet).
+    pub clipboard_watch: bool = false
+    /// Quit once the queue drains (UI hook; not wired yet).
+    pub shutdown_when_done: bool = false
 }
 
 pub struct SegmentView {
