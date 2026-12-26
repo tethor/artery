@@ -42,7 +42,9 @@ assets/              App icon: icon.svg (source), icon.png (512), icon-256.png (
   bench.blood        Engine CLI: benchmark + pause/resume/restart verification (prints BLAKE3)
   smoke.blood        Headless end-to-end: UI state machine -> Command.Add -> engine -> toasts
 browser-extension/   MV3 browser extension (background.js, hook.js, content.js, options.html/js, README): handoff + interception
-tools/               Helper scripts: rakuten-drive.mjs (Node 18+, no deps) resolves transfer links to /v1/add
+tools/               Helper scripts (Node, no deps): rakuten-drive.mjs resolves Rakuten transfer links to /v1/add;
+                     blood-resolve.mjs drives Blood Browser (CDP) to resolve JS/SPA landing pages into direct
+                     file URLs for /v1/add (tests: blood-resolve.test.mjs, `node --test`)
 package.blood        Blood package manifest (deps: ui, ui.app, http, http.tls)
 package.lock         Verified dependency lock (commit changes when deps change)
 ```
