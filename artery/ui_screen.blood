@@ -6,7 +6,7 @@ namespace artery.ui_screen
 pub enum ViewFilter { All, Active, Completed, Failed }
 
 @derive(Eq, Show, Copy)
-pub enum DialogKind { None, NewDownload, Settings }
+pub enum DialogKind { None, NewDownload, Settings, ConfirmRemove }
 
 /// Which dialog folder field an in-flight native folder picker will fill.
 @derive(Eq, Show, Copy)
@@ -52,10 +52,9 @@ pub enum Msg {
     Resume(u64)
     Cancel(u64)
     Remove(u64)
+    ConfirmRemove
     Retry(u64)
-    ClearCompleted
     Reveal(u64)
-    RevealSelected
     RevealFolder
     DismissToast(u64)
     Tick
@@ -75,6 +74,7 @@ pub struct UiState {
     pub search: ui.TextField
     pub sel: Option<u64>
     pub dialog: DialogKind
+    pub confirm_remove_id: u64
     pub new_url: ui.TextField
     pub new_name: ui.TextField
     pub new_dir: ui.TextField
@@ -88,12 +88,14 @@ pub struct UiState {
     pub toasts: Vec<Toast>
     pub next_toast: u64
     pub now_ms: u64
+    pub tick_pending: bool
     pub hist: Vec<u64>
     pub hist_id: u64
     pub prev: Vec<PrevStatus>
 }
 
-const TOAST_TTL_MS: u64 = 6000u64
+pub const APP_VERSION: str = "0.1.0"
+pub const TOAST_TTL_MS: u64 = 6000u64
 const MAX_ACTIVE_OPTS: [u64; 4] = [1u64, 2u64, 3u64, 5u64]
 const CONN_OPTS: [u64; 4] = [1u64, 4u64, 8u64, 16u64]
 
@@ -248,6 +250,18 @@ pub fn id_set_cancel() -> ui.Id {
     dlg_set_root().child("center").child("panel").child("foot").child("cancel")
 }
 
+fn dlg_confirm_root() -> ui.Id {
+    ui.key("app").child("dlg_confirm")
+}
+
+pub fn id_confirm_cancel() -> ui.Id {
+    dlg_confirm_root().child("center").child("panel").child("foot").child("cancel")
+}
+
+pub fn id_confirm_remove() -> ui.Id {
+    dlg_confirm_root().child("center").child("panel").child("foot").child("remove")
+}
+
 // ---------------------------------------------------------------------------
 // Text helpers
 // ---------------------------------------------------------------------------
@@ -351,21 +365,24 @@ fn selected_index(s: UiState) -> Option<u64> {
     .None
 }
 
-fn active_conns(snap: artery.model.Snapshot) -> u64 {
+/// Segments currently transferring across all downloads (matches the detail panel's active dots).
+fn active_segments(snap: artery.model.Snapshot) -> u64 {
     let n: u64 = 0
     for i in 0..snap.downloads.len() {
-        if snap.downloads[i].status is .Downloading || snap.downloads[i].status is .Connecting {
-            n += snap.downloads[i].connections
+        let d = snap.downloads[i]
+        for j in 0..d.segments.len() {
+            if d.segments[j].active { n += 1u64 }
         }
     }
     n
 }
 
-fn active_downloads(snap: artery.model.Snapshot) -> u64 {
+/// Configured connection slots of the transfers that are actually running.
+fn running_conns(snap: artery.model.Snapshot) -> u64 {
     let n: u64 = 0
     for i in 0..snap.downloads.len() {
         if snap.downloads[i].status is .Downloading || snap.downloads[i].status is .Connecting {
-            n += 1u64
+            n += snap.downloads[i].connections
         }
     }
     n
@@ -407,6 +424,7 @@ pub fn initial(move snap: artery.model.Snapshot) -> UiState {
         search: ui.TextField {}
         sel
         dialog: .None
+        confirm_remove_id: 0u64
         new_url: ui.TextField {}
         new_name: ui.TextField {}
         new_dir: ui.TextField {}
@@ -420,6 +438,7 @@ pub fn initial(move snap: artery.model.Snapshot) -> UiState {
         toasts: []
         next_toast: 0u64
         now_ms: 0u64
+        tick_pending: false
         hist: []
         hist_id
         prev: []
@@ -438,6 +457,7 @@ fn add_toast(mut s: UiState, move title: str, move detail: str, move tone: arter
 /// Updates clocks, queues completion/failure toasts and maintains the selected speed history.
 pub fn on_snapshot(mut s: UiState) {
     let now = std.perf.now_ns() / 1_000_000u64
+    if now > s.now_ms { s.now_ms = now }
     let next_prev: Vec<PrevStatus> = []
     for i in 0..s.snap.downloads.len() {
         let d = s.snap.downloads[i]
@@ -449,7 +469,7 @@ pub fn on_snapshot(mut s: UiState) {
             }
         }
         if old is .Some(prev) {
-            if is_active_status(prev) {
+            if is_active_status(prev) && s.snap.settings.notify {
                 if d.status is .Completed {
                     add_toast(mut s, "Download complete", d.file_name.clone(), .Ok)
                 } else if d.status is .Failed {
@@ -461,7 +481,6 @@ pub fn on_snapshot(mut s: UiState) {
         next_prev.push(PrevStatus { id: d.id, status: d.status })
     }
     s.prev = move next_prev
-    s.now_ms = now
     prune_toasts(mut s)
     // Selected download speed history (60-sample ring).
     if s.sel is .Some(id) {
@@ -519,8 +538,36 @@ pub fn apply_browse(mut s: UiState, picked: Option<str>) {
     s.browse_request = .None
 }
 
-fn schedule_tick(mut cmds: ui.Cmds<Msg>) {
+fn needs_remove_confirm(d: artery.model.DownloadView) -> bool {
+    !(d.status is .Completed) && d.downloaded > 0u64
+}
+
+/// Removing a job with partial data asks first (the engine deletes its partial file); completed
+/// or zero-byte jobs are removed immediately.
+fn request_remove(mut s: UiState, id: u64) {
+    let confirm = if find_index(s, id) is .Some(ix) { needs_remove_confirm(s.snap.downloads[ix]) } else { false }
+    if confirm {
+        s.dialog = .ConfirmRemove
+        s.confirm_remove_id = id
+    } else {
+        s.pending.push(artery.model.Command.Remove(id))
+        if s.sel == .Some(id) { s.sel = .None }
+    }
+}
+
+fn schedule_tick(mut s: UiState, mut cmds: ui.Cmds<Msg>) {
+    s.tick_pending = true
     cmds.after(std.time.millis(450), Msg.Tick)
+}
+
+/// Advances the toast clock to `now_ms`, prunes expired toasts and re-arms a tick while any
+/// toast remains. Pure so headless tests can drive the clock deterministically.
+pub fn tick(mut s: UiState, now_ms: u64, mut cmds: ui.Cmds<Msg>) {
+    if now_ms > s.now_ms { s.now_ms = now_ms }
+    prune_toasts(mut s)
+    if s.toasts.len() > 0u64 {
+        schedule_tick(mut s, mut cmds)
+    }
 }
 
 pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -568,6 +615,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CloseDialog => {
             s.dialog = .None
             s.browse_request = .None
+            s.confirm_remove_id = 0u64
         }
         .NewUrl(change) => {
             let _ = s.new_url.apply_change(change)
@@ -596,7 +644,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.dialog = .None
                 s.browse_request = .None
                 add_toast(mut s, "Added to queue", detail, .Ok)
-                schedule_tick(mut cmds)
+                schedule_tick(mut s, mut cmds)
             }
         }
         .SetMax(i) => s.set_max = i
@@ -622,7 +670,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.dialog = .None
             s.browse_request = .None
             add_toast(mut s, "Settings saved", "Preferences updated", .Ok)
-            schedule_tick(mut cmds)
+            schedule_tick(mut s, mut cmds)
         }
         .ToggleTheme(light) => {
             s.dark = !light
@@ -638,12 +686,17 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Pause(id) => s.pending.push(artery.model.Command.Pause(id))
         .Resume(id) => s.pending.push(artery.model.Command.Resume(id))
         .Cancel(id) => s.pending.push(artery.model.Command.Cancel(id))
-        .Remove(id) => {
-            s.pending.push(artery.model.Command.Remove(id))
-            if s.sel == .Some(id) { s.sel = .None }
+        .Remove(id) => request_remove(mut s, id)
+        .ConfirmRemove => {
+            if s.dialog is .ConfirmRemove {
+                let id = s.confirm_remove_id
+                s.pending.push(artery.model.Command.Remove(id))
+                if s.sel == .Some(id) { s.sel = .None }
+            }
+            s.dialog = .None
+            s.confirm_remove_id = 0u64
         }
         .Retry(id) => s.pending.push(artery.model.Command.Retry(id))
-        .ClearCompleted => s.pending.push(artery.model.Command.ClearCompleted)
         .Reveal(id) => {
             if find_index(s, id) is .Some(ix) {
                 let path = s.snap.downloads[ix].path.clone()
@@ -651,18 +704,6 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     s.reveal_request = .Some(path)
                 } else if s.snap.settings.dir.len > 0u64 {
                     s.reveal_request = .Some(s.snap.settings.dir.clone())
-                }
-            }
-        }
-        .RevealSelected => {
-            if s.sel is .Some(id) {
-                if find_index(s, id) is .Some(ix) {
-                    let path = s.snap.downloads[ix].path.clone()
-                    if path.len > 0u64 {
-                        s.reveal_request = .Some(path)
-                    } else if s.snap.settings.dir.len > 0u64 {
-                        s.reveal_request = .Some(s.snap.settings.dir.clone())
-                    }
                 }
             }
         }
@@ -679,14 +720,15 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.toasts = move kept
         }
         .Tick => {
-            s.now_ms += 500u64
-            prune_toasts(mut s)
-            if s.toasts.len() > 0u64 { schedule_tick(mut cmds) }
+            s.tick_pending = false
+            let now = std.perf.now_ns() / 1_000_000u64
+            tick(mut s, now, mut cmds)
         }
         .Escape => {
             if s.dialog != .None {
                 s.dialog = .None
                 s.browse_request = .None
+                s.confirm_remove_id = 0u64
             } else if s.sel != .None {
                 s.sel = .None
             } else if s.search.value.len > 0u64 {
@@ -701,7 +743,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     let st = s.snap.downloads[ix].status
                     if st is .Paused {
                         s.pending.push(artery.model.Command.Resume(id))
-                    } else if is_running_status(st) {
+                    } else if st is .Connecting || st is .Downloading {
                         s.pending.push(artery.model.Command.Pause(id))
                     }
                 }
@@ -709,10 +751,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .RemoveSelected => {
             if s.dialog != .None { return }
-            if s.sel is .Some(id) {
-                s.pending.push(artery.model.Command.Remove(id))
-                s.sel = .None
-            }
+            if s.sel is .Some(id) { request_remove(mut s, id) }
         }
         .Noop => {}
     }
@@ -741,6 +780,7 @@ pub fn draw(s: UiState, mut v: ui.View<Msg>) {
         }
         if s.dialog is .NewDownload { draw_new_dialog(s, mut v) }
         if s.dialog is .Settings { draw_settings_dialog(s, mut v) }
+        if s.dialog is .ConfirmRemove { draw_confirm_dialog(s, mut v) }
         draw_toasts(s, mut v)
     }
 }
@@ -758,11 +798,16 @@ fn draw_sidebar(s: UiState, mut v: ui.View<Msg>) {
         // Brand
         v.row("brand", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
             v.stack("logo", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
-                let plate_st = v.style(ui.Style { bg: .Some(p.accent), radius: 9.0 })
+                let plate_st = v.style(ui.Style {
+                    bg: .Some(p.surface2)
+                    border_w: 1.0
+                    border: .Some(p.accent.with_alpha(0.65))
+                    radius: 9.0
+                })
                 v.rect("plate", ui.Box { w: .Fill, h: .Fill, style: plate_st })
                 v.col("mark", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                     v.decorative()
-                    artery.ui_theme.icon(mut v, "pulse", .Activity, 19.0, ui.Color.from_rgb(0xffffffu32, 1.0))
+                    artery.ui_theme.brand_bolt(mut v, "bolt", 22.0)
                 }
             }
             v.col("name", ui.Box { w: .Hug, h: .Hug, gap: 0.0 }, |mut v| {
@@ -782,7 +827,7 @@ fn draw_sidebar(s: UiState, mut v: ui.View<Msg>) {
             align: .Center
             pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
         }) { mut v =>
-            artery.ui_theme.text_spaced(mut v, "t", "LIBRARY", 10.0, ui.FACE_SEMIBOLD, p.subtle, 0.9)
+            artery.ui_theme.text_spaced(mut v, "t", "LIBRARY", 10.0, ui.FACE_SEMIBOLD, p.subtle)
         }
         lib_item("lib_folder", "Downloads folder", .Folder, p, Msg.RevealFolder, mut v)
         lib_item("lib_settings", "Settings", .Sliders, p, Msg.OpenSettings, mut v)
@@ -803,13 +848,14 @@ fn draw_sidebar(s: UiState, mut v: ui.View<Msg>) {
             artery.ui_theme.dot(mut v, "d", 7.0, if s.snap.engine_online { p.ok } else { p.danger })
             artery.ui_theme.text(mut v, "t", if s.snap.engine_online { "Engine online" } else { "Engine offline" }, 12.0, ui.FACE_MEDIUM, p.text)
             v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-            artery.ui_theme.text_tab(mut v, "v", "v0.1", 11.0, ui.FACE_REGULAR, p.subtle)
+            artery.ui_theme.text_tab(mut v, "v", "v${APP_VERSION}", 11.0, ui.FACE_REGULAR, p.subtle)
         })
     }
 }
 
 fn nav_item(s: UiState, f: ViewFilter, label: str, glyph: artery.ui_theme.Icon, count: u64, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
     let active = s.filter == f
+    let id = v.scope_id().child(nav_key(f))
     let st = v.style(ui.Style {
         bg: .Some(if active { p.surface2 } else { ui.Color.clear() })
         hover_bg: .Some(p.surface2)
@@ -818,6 +864,7 @@ fn nav_item(s: UiState, f: ViewFilter, label: str, glyph: artery.ui_theme.Icon, 
         border: .Some(if active { p.border } else { ui.Color.clear() })
         radius: 8.0
         pad: ui.Insets.xy(10.0, 0.0)
+        focus_for: id
     })
     v.row(nav_key(f), ui.Box { style: st, w: .Fill, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }, |mut v| {
         v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
@@ -830,12 +877,14 @@ fn nav_item(s: UiState, f: ViewFilter, label: str, glyph: artery.ui_theme.Icon, 
 }
 
 fn lib_item(key: str, label: str, glyph: artery.ui_theme.Icon, p: artery.ui_theme.Palette, move msg: Msg, mut v: ui.View<Msg>) {
+    let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(p.surface2)
         pressed_bg: .Some(p.elevated)
         radius: 8.0
         pad: ui.Insets.xy(10.0, 0.0)
+        focus_for: id
     })
     v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }, |mut v| {
         v.describe(0u8, label)
@@ -885,8 +934,8 @@ fn draw_top(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
         "${shown} of ${total} items match “${q}”"
     } else {
         match s.filter {
-            ViewFilter.All => if total == 1u64 { "1 item · ${s.snap.active_count} active" } else { "${total} items · ${s.snap.active_count} active" }
-            ViewFilter.Active => if shown == 1u64 { "1 download in progress" } else { "${shown} downloads in progress" }
+            ViewFilter.All => if total == 1u64 { "1 item · ${s.snap.active_count} running" } else { "${total} items · ${s.snap.active_count} running" }
+            ViewFilter.Active => "${count_filter(s, .Active)} active · ${s.snap.active_count} running"
             ViewFilter.Completed => if shown == 1u64 { "1 file downloaded" } else { "${shown} files downloaded" }
             ViewFilter.Failed => if shown == 1u64 { "1 download needs attention" } else { "${shown} downloads need attention" }
         }
@@ -916,10 +965,11 @@ fn draw_top(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
             }
         }
         // Global speed pill
-        let running = active_downloads(s.snap)
-        let conns = active_conns(s.snap)
+        let running = s.snap.active_count
+        let active_segs = active_segments(s.snap)
+        let conns = running_conns(s.snap)
         let pill_txt: str = if s.snap.total_speed_bps > 0u64 {
-            "${artery.ui_theme.fmt_speed(s.snap.total_speed_bps)} · ${conns} conns"
+            "${artery.ui_theme.fmt_speed(s.snap.total_speed_bps)} · ${active_segs} of ${conns} conns"
         } else if running > 0u64 {
             "Connecting…"
         } else {
@@ -936,14 +986,14 @@ fn draw_top(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
             artery.ui_theme.icon(mut v, "ic", .Activity, 14.0, if s.snap.total_speed_bps > 0u64 { p.accent_text } else { p.subtle })
             artery.ui_theme.text_tab(mut v, "t", pill_txt, 12.0, ui.FACE_MEDIUM, if s.snap.total_speed_bps > 0u64 { p.text } else { p.muted })
         })
-        artery.ui_theme.button_icon(mut v, "new", "New Download", .Plus, .Primary, .Md, p, false, Msg.OpenNew)
+        artery.ui_theme.button_icon(mut v, "new", "New download", .Plus, .Primary, .Md, p, false, Msg.OpenNew)
     }
 }
 
 fn kpi_card<M>(mut v: ui.View<M>, key: str, label: str, num: str, unit: str, sub: str, p: artery.ui_theme.Palette, spark: Option<Vec<u64>>) {
     let st = v.style(artery.ui_theme.card_style(p, 12.0))
     v.col(key, ui.Box { style: st, w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), gap: 6.0 }, |mut v| {
-        artery.ui_theme.text_spaced(mut v, "lbl", label, 10.6, ui.FACE_SEMIBOLD, p.subtle, 0.7)
+        artery.ui_theme.text_spaced(mut v, "lbl", label, 10.6, ui.FACE_SEMIBOLD, p.subtle)
         v.row("mid", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End, justify: .SpaceBetween }, |mut v| {
             v.col("vals", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
                 v.row("vrow", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Baseline }, |mut v| {
@@ -964,8 +1014,9 @@ fn draw_kpis(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
     let (spd_num, spd_unit) = artery.ui_theme.speed_parts(snap.total_speed_bps)
     let (sess_num, sess_unit) = artery.ui_theme.bytes_parts(snap.session_bytes)
     let (peak_num, peak_unit) = artery.ui_theme.speed_parts(snap.peak_speed_bps)
-    let conns = active_conns(snap)
-    let spd_sub: str = if conns > 0u64 { "${conns} active conns" } else if snap.queued_count > 0u64 { "${snap.queued_count} queued" } else { "No active transfers" }
+    let active_segs = active_segments(snap)
+    let conns = running_conns(snap)
+    let spd_sub: str = if conns > 0u64 { "${active_segs} of ${conns} conns" } else if snap.queued_count > 0u64 { "${snap.queued_count} queued" } else { "No active transfers" }
     let act_sub: str = if snap.queued_count > 0u64 { "${snap.queued_count} queued · ${paused_count(snap)} paused" } else if paused_count(snap) > 0u64 { "${paused_count(snap)} paused" } else { "No queue" }
     let sess_sub: str = if snap.failed_count > 0u64 { "${snap.completed_count} done · ${snap.failed_count} failed" } else if snap.completed_count == 1u64 { "1 file completed" } else { "${snap.completed_count} files completed" }
     v.row("kpis", ui.Box { w: .Fill, h: .Fixed { pt: 110.0 }, gap: 12.0 }) { mut v =>
@@ -1088,6 +1139,13 @@ fn ratio_of(d: artery.model.DownloadView) -> f32 {
     0.0
 }
 
+/// Percent label consistent with `ratio_of`: unknown-size transfers read "…" until they finish.
+fn pct_of(d: artery.model.DownloadView) -> str {
+    if d.total == 0u64 && !(d.status is .Completed) { return "…" }
+    if d.total == 0u64 { return "100%" }
+    artery.ui_theme.fmt_ratio_pct(ratio_of(d))
+}
+
 fn meta_line(d: artery.model.DownloadView) -> str {
     let host = if d.host.len > 0u64 { d.host.clone() } else { "unknown host" }
     let size = if d.total > 0u64 { artery.ui_theme.fmt_bytes(d.total) } else { "Unknown size" }
@@ -1116,19 +1174,22 @@ fn row_status_line(d: artery.model.DownloadView) -> str {
 }
 
 fn draw_row(s: UiState, d: artery.model.DownloadView, selected: bool, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
+    let id = v.scope_id().child("row_${d.id}")
+    let sel_bg = if p.dark { p.elevated } else { p.accent.with_alpha(0.06) }
     let row_st = v.style(ui.Style {
-        bg: .Some(if selected { p.elevated } else { ui.Color.clear() })
-        hover_bg: .Some(if selected { p.elevated } else { p.surface2 })
+        bg: .Some(if selected { sel_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { sel_bg } else { p.surface2 })
         pressed_bg: .Some(p.elevated)
         border_w: 1.0
         border: .Some(if selected { p.accent.with_alpha(0.55) } else { ui.Color.clear() })
         hover_border: .Some(if selected { p.accent.with_alpha(0.72) } else { p.border })
         radius: 10.0
         pad: ui.Insets.xy(10.0, 10.0)
+        focus_for: id
     })
     let st = d.status
     let ratio = ratio_of(d)
-    let pct = artery.ui_theme.fmt_pct(d.downloaded, d.total)
+    let pct = pct_of(d)
     let fill_col = status_fill(p, st)
     let line = row_status_line(d)
     let line_col = if st is .Failed { p.danger_text } else { p.muted }
@@ -1152,7 +1213,7 @@ fn draw_row(s: UiState, d: artery.model.DownloadView, selected: bool, p: artery.
         v.row("acts", ui.Box { w: .Fixed { pt: 78.0 }, h: .Hug, gap: 2.0, align: .Center, justify: .End }, |mut v| {
             if st is .Paused {
                 artery.ui_theme.icon_button(mut v, "act_resume", "Resume", .Play, 24.0, 13.0, icon_ink, p, Msg.Resume(d.id))
-            } else if is_running_status(st) {
+            } else if st is .Connecting || st is .Downloading {
                 artery.ui_theme.icon_button(mut v, "act_pause", "Pause", .Pause, 24.0, 13.0, icon_ink, p, Msg.Pause(d.id))
             } else if st is .Failed || st is .Cancelled {
                 artery.ui_theme.icon_button(mut v, "act_retry", "Retry", .Refresh, 24.0, 13.0, icon_ink, p, Msg.Retry(d.id))
@@ -1200,7 +1261,7 @@ fn draw_empty(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
         action = Msg.SetFilter(ViewFilter.All)
     } else {
         title = "No downloads yet"
-        detail = "Click New Download or press Ctrl+N to get started."
+        detail = "Click New download or press Ctrl+N to get started."
         action_label = "New download"
         glyph = .Plus
         action = Msg.OpenNew
@@ -1273,7 +1334,7 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
     })
     let st = d.status
     let ratio = ratio_of(d)
-    let pct = artery.ui_theme.fmt_pct(d.downloaded, d.total)
+    let pct = pct_of(d)
     let fill_col = status_fill(p, st)
     let running = is_running_status(st)
     let completed = st is .Completed
@@ -1321,7 +1382,7 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
             // Speed chart
             v.col("chartbox", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                 v.row("chead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-                    artery.ui_theme.text_spaced(mut v, "l", "TRANSFER SPEED", 10.2, ui.FACE_SEMIBOLD, p.subtle, 0.7)
+                    artery.ui_theme.text_spaced(mut v, "l", "TRANSFER SPEED", 10.2, ui.FACE_SEMIBOLD, p.subtle)
                     artery.ui_theme.text_tab(mut v, "r", artery.ui_theme.fmt_speed(d.speed_bps), 11.2, ui.FACE_MEDIUM, if running { p.accent_text } else { p.muted })
                 })
                 sparkline(mut v, "chart", s.hist.clone(), 288.0, 48.0, p)
@@ -1334,8 +1395,9 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
             }
             v.col("conns_sec", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
                 v.row("ch", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-                    artery.ui_theme.text_spaced(mut v, "l", "CONNECTIONS", 10.2, ui.FACE_SEMIBOLD, p.subtle, 0.7)
-                    artery.ui_theme.text_tab(mut v, "r", "${active_segs} of ${segs.len()} active", 11.2, ui.FACE_REGULAR, p.muted)
+                    artery.ui_theme.text_spaced(mut v, "l", "CONNECTIONS", 10.2, ui.FACE_SEMIBOLD, p.subtle)
+                    let conn_summary = if segs.len() == 0u64 { "Not started" } else { "${active_segs} of ${segs.len()} active" }
+                    artery.ui_theme.text_tab(mut v, "r", conn_summary, 11.2, ui.FACE_REGULAR, p.muted)
                 })
                 if segs.len() == 0u64 {
                     artery.ui_theme.text(mut v, "none", "Segment details appear once the transfer starts.", 12.0, ui.FACE_REGULAR, p.subtle)
@@ -1345,7 +1407,7 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
                         let seg_total = if seg.end > seg.start { seg.end - seg.start } else { 0u64 }
                         let seg_ratio = if seg_total > 0u64 { ui.clamp01(seg.done.to_f32() / seg_total.to_f32()) } else { 1.0 }
                         let seg_col = if seg.active { p.accent } else if seg_ratio >= 1.0 { p.ok } else { p.subtle }
-                        let seg_pct = "${(seg_ratio * 100.0).to_u64()}%"
+                        let seg_pct = artery.ui_theme.fmt_ratio_pct(seg_ratio)
                         v.row("seg${i}", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, gap: 8.0, align: .Center }, |mut v| {
                             artery.ui_theme.dot(mut v, "dot", 6.0, if seg.active { p.accent } else if seg_ratio >= 1.0 { p.ok } else { p.faint })
                             artery.ui_theme.text_tab_w(mut v, "lbl", "conn ${i + 1u64}", 11.4, ui.FACE_MEDIUM, p.muted, .Fixed { pt: 46.0 })
@@ -1378,11 +1440,15 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
                 artery.ui_theme.button_wide(mut v, "primary", "Retry download", .Refresh, .Primary, .Md, p, false, Msg.Retry(d.id))
             } else if st is .Paused {
                 artery.ui_theme.button_wide(mut v, "primary", "Resume download", .Play, .Primary, .Md, p, false, Msg.Resume(d.id))
+            } else if st is .Queued {
+                artery.ui_theme.button_wide(mut v, "primary", "Remove from queue", .Trash, .Secondary, .Md, p, false, Msg.Remove(d.id))
             } else {
                 artery.ui_theme.button_wide(mut v, "primary", "Pause download", .Pause, .Primary, .Md, p, false, Msg.Pause(d.id))
             }
             v.row("sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Sm, p, !(running || st is .Paused), Msg.Cancel(d.id))
+                if is_active_status(st) {
+                    artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Sm, p, false, Msg.Cancel(d.id))
+                }
                 if completed {
                     v.spacer("sg", .Fill, .Fixed { pt: 1.0 })
                 } else {
@@ -1436,7 +1502,7 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                 // URL
                 v.col("f_url", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     field_label(mut v, "URL", p)
-                    artery.ui_theme.input(mut v, "url", "https://example.com/file.zip", s.new_url, p, |move c| Msg.NewUrl(move c))
+                    artery.ui_theme.input(mut v, "url", "https://example.com/file.zip", s.new_url, p, url_invalid(s.new_url.value), |move c| Msg.NewUrl(move c))
                     v.row("hint", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 5.0, align: .Center }, |mut v| {
                         if url_invalid(s.new_url.value) {
                             artery.ui_theme.icon(mut v, "ic", .Alert, 12.5, p.danger_text)
@@ -1452,14 +1518,14 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                 // File name
                 v.col("f_name", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     field_label(mut v, "File name (optional)", p)
-                    artery.ui_theme.input(mut v, "fname", "Leave blank to use the name from the URL", s.new_name, p, |move c| Msg.NewName(move c))
+                    artery.ui_theme.input(mut v, "fname", "Leave blank to use the name from the URL", s.new_name, p, false, |move c| Msg.NewName(move c))
                 })
                 // Destination
                 v.col("f_dir", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     field_label(mut v, "Destination folder", p)
                     v.row("dir_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                         v.col("dir_in", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                            artery.ui_theme.input(mut v, "dir", "Folder path", s.new_dir, p, |move c| Msg.NewDir(move c))
+                            artery.ui_theme.input(mut v, "dir", "Folder path", s.new_dir, p, false, |move c| Msg.NewDir(move c))
                         })
                         artery.ui_theme.button_icon(mut v, "browse", "Browse", .Folder, .Secondary, .Md, p, false, Msg.BrowseNewDir)
                     })
@@ -1531,7 +1597,7 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                     field_label(mut v, "Download folder", p)
                     v.row("dir_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                         v.col("dir_in", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                            artery.ui_theme.input(mut v, "dir", "Folder path", s.set_dir, p, |move c| Msg.SetDir(move c))
+                            artery.ui_theme.input(mut v, "dir", "Folder path", s.set_dir, p, false, |move c| Msg.SetDir(move c))
                         })
                         artery.ui_theme.button_icon(mut v, "browse", "Browse", .Folder, .Secondary, .Md, p, false, Msg.BrowseSetDir)
                     })
@@ -1545,8 +1611,8 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                 })
                 v.row("row_notify", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                     v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                        artery.ui_theme.text(mut v, "t", "Desktop notifications", 12.6, ui.FACE_MEDIUM, p.text)
-                        artery.ui_theme.text(mut v, "d", "Toast when a download finishes or fails", 11.5, ui.FACE_REGULAR, p.muted)
+                        artery.ui_theme.text(mut v, "t", "In-app notifications", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Show a toast when a download finishes or fails", 11.5, ui.FACE_REGULAR, p.muted)
                     })
                     artery.ui_theme.switch(mut v, "notify", s.set_notify, p, Msg.SetNotify(!s.set_notify))
                 })
@@ -1554,6 +1620,56 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                 v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
                     artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, false, Msg.CloseDialog)
                     artery.ui_theme.button(mut v, "apply", "Apply", .Primary, .Md, p, false, Msg.ApplySettings)
+                })
+            }
+        }
+    }
+}
+
+fn draw_confirm_dialog(s: UiState, mut v: ui.View<Msg>) {
+    let .Some(ix) = find_index(s, s.confirm_remove_id) else { return }
+    let d = s.snap.downloads[ix]
+    let p = artery.ui_theme.palette(s.dark)
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(p.scrim) })
+    v.stack("dlg_confirm", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: back_st })
+        v.on_click(Msg.CloseDialog)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: false
+                bg: .Some(p.elevated)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: 14.0
+                shadow_blur: 48.0
+                shadow_dy: 16.0
+                shadow_alpha: if p.dark { 0.55 } else { 0.22 }
+            })
+            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 400.0 }, h: .Hug, pad: ui.Insets.all(24.0), gap: 14.0 }) { mut v =>
+                v.describe_dialog()
+                v.on_click(Msg.Noop)
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseDialog)
+                v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+                    v.col("ht", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "title", "Remove download?", 18.0, ui.FACE_SEMIBOLD, p.text)
+                        artery.ui_theme.text(mut v, "sub", "Its partial file will be deleted.", 12.2, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.icon_button(mut v, "x", "Close dialog", .Close, 28.0, 15.0, p.muted, p, Msg.CloseDialog)
+                })
+                v.row("file", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                    artery.ui_theme.file_tile(mut v, "tile", d.file_name, 32.0, p)
+                    v.col("fi", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text_line(mut v, "name", d.file_name, 12.8, ui.FACE_MEDIUM, p.text, .Fill)
+                        artery.ui_theme.text_line(mut v, "meta", meta_line(d), 11.6, ui.FACE_REGULAR, p.muted, .Fill)
+                    })
+                })
+                artery.ui_theme.hline(mut v, "div", p.border)
+                v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                    artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, false, Msg.CloseDialog)
+                    artery.ui_theme.button(mut v, "remove", "Remove", .Danger, .Md, p, false, Msg.ConfirmRemove)
                 })
             }
         }
@@ -1607,15 +1723,17 @@ fn draw_toasts(s: UiState, mut v: ui.View<Msg>) {
     if s.toasts.len() == 0u64 { return }
     let p = artery.ui_theme.palette(s.dark)
     let ov_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    // Bottom-left of the main content area (right of the 220 pt sidebar, above the 28 pt status
+    // bar) so notifications never cover the inspector actions on the right.
     v.col("toasts", ui.Box {
         w: .Fill
         h: .Fill
         style: ov_st
-        align: .End
+        align: .Start
         justify: .End
-        pad: ui.Insets.all(16.0)
+        pad: ui.Insets { left: 254.0, top: 16.0, right: 16.0, bottom: 44.0 }
     }) { mut v =>
-        v.col("tstack", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .End }, |mut v| {
+        v.col("tstack", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Start }, |mut v| {
             for i in 0..s.toasts.len() {
                 let t = s.toasts[i].clone()
                 toast_card(mut v, t, p)
@@ -1633,13 +1751,16 @@ fn draw_status(s: UiState, mut v: ui.View<Msg>) {
             artery.ui_theme.dot(mut v, "d", 6.0, if s.snap.engine_online { p.ok } else { p.danger })
             artery.ui_theme.text(mut v, "eng", if s.snap.engine_online { "Engine online" } else { "Engine offline" }, 11.3, ui.FACE_MEDIUM, p.muted)
             artery.ui_theme.text(mut v, "sep1", "·", 11.3, ui.FACE_REGULAR, p.faint)
-            artery.ui_theme.text_tab(mut v, "conns", "${active_conns(s.snap)} connections", 11.3, ui.FACE_REGULAR, p.subtle)
+            let seg_n = active_segments(s.snap)
+            let conn_n = running_conns(s.snap)
+            let conns_txt: str = if conn_n > 0u64 { "${seg_n} of ${conn_n} conns" } else { "0 conns" }
+            artery.ui_theme.text_tab(mut v, "conns", conns_txt, 11.3, ui.FACE_REGULAR, p.subtle)
             artery.ui_theme.text(mut v, "sep2", "·", 11.3, ui.FACE_REGULAR, p.faint)
             artery.ui_theme.text_tab(mut v, "spd", artery.ui_theme.fmt_speed(s.snap.total_speed_bps), 11.3, ui.FACE_REGULAR, p.subtle)
             v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
             artery.ui_theme.text_tab(mut v, "count", "${s.snap.downloads.len()} downloads", 11.3, ui.FACE_REGULAR, p.subtle)
             artery.ui_theme.text(mut v, "sep3", "·", 11.3, ui.FACE_REGULAR, p.faint)
-            artery.ui_theme.text(mut v, "ver", "Artery 0.1 · Blood", 11.3, ui.FACE_REGULAR, p.subtle)
+            artery.ui_theme.text(mut v, "ver", "Artery ${APP_VERSION} · Blood", 11.3, ui.FACE_REGULAR, p.subtle)
         })
     }
 }

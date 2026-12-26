@@ -248,13 +248,87 @@ test "Ctrl+F focuses search, Escape clears selection, Space pauses and Delete re
     assert c.len() == 1u64
     match c[0u64].clone() { .Pause(id) => assert id == 1u64, _ => assert false }
 
-    // Delete removes the selected row and clears selection.
+    // Delete on a partial download opens the confirmation dialog; Cancel keeps it and the selection.
     w.input_with(mut app, .Key { key: .Delete, mods: ui.Mods {} }, artery.ui_screen.draw, on)
     let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .ConfirmRemove
+    assert app.confirm_remove_id == 1u64
+    assert artery.ui_screen.take_commands(mut app).len() == 0u64
+    assert app.sel == .Some(1u64)
+    assert w.a11y.node(artery.ui_screen.id_confirm_cancel()) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_confirm_remove()) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_confirm_cancel() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    assert artery.ui_screen.take_commands(mut app).len() == 0u64
+    assert app.sel == .Some(1u64)
+
+    // Confirming removes the selected row and clears selection.
+    w.input_with(mut app, .Key { key: .Delete, mods: ui.Mods {} }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .ConfirmRemove
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_confirm_remove() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
     let d = artery.ui_screen.take_commands(mut app)
     assert d.len() == 1u64
     match d[0u64].clone() { .Remove(id) => assert id == 1u64, _ => assert false }
     assert app.sel is .None
+}
+
+test "row trash asks before deleting partial data and removes completed jobs immediately" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    // Row 1 is downloading with partial bytes: the trash action opens the confirmation dialog.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row_action(1u64, "act_remove") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .ConfirmRemove
+    assert app.confirm_remove_id == 1u64
+    assert artery.ui_screen.take_commands(mut app).len() == 0u64
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_confirm_cancel() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+
+    // Row 2 is Completed: removing it is immediate and clears the selection.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row(2u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.sel == .Some(2u64)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row_action(2u64, "act_remove") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    let c = artery.ui_screen.take_commands(mut app)
+    assert c.len() == 1u64
+    match c[0u64].clone() { .Remove(id) => assert id == 2u64, _ => assert false }
+    assert app.sel is .None
+}
+
+test "toasts expire after their TTL and the notify setting gates them" {
+    let app = artery.ui_screen.initial(mixed_snap())
+    artery.ui_screen.on_snapshot(mut app)
+    app.snap.downloads[0u64].status = .Completed
+    app.snap.downloads[0u64].completed_ms = 1_000u64
+    artery.ui_screen.on_snapshot(mut app)
+    assert app.toasts.len() == 1u64
+    let born = app.toasts[0u64].born_ms
+    let sink = ui.Cmds.new<artery.ui_screen.Msg>()
+    artery.ui_screen.tick(mut app, born + artery.ui_screen.TOAST_TTL_MS - 1u64, mut sink)
+    assert app.toasts.len() == 1u64
+    artery.ui_screen.tick(mut app, born + artery.ui_screen.TOAST_TTL_MS, mut sink)
+    assert app.toasts.len() == 0u64
+
+    // With notifications disabled, completion/failure transitions add no toast.
+    let quiet = artery.ui_screen.initial(mixed_snap())
+    quiet.snap.settings.notify = false
+    artery.ui_screen.on_snapshot(mut quiet)
+    quiet.snap.downloads[0u64].status = .Completed
+    artery.ui_screen.on_snapshot(mut quiet)
+    quiet.snap.downloads[3u64].status = .Failed
+    artery.ui_screen.on_snapshot(mut quiet)
+    assert quiet.toasts.len() == 0u64
 }
 
 test "settings Apply pushes UpdateSettings and closes" {
@@ -390,7 +464,7 @@ test "browse buttons request the native folder picker and apply_browse fills the
     let app = artery.ui_screen.initial(mixed_snap())
     let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
 
-    // New Download dialog: Browse requests the picker for the destination field.
+    // New download dialog: Browse requests the picker for the destination field.
     w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
     let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
     assert w.a11y.node(artery.ui_screen.id_new_browse()) is .Some(_)

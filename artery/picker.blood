@@ -1,4 +1,4 @@
-/// Native folder picker used by the New Download and Settings dialogs.
+/// Native folder picker used by the New download and Settings dialogs.
 /// Windows: SHBrowseForFolderW; macOS: NSOpenPanel; Linux: zenity/kdialog via Process.
 namespace artery.picker
 
