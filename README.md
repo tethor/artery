@@ -19,7 +19,7 @@ zero runtime, zero GC, zero `unsafe`.
 
 | Platform | Status | Package |
 | --- | --- | --- |
-| **Windows x64** (10/11, Direct3D 12) | ✅ **Available — v0.3.0** | [`artery-0.3.0-windows-x64.zip`](https://github.com/tethor/artery/releases/download/v0.3.0/artery-0.3.0-windows-x64.zip) — portable (`artery.exe` + docs) · [`artery.exe`](https://github.com/tethor/artery/releases/download/v0.3.0/artery.exe) · [`SHA256SUMS.txt`](https://github.com/tethor/artery/releases/download/v0.3.0/SHA256SUMS.txt) |
+| **Windows x64** (10/11, Direct3D 12) | ✅ **Available — v0.4.0** | [`artery-0.4.0-windows-x64.zip`](https://github.com/tethor/artery/releases/download/v0.4.0/artery-0.4.0-windows-x64.zip) — portable (`artery.exe` + docs) · [`artery.exe`](https://github.com/tethor/artery/releases/download/v0.4.0/artery.exe) · [`SHA256SUMS.txt`](https://github.com/tethor/artery/releases/download/v0.4.0/SHA256SUMS.txt) |
 | **Linux x86_64** | 🚧 **Coming soon** | Builds and passes tests in CI; no release package yet |
 | **macOS arm64** | 🚧 **Coming soon** | Not verified yet — no macOS toolchain or host build tested |
 
