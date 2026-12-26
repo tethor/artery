@@ -40,6 +40,9 @@ pub const VERSION: str = "0.1.0"
     pub indices: Vec<u64> = []
     /// Rakuten Drive transfer URLs only: catalog path (or file name) to enqueue instead of indices.
     pub path: str = ""
+    /// Batch add: when non-empty, every URL is queued with the same options (dir/connections/
+    /// headers) and `url` is ignored. Returns `200 {"ok":true,"queued":<n>}`.
+    pub urls: Vec<str> = []
 }
 
 /// JSON body of `POST /v1/resolve`.
@@ -115,6 +118,9 @@ pub const VERSION: str = "0.1.0"
     Logs { tail: u64 },
     Cancel { id: u64 },
     JsonRpc { body: str },
+    Pause { id: u64 },
+    Resume { id: u64 },
+    AddBatch(AddPayload),
 }
 
 @derive(Eq) pub struct RequestHead {
@@ -273,7 +279,8 @@ pub fn validate_add(token: str, header_token: str, origin: str, content_type: st
         .Err(_) => return Result.Err(.BadRequest("invalid json")),
     }
     let u = std.text.trim(p.url)
-    if !(u.starts_with("http://") || u.starts_with("https://")) {
+    // Batch requests (`urls` non-empty) validate every entry in `route`; `url` is optional then.
+    if p.urls.len() == 0u64 && !(u.starts_with("http://") || u.starts_with("https://")) {
         return Result.Err(.BadRequest("url must be http or https"))
     }
     for h in p.headers {
@@ -301,6 +308,7 @@ pub fn validate_add(token: str, header_token: str, origin: str, content_type: st
         connections: p.connections,
         indices: p.indices.clone(),
         path: p.path.clone(),
+        urls: p.urls.clone(),
     })
 }
 
@@ -399,6 +407,27 @@ pub fn route(method: str, path: str, query: str, headers: Vec<AddHeader>, body: 
         }
         return Action.Cancel { id: p.id }
     }
+    if path == "/v1/pause" || path == "/v1/resume" {
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        let ct = header_get(headers, "Content-Type")
+        match validate_envelope(token, htoken, origin, ct, body.len()) {
+            .Ok(_) => (),
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+        let p = match try std.json.decode<JobIdPayload>(body) {
+            .Ok(v) => v,
+            .Err(_) => return Action.Respond(error_response(.BadRequest("invalid json"))),
+        }
+        if p.id == 0u64 {
+            return Action.Respond(error_response(.BadRequest("id must be a job id")))
+        }
+        if path == "/v1/pause" {
+            return Action.Pause { id: p.id }
+        }
+        return Action.Resume { id: p.id }
+    }
     if path == "/v1/status" || path == "/v1/jobs" || path == "/v1/logs" {
         if method != "GET" { return Action.Respond(error_response(.MethodNotAllowed)) }
         let htoken = header_get(headers, "X-Artery-Token")
@@ -418,7 +447,18 @@ pub fn route(method: str, path: str, query: str, headers: Vec<AddHeader>, body: 
         let ct = header_get(headers, "Content-Type")
         match validate_add(token, htoken, origin, ct, body.len(), body) {
             .Ok(p) => {
-                if artery.rakuten.parse_transfer_url(p.url).len() > 0 {
+                if p.urls.len() > 0 {
+                    let all_ok = true
+                    for u in p.urls {
+                        let tu = std.text.trim(u)
+                        if !(tu.starts_with("http://") || tu.starts_with("https://")) { all_ok = false }
+                    }
+                    if !all_ok {
+                        Action.Respond(error_response(.BadRequest("every url in urls must be http or https")))
+                    } else {
+                        Action.AddBatch(p)
+                    }
+                } else if artery.rakuten.parse_transfer_url(p.url).len() > 0 {
                     Action.AddResolved { url: p.url.clone(), indices: p.indices.clone(), path: p.path.clone(), dir: p.dir.clone(), connections: p.connections }
                 } else {
                     Action.Add(p)
@@ -873,6 +913,33 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
             let rpc_level = if rpc.authorized && rpc.error_code.len() == 0 { "info" } else { "warn" }
             artery.log.write_event(paths.log_path, rpc_level, "rpc", "jsonrpc", "{\"authorized\":${auth_str},\"error_code\":\"${json_escape(rpc.error_code)}\"}")
             Response { status: rpc.http_status, body: rpc.body }
+        },
+        .Pause { id } => {
+            let cmd = artery.model.Command.Pause(id)
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+            artery.log.write_event(paths.log_path, "info", "api", "pause requested", "{\"id\":${id}}")
+            Response { status: 200, body: "{\"ok\":true,\"paused\":true}" }
+        },
+        .Resume { id } => {
+            let cmd = artery.model.Command.Resume(id)
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+            artery.log.write_event(paths.log_path, "info", "api", "resume requested", "{\"id\":${id}}")
+            Response { status: 200, body: "{\"ok\":true,\"resumed\":true}" }
+        },
+        .AddBatch(p) => {
+            let count = p.urls.len()
+            for u in p.urls {
+                if artery.rakuten.parse_transfer_url(u).len() > 0 {
+                    let cmd = artery.model.Command.AddResolved { url: u.clone(), indices: p.indices.clone(), dir: p.dir.clone(), connections: p.connections }
+                    std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+                } else {
+                    let one = AddPayload { url: u.clone(), filename: "", referrer: p.referrer.clone(), user_agent: p.user_agent.clone(), cookies: p.cookies.clone(), headers: p.headers.clone(), dir: p.dir.clone(), connections: p.connections, indices: [], path: "", urls: [] }
+                    let cmd = build_command(one)
+                    std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+                }
+            }
+            artery.log.write_event(paths.log_path, "info", "api", "add batch accepted", "{\"queued\":${count},\"dir\":\"${json_escape(p.dir)}\",\"connections\":${p.connections}}")
+            Response { status: 200, body: "{\"ok\":true,\"queued\":${count}}" }
         },
     }
     let final_resp = finish_request(snap, paths.log_path, head.method, head.path, origin, resp, started)

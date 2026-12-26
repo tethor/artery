@@ -98,7 +98,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 60 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 65 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 24 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -239,6 +239,15 @@ alignment or overflow before claiming the UI is done.
   saved as `<stem>.audio.m4a`/`.aac`. `POST /v1/cancel {"id":N}` maps to `Command.Cancel`. Keep the
   parsers pure and tested; encrypted playlists must fail with the clear `encrypted HLS (METHOD=…)`
   message. HLS jobs are not resumable.
+- **HTTP retry/resume policy** (`engine.blood`): `parse_retry_after_ms` (delta-seconds or HTTP-date,
+  via `days_from_civil`) + `retry_wait_ms` (max(backoff, Retry-After) capped at 30 s + ≤150 ms
+  jitter) for `408`/`429`/5xx in probe and segment workers; `is_terminal_http_status` makes
+  `401`/`403`/`410` fail fast with `http_error_message` (`HTTP <status>: <body snippet>`), never
+  retried. `Job.etag`/`last_modified` come from the probe; `resume_valid` decides whether saved
+  progress may be resumed (total must match, ETag preferred over Last-Modified), `open_stream`
+  sends `If-Range` on resume, and a `200` answer to a range request resets and requeues the job
+  (max 2). `/v1/add` with `urls` routes to `Action.AddBatch` (`{"ok":true,"queued":n}`);
+  `/v1/pause` and `/v1/resume` enqueue `Command.Pause`/`Resume`.
 - **JSON-RPC** (`artery/rpc.blood` + `POST /jsonrpc` in `api.blood`): pure `rpc_handle(body,
   header_token, token, RpcState) -> RpcResult` using `std.json.Value` DOM access (params can be a
   mixed-type array or object), returning JSON-RPC errors (never the API error envelope). Auth is
