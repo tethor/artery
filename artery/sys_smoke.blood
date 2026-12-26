@@ -1,5 +1,5 @@
-/// Smoke check for the native desktop-integration FFI and pure URL helpers.
-/// Never opens files, shuts down or registers the protocol handler.
+/// Smoke check for the native desktop-integration FFI, file hashing, free disk space and
+/// pure URL helpers. Never opens files, shuts down or registers the protocol handler.
 namespace artery.sys_smoke
 
 fn print_line(s: str) needs { std.sys.Stdio } {
@@ -17,6 +17,31 @@ pub fn main() -> u8 {
         print_line("first_url: ${u}")
         let p = artery.sys.protocol_arg("artery://add?url=https%3A%2F%2Fexample.com%2Fx.zip")
         print_line("protocol_arg: ${p}")
-        0u8
+
+        let tmp = "sys_smoke_abc.tmp"
+        let _ = std.sys.write_text(tmp, "abc") catch { _ => () }
+        let s256 = artery.sys.sha256_file(tmp)
+        let s512 = artery.sys.sha512_file(tmp)
+        let s1 = artery.sys.sha1_file(tmp)
+        let m5 = artery.sys.md5_file(tmp)
+        print_line("sha256: ${s256}")
+        print_line("sha512: ${s512}")
+        print_line("sha1: ${s1}")
+        print_line("md5: ${m5}")
+        let _ = std.sys.Fs.remove(tmp) catch { _ => () }
+        let missing = artery.sys.sha256_file("sys_smoke_does_not_exist.tmp")
+        print_line("missing hash length: ${missing.len()}")
+        let fs = artery.sys.free_space(".")
+        print_line("free_space(.): ${fs}")
+        let bogus = artery.sys.free_space("no/such/path/for/artery")
+        print_line("free_space(bogus): ${bogus}")
+        let ok = s256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
+            s512 == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f" &&
+            s1 == "a9993e364706816aba3e25717850c26c9cd0d89d" &&
+            m5 == "900150983cd24fb0d6963f7d28e17f72" &&
+            missing.len() == 0u64 &&
+            fs > 0u64
+        print_line("hash+space ok: ${ok}")
+        if ok { 0u8 } else { 1u8 }
     }
 }

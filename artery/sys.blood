@@ -12,6 +12,8 @@ pub extern service SysNative {
     fn clipboard_text(mut out: [u8]) -> i32 = "blood_artery_clipboard_text"
     fn shutdown_pc() -> i32 = "blood_artery_shutdown_pc"
     fn register_protocol(exe_path: [u8]) -> i32 = "blood_artery_register_protocol"
+    fn hash_file(algo: i32, path: [u8], mut out: [u8]) -> i32 = "blood_artery_hash_file"
+    fn free_space(path: [u8]) -> u64 = "blood_artery_free_space"
 }
 
 /// Opens a file with the OS default application. Returns false on unsupported platforms or error.
@@ -64,6 +66,61 @@ pub fn register_protocol(exe_path: str) -> bool needs { SysNative } {
     if std.os.target() is .Wasm { return false }
     if exe_path.len() == 0u64 { return false }
     SysNative.register_protocol(exe_path) != 0
+}
+
+/// File hash algorithms supported by `hash_file`.
+pub enum HashAlgo { Sha256, Sha512, Sha1, Md5 }
+
+/// Native ABI algorithm id for `blood_artery_hash_file` (0 = SHA-256, 1 = SHA-512, 2 = SHA-1, 3 = MD5).
+pub fn hash_algo_id(algo: HashAlgo) -> i32 {
+    match algo {
+        .Sha256 => 0,
+        .Sha512 => 1,
+        .Sha1 => 2,
+        .Md5 => 3,
+    }
+}
+
+/// Lowercase hex digest length produced for `algo` (64/128/40/32).
+pub fn hash_hex_len(algo: HashAlgo) -> u64 {
+    match algo {
+        .Sha256 => 64u64,
+        .Sha512 => 128u64,
+        .Sha1 => 40u64,
+        .Md5 => 32u64,
+    }
+}
+
+/// Streams `path` through the native hash implementation and returns its lowercase hex digest.
+/// Returns "" when the file cannot be read or the platform is unsupported.
+pub fn hash_file(algo: HashAlgo, path: str) -> str needs { SysNative } {
+    if std.os.target() is .Wasm { return "" }
+    if path.len() == 0u64 { return "" }
+    provide { std.mem.Arena } {
+        let cap: u64 = 129u64
+        let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+        let n: i32 = SysNative.hash_file(hash_algo_id(algo), path, mut buf)
+        if n <= 0 { return "" }
+        let len = n.to_u64()
+        if len > 128u64 { return "" }
+        match try std.text.from_utf8_slice(buf[0..len]) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    }
+}
+
+pub fn sha256_file(path: str) -> str needs { SysNative } { hash_file(HashAlgo.Sha256, path) }
+pub fn sha512_file(path: str) -> str needs { SysNative } { hash_file(HashAlgo.Sha512, path) }
+pub fn sha1_file(path: str) -> str needs { SysNative } { hash_file(HashAlgo.Sha1, path) }
+pub fn md5_file(path: str) -> str needs { SysNative } { hash_file(HashAlgo.Md5, path) }
+
+/// Returns the free bytes available to the current user on the volume containing `path`
+/// (nearest existing ancestor when `path` does not exist). Returns 0 on error.
+pub fn free_space(path: str) -> u64 needs { SysNative } {
+    if std.os.target() is .Wasm { return 0u64 }
+    if path.len() == 0u64 { return 0u64 }
+    SysNative.free_space(path)
 }
 
 fn hex_val(b: u8) -> Option<u8> {

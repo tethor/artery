@@ -182,3 +182,46 @@ int32_t blood_artery_register_protocol(const uint8_t* exe_path, size_t exe_len) 
     free(w);
     return ok ? 1 : 0;
 }
+
+// Returns free bytes available to the current user on the volume containing `path`.
+// Walks up to the nearest existing ancestor; returns 0 when nothing resolves.
+uint64_t blood_artery_free_space(const uint8_t* path, size_t path_len) {
+    wchar_t* w = utf8_to_wide(path, path_len);
+    if (!w || !w[0]) {
+        free(w);
+        return 0;
+    }
+    uint64_t result = 0;
+    for (;;) {
+        ULARGE_INTEGER avail;
+        avail.QuadPart = 0;
+        if (GetDiskFreeSpaceExW(w, &avail, NULL, NULL)) {
+            result = (uint64_t)avail.QuadPart;
+            break;
+        }
+        size_t n = wcslen(w);
+        if (n == 2 && w[1] == L':') {
+            wchar_t root[4] = { w[0], L':', L'\\', L'\0' };
+            if (GetDiskFreeSpaceExW(root, &avail, NULL, NULL)) result = (uint64_t)avail.QuadPart;
+            break;
+        }
+        while (n > 1 && (w[n - 1] == L'\\' || w[n - 1] == L'/')) n--;
+        size_t i = n;
+        while (i > 0 && w[i - 1] != L'\\' && w[i - 1] != L'/') i--;
+        if (i == 0) break;
+        if (i == 1) {
+            w[1] = L'\0';
+            if (GetDiskFreeSpaceExW(w, &avail, NULL, NULL)) result = (uint64_t)avail.QuadPart;
+            break;
+        }
+        if (i == 3 && w[1] == L':') {
+            w[2] = L'\\';
+            w[3] = L'\0';
+            if (GetDiskFreeSpaceExW(w, &avail, NULL, NULL)) result = (uint64_t)avail.QuadPart;
+            break;
+        }
+        w[i - 1] = L'\0';
+    }
+    free(w);
+    return result;
+}

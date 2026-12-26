@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/param.h>
+#include <sys/mount.h>
 #import <Cocoa/Cocoa.h>
 
 static NSString* ns_from_utf8(const uint8_t* s, size_t len) {
@@ -71,4 +73,38 @@ int32_t blood_artery_register_protocol(const uint8_t* exe_path, size_t exe_len) 
     (void)exe_path;
     (void)exe_len;
     return 0;
+}
+
+// Returns free bytes available to the current user on the volume containing `path`.
+// Walks up to the nearest existing ancestor; returns 0 when nothing resolves.
+uint64_t blood_artery_free_space(const uint8_t* path, size_t path_len) {
+    @autoreleasepool {
+        NSString* s = ns_from_utf8(path, path_len);
+        if (s.length == 0) return 0;
+        const char* rep = s.fileSystemRepresentation;
+        if (!rep) return 0;
+        size_t n = strlen(rep);
+        char* p = (char*)malloc(n + 1);
+        if (!p) return 0;
+        memcpy(p, rep, n + 1);
+        while (n > 1 && p[n - 1] == '/') p[--n] = '\0';
+        uint64_t result = 0;
+        for (;;) {
+            struct statfs st;
+            if (statfs(p, &st) == 0) {
+                result = (uint64_t)st.f_bavail * (uint64_t)st.f_bsize;
+                break;
+            }
+            if (strcmp(p, "/") == 0) break;
+            char* slash = strrchr(p, '/');
+            if (!slash) break;
+            if (slash == p) {
+                p[1] = '\0';
+            } else {
+                *slash = '\0';
+            }
+        }
+        free(p);
+        return result;
+    }
 }
