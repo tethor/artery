@@ -179,6 +179,106 @@ surfaces the error after bounded retries.
 Full tables (all hosts, pause/resume/restart verification, footprint) are in
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
+## Browser integration (Download with Artery)
+
+Artery ships a local loopback API and a Manifest V3 browser extension so links and browser
+downloads can be handed to Artery the way IDM does it — with the browser's cookies, referrer and
+User-Agent attached so session-protected servers behave the same as in the browser.
+
+### Local API
+
+When Artery starts (GUI or `--api-only`) it listens on `127.0.0.1:17890` (or the next free port in
+`17891..17899`) and writes the bound port and a per-run token to `api.json` next to `state.json`:
+
+- Windows: `%LOCALAPPDATA%\Artery\api.json`
+- macOS/Linux: `~/.artery/api.json`
+
+```json
+{"port":17890,"token":"0123456789abcdef0123456789abcdef"}
+```
+
+Endpoints:
+
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/v1/health` | none | `{"ok":true,"name":"artery","version":"0.1.0"}` |
+| `POST` | `/v1/add` | `X-Artery-Token: <token>` | Enqueue a download; returns `201 {"id":0,"queued":true}` |
+
+`POST /v1/add` body (`Content-Type: application/json`, at most 64 KiB):
+
+```json
+{
+  "url": "https://example.com/file.zip",
+  "filename": "optional-name.zip",
+  "referrer": "https://example.com/page",
+  "user_agent": "Mozilla/5.0 ...",
+  "cookies": "session=abc; theme=dark",
+  "headers": [{"name": "X-Api-Key", "value": "..."}]
+}
+```
+
+`referrer`, `user_agent` and `cookies` become the `Referer`, `User-Agent` and `Cookie` request
+headers; `headers` are added on top. Custom headers are sent on the probe and every segment request
+(`Range` and `Accept-Encoding: identity` always win), and `Cookie`/`Authorization` are stripped when
+a redirect crosses to a different host so credentials never leak to a third-party origin.
+
+Security: the API binds to loopback only; the token must match exactly (`401` otherwise). An
+`Origin` header, when present, must be a browser extension origin (`chrome-extension://` or
+`moz-extension://`, `403` otherwise) so ordinary web pages cannot enqueue downloads. Requests
+without `Origin` (curl, scripts) are allowed with a valid token. Cookies are never echoed back.
+
+Headless mode (no window; useful for scripts and the extension):
+
+```powershell
+.\artery.exe --api-only
+# stderr: API listening on http://127.0.0.1:17890 token=<hex>
+#         api.json: C:\Users\<you>\AppData\Local\Artery\api.json
+```
+
+```bash
+curl -s http://127.0.0.1:17890/v1/health
+curl -s -X POST http://127.0.0.1:17890/v1/add \
+  -H "X-Artery-Token: <token>" -H "Content-Type: application/json" \
+  -d '{"url":"https://proof.ovh.net/files/10Mb.dat","user_agent":"ArteryTest/1.0"}'
+```
+
+### Browser extension
+
+[`browser-extension/`](browser-extension/) is a plain MV3 extension (no build step):
+
+1. Start Artery (`artery.exe` or `artery.exe --api-only`) and copy `port` + `token` from `api.json`.
+2. Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click
+   **Load unpacked** and pick `browser-extension/`.
+3. Open the extension **Options**, paste the port and token, optionally enable **Intercept browser
+   downloads**, and click **Test connection**.
+
+Then right-click any link → **Download with Artery**, or enable interception so a site's own
+download button (including session-protected flows) is cancelled in the browser and downloaded by
+Artery instead. See [`browser-extension/README.md`](browser-extension/README.md) for Firefox notes,
+permissions rationale and security details.
+
+### Rakuten Drive helper (`tools/rakuten-drive.mjs`)
+
+A transfer link such as `https://www.rakuten-drive.com/transfer/download/<KEY>` opens a
+single-page app. Its per-file API works **without a browser session**: the helper queries the
+transfer, lists files, asks for a signed CDN URL per file and posts that URL to Artery. The signed
+CDN URLs support HTTP Range, so Artery downloads each file in parallel with multiple connections.
+The page's bulk **Download ZIP** button is a different, chunked flow that needs the browser's
+session cookies — use the extension's download interception for that one.
+
+Requires Node 18+ (no dependencies):
+
+```bash
+node tools/rakuten-drive.mjs "https://www.rakuten-drive.com/transfer/download/<KEY>" --list
+node tools/rakuten-drive.mjs "https://www.rakuten-drive.com/transfer/download/<KEY>" --add 1
+node tools/rakuten-drive.mjs "https://www.rakuten-drive.com/transfer/download/<KEY>" --add "IMG_2024" --api http://127.0.0.1:17890 --token <hex>
+node tools/rakuten-drive.mjs "https://www.rakuten-drive.com/transfer/download/<KEY>" --add all --json
+```
+
+`--list` prints the file count, total size and the first 20 files; `--add` accepts a 1-based index
+(from `--list`), a case-insensitive name substring, or `all`. The port/token are read from `api.json`
+unless `--api` / `--token` are given. Only download content you are entitled to.
+
 ## Contributing
 
 Read [`CONTRIBUTING.md`](CONTRIBUTING.md) (humans) and [`AGENTS.md`](AGENTS.md) (coding agents) first.
@@ -211,6 +311,8 @@ can drive PRs from comments: `/agent review`, `/agent explain`, `/agent tests`, 
 - **UI** — column sorting, multi-select + bulk actions, keyboard list navigation, queue reordering,
   more file-type glyphs.
 - **Persistence** — schema version + migrations, crash-safe journaling, import/export of the queue.
+- **Browser integration** — extension popup with a page link grabber, link collection for
+  media/archives, and richer per-site helpers on top of the local API.
 - **Packaging** — winget/scoop manifests for Windows, automated benchmark host matrix.
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md#where-to-help) for the full "where to help" table.
@@ -235,8 +337,8 @@ Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry po
 
 - **Platforms**: Windows x64 is the tested, packaged target. Linux builds and passes tests in CI but
   has no release package and its Wayland/X11 GUI run is not verified; macOS is unverified.
-- No HTTP/2 multiplexing (one TCP+TLS connection per segment, as IDM does), no proxy/auth/headers
-  UI, no browser-extension integration.
+- No HTTP/2 multiplexing (one TCP+TLS connection per segment, as IDM does), no proxy/auth UI, and
+  custom request headers are only settable through the local API (no headers editor in the UI yet).
 - Resume assumes the remote file did not change (`ETag`/`Last-Modified` are not sent as `If-Range`;
   a changed size triggers a clean restart).
 - No checksum verification in the app (the bench harness computes BLAKE3; the UI does not).

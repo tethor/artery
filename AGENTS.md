@@ -12,9 +12,10 @@ Artery is a native, multi-connection download manager (IDM-class) written 100% i
 
 ```
 artery/
-  model.blood        Shared contract: Status, Settings, DownloadView, SegmentView, Snapshot, Command
+  model.blood        Shared contract: Status, Settings, Header, DownloadView, SegmentView, Snapshot, Command
   engine.blood       Download engine: probe, segment planner, workers, retries, persistence, metrics
-  engine_tests.blood Pure unit tests for engine helpers (no network, no fs)
+  api.blood          Local loopback HTTP API (127.0.0.1:17890..17899, api.json token, /v1/health, /v1/add)
+  engine_tests.blood Pure unit tests for engine helpers and API validation (no network, no fs)
   ui_theme.blood     Design tokens (dark/light palettes), canvas icons, styled primitives, formatters
   ui_screen.blood    Pure UI state machine: UiState, Msg, draw, update, on_snapshot, take_commands
   ui_tests.blood     Headless interaction tests (ui.Scene + FakeShell)
@@ -26,6 +27,8 @@ artery/
 native/              C/ObjC FFI sources for the folder picker (picker_win.c, picker_mac.m, picker_linux.c)
   bench.blood        Engine CLI: benchmark + pause/resume/restart verification (prints BLAKE3)
   smoke.blood        Headless end-to-end: UI state machine -> Command.Add -> engine -> toasts
+browser-extension/   MV3 browser extension (background.js, options.html/js, README): handoff + interception
+tools/               Helper scripts: rakuten-drive.mjs (Node 18+, no deps) resolves transfer links to /v1/add
 package.blood        Blood package manifest (deps: ui, ui.app, http, http.tls)
 package.lock         Verified dependency lock (commit changes when deps change)
 ```
@@ -60,8 +63,8 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 11 pure tests, < 10 s
-blood test artery/ui_tests.blood            # 10 headless UI interaction tests, < 10 s
+blood test artery/engine_tests.blood        # 18 pure tests, < 10 s
+blood test artery/ui_tests.blood            # 11 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
 ```
@@ -135,7 +138,15 @@ alignment or overflow before claiming the UI is done.
 - **Keep the binary small** (currently ~3.4 MB): prefer std over new FFI.
 - **No unsafe**, no blocking I/O on the UI thread, no file/network access inside `ui_screen.blood`.
 - **Persistence is a public contract**: `state.json` must stay backward compatible — add fields with
-  defaults, never rename/remove existing ones.
+  defaults, never rename/remove existing ones. `Job.headers` (custom request headers) is persisted
+  and defaults to `[]` for older state files.
+- **The loopback API (`artery/api.blood`) is a public contract**: `GET /v1/health` and
+  `POST /v1/add` are consumed by `browser-extension/` and `tools/rakuten-drive.mjs`; `api.json`
+  (`{"port":<n>,"token":"<hex>"}`) sits next to `state.json`. Keep token + Origin allowlist +
+  body cap checks in the pure `validate_add`/`route` helpers and cover changes in `engine_tests.blood`.
+- **Custom headers**: `Command.Add` keeps its old shape (no headers); `Command.AddRequest` carries
+  `Vec<Header>`. `Range` and `Accept-Encoding: identity` are always applied after custom headers,
+  and `redirect_headers` strips `Cookie`/`Authorization` when a redirect changes host.
 - **UI changes**: update the affected preview in `ui_preview.blood`, re-render the PNGs referenced by
   the README (`preview*.png`), and keep both dark and light themes working.
 - **Engine changes**: keep `plan_segments` pure and tested; keep retries bounded; never hold the core

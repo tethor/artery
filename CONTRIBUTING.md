@@ -84,6 +84,7 @@ Results of the last full run are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 | --- | --- | --- |
 | Engine | `artery/engine.blood` | `If-Range` / ETag validation on resume, per-job speed history, configurable retry policy, HTTP/1.1 keep-alive reuse across segments, proxy support, checksum verification (BLAKE3) after completion |
 | Engine tests | `artery/engine_tests.blood` | pure tests for retry classification, range parsing edge cases (`Content-Range: bytes */N`, `416`), state migration |
+| Browser integration | `artery/api.blood`, `browser-extension/`, `tools/` | extension popup with a page link grabber, media/archive link collection, site-specific helpers built on the loopback API |
 | UI | `artery/ui_screen.blood`, `artery/ui_theme.blood` | column sorting, multi-select, per-row hover tooltips, keyboard navigation in the list, bulk pause/resume |
 | Persistence | `artery/engine.blood` (`PersistState`) | schema version field + migrations, crash-safe journaling, export/import of the queue |
 | Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** Linux builds + tests are green in CI — remaining: `tar.gz` release artifact and a real Wayland/X11 + Vulkan GUI run; macOS is unverified (Metal host build, release artifact, `open -R` check) |
