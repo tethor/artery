@@ -1574,3 +1574,79 @@ test "cli parses --history and --limit" {
     let dflt = artery.cli.parse_cli_args(["--history"])
     assert dflt.limit == 0u64
 }
+
+test "job_ready: queued jobs honor start_at_ms" {
+    let j = mk_job(1u64, "https://example.com/a.bin", "/dl", .Queued)
+    assert artery.engine.job_ready(j.clone(), 1000u64)
+    let mut_sched = mk_job(2u64, "https://example.com/b.bin", "/dl", .Queued)
+    mut_sched.start_at_ms = 5000u64
+    assert !artery.engine.job_ready(mut_sched.clone(), 1000u64)
+    assert !artery.engine.job_ready(mut_sched.clone(), 4999u64)
+    assert artery.engine.job_ready(mut_sched.clone(), 5000u64)
+    assert artery.engine.job_ready(mut_sched.clone(), 6000u64)
+    let running = mk_job(3u64, "https://example.com/c.bin", "/dl", .Downloading)
+    assert !artery.engine.job_ready(running, 1000u64)
+    let paused = mk_job(4u64, "https://example.com/d.bin", "/dl", .Paused)
+    assert !artery.engine.job_ready(paused, 1000u64)
+}
+
+test "resolve_start and add payload start_at_ms/start_in" {
+    let p = artery.api.AddPayload { url: "https://example.com/a.bin", start_in: 30u64 }
+    let r = artery.api.resolve_start(p.clone(), 1000u64)
+    assert r.start_at_ms == 31000u64
+    // Explicit start_at_ms wins over start_in.
+    let p2 = artery.api.AddPayload { url: "https://example.com/a.bin", start_at_ms: 9000u64, start_in: 30u64 }
+    let r2 = artery.api.resolve_start(p2, 1000u64)
+    assert r2.start_at_ms == 9000u64
+    // Neither set stays unscheduled.
+    let p3 = artery.api.AddPayload { url: "https://example.com/a.bin" }
+    let r3 = artery.api.resolve_start(p3, 1000u64)
+    assert r3.start_at_ms == 0u64
+    let auth: Vec<artery.api.AddHeader> = []
+    auth.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    auth.push(artery.api.AddHeader { name: "Content-Type", value: "application/json" })
+    match artery.api.route("POST", "/v1/add", "", auth.clone(), "{\"url\":\"https://example.com/a.bin\",\"start_at_ms\":123456789}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Add(p) => {
+            assert p.start_at_ms == 123456789u64
+            match artery.api.build_command(artery.api.resolve_start(p, 1000u64)) {
+                .AddChecked { start_at_ms, .. } => assert start_at_ms == 123456789u64,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/add", "", auth.clone(), "{\"url\":\"https://example.com/a.bin\",\"start_in\":999999999}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => {
+            assert r.status == 400u16
+            assert std.text.contains(r.body, "start_in is too large")
+        },
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/schedule", "", auth.clone(), "{\"id\":5,\"at_ms\":7777}", "tok", 17890u64, false, 0u64, 0u64) {
+        .SetStartAt { id, at_ms } => {
+            assert id == 5u64
+            assert at_ms == 7777u64
+        },
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/schedule", "", auth.clone(), "{\"id\":0,\"at_ms\":7777}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 400u16,
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/schedule", "", auth, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 405u16,
+        _ => assert false,
+    }
+}
+
+test "cli parses --start-at epoch ms and +Nm" {
+    let c1 = artery.cli.parse_cli_args(["--add", "https://example.com/a.bin", "--start-at", "1700000000000"])
+    assert c1.start_at_ms == 1700000000000u64
+    assert c1.start_in_min == 0u64
+    let c2 = artery.cli.parse_cli_args(["--add", "https://example.com/a.bin", "--start-at", "+15m"])
+    assert c2.start_in_min == 15u64
+    assert c2.start_at_ms == 0u64
+    let c3 = artery.cli.parse_cli_args(["--add", "https://example.com/a.bin", "--start-at", "bogus"])
+    assert c3.start_at_ms == 0u64 && c3.start_in_min == 0u64
+    assert std.text.contains(artery.cli.usage_text(), "--start-at")
+}

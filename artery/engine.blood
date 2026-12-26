@@ -409,6 +409,13 @@ pub fn slots_free(running: u64, max_concurrent: u64) -> u64 {
 
 /// Picks the next queued job ids to start, in FIFO order (the order of `queued_ids`), that fit
 /// in the free concurrency slots.
+/// True when a queued job may start at `now_ms`: it is `Queued` and its scheduled start time
+/// (`start_at_ms`, epoch ms; `0` = no schedule) has been reached.
+pub fn job_ready(job: Job, now_ms: u64) -> bool {
+    if job.status != .Queued { return false }
+    job.start_at_ms == 0u64 || job.start_at_ms <= now_ms
+}
+
 pub fn next_to_start(queued_ids: Vec<u64>, running: u64, max_concurrent: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let free = slots_free(running, max_concurrent)
@@ -1139,6 +1146,8 @@ pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.
     pub source: artery.model.Source = artery.model.Source.Direct,
     /// How many times an expiring Rakuten signed URL was re-resolved (bounded to 2).
     pub re_resolves: u64 = 0,
+    /// Scheduled start time (epoch ms; `0` = start as soon as a slot is free).
+    pub start_at_ms: u64 = 0,
 }
 
 @derive(std.Json) pub struct PersistState {
@@ -2404,6 +2413,7 @@ fn build_snapshot(c: Core) -> artery.model.Snapshot {
             header_names: hnames,
             checksum: j.checksum_actual.clone(),
             speed_limit_kbps: j.speed_limit_kbps,
+            start_at_ms: j.start_at_ms,
         })
         match j.status {
             .Downloading | .Connecting => active += 1,
@@ -2509,7 +2519,7 @@ pub fn save_state(core: std.sync.Shared<std.sync.Mutex<Core>>, state_path: str) 
 
 /// Shared by `Command.AddRequest` and `Command.AddChecked`: sanitizes headers/name, skips
 /// duplicates and appends a queued job with the optional checksum expectation and speed limit.
-fn enqueue_job(core: std.sync.Shared<std.sync.Mutex<Core>>, url: str, dir: str, connections: u64, file_name: str, headers: Vec<artery.model.Header>, sha256: str, speed_limit_kbps: u64)
+fn enqueue_job(core: std.sync.Shared<std.sync.Mutex<Core>>, url: str, dir: str, connections: u64, file_name: str, headers: Vec<artery.model.Header>, sha256: str, speed_limit_kbps: u64, start_at_ms: u64)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, http.Tls, std.sys.Net, http.HostLookup, std.tasks.Tasks } {
     let u = std.text.trim(url)
     if !(u.starts_with("http://") || u.starts_with("https://")) { return }
@@ -2557,6 +2567,7 @@ fn enqueue_job(core: std.sync.Shared<std.sync.Mutex<Core>>, url: str, dir: str, 
             headers: clean.clone(),
             speed_limit_kbps: lim,
             checksum_expected: sha256.clone(),
+            start_at_ms,
         })
         new_id = id
         c.dirty = true
@@ -2617,12 +2628,29 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
             }
         },
         .AddRequest { url, dir, connections, file_name, headers } => {
-            enqueue_job(core, url, dir, connections, file_name, headers, "".clone(), 0u64)
+            enqueue_job(core, url, dir, connections, file_name, headers, "".clone(), 0u64, 0u64)
         },
-        .AddChecked { url, dir, connections, file_name, headers, sha256, speed_limit_kbps } => {
+        .AddChecked { url, dir, connections, file_name, headers, sha256, speed_limit_kbps, start_at_ms } => {
             let sh = std.text.trim(sha256).clone()
             if sh.len() > 0u64 && !valid_sha256_hex(sh.clone()) { return }
-            enqueue_job(core, url, dir, connections, file_name, headers, sh, speed_limit_kbps)
+            enqueue_job(core, url, dir, connections, file_name, headers, sh, speed_limit_kbps, start_at_ms)
+        },
+        .SetStartAt { id, at_ms } => {
+            let found = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool {
+                match find_job_idx(c, id) {
+                    .Some(ji) => {
+                        if c.jobs[ji].status != .Queued { return false }
+                        c.jobs[ji].start_at_ms = at_ms
+                        c.dirty = true
+                        c.version += 1
+                        true
+                    },
+                    .None => false,
+                }
+            })
+            if found {
+                artery.log.write_event(core_log_path(core), "info", "engine", "job scheduled", "{\"id\":${id},\"start_at_ms\":${at_ms}}")
+            }
         },
         .SetSpeedLimit { id, kbps } => {
             let lim = if kbps > 1_000_000u64 { 1_000_000u64 } else { kbps }
@@ -2892,8 +2920,9 @@ pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command
             let running_now = running.len()
             let to_start: Vec<u64> = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<u64> {
                 let queued: Vec<u64> = []
+                let nowm = now_ms()
                 for j in c.jobs {
-                    if j.status == .Queued { queued.push(j.id) }
+                    if job_ready(j, nowm) { queued.push(j.id) }
                 }
                 next_to_start(queued, running_now, c.settings.max_concurrent)
             })
