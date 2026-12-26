@@ -146,6 +146,10 @@ pub enum Command {
     AddChecked { url: str, dir: str, connections: u64, file_name: str, headers: Vec<Header>, sha256: str, speed_limit_kbps: u64, start_at_ms: u64 = 0 }
     /// Change the per-task speed limit of an existing job (KiB/s, 0 = unlimited).
     SetSpeedLimit { id: u64, kbps: u64 }
+    /// Raise (`priority > 0`: move to the front of the queue) or reset (move to the back) a job.
+    SetPriority { id: u64, priority: u64 }
+    /// Move a queued job one position earlier (`up`) or later in the queue.
+    MoveJob { id: u64, up: bool }
     /// Schedule (or unschedule, `at_ms = 0`) a queued job: it will not start before `at_ms` (epoch ms).
     SetStartAt { id: u64, at_ms: u64 }
     /// Fetch the file catalog for a Rakuten Drive transfer link into `Snapshot.link_catalog`.

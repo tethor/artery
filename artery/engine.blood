@@ -557,6 +557,66 @@ pub fn job_ready(job: Job, now_ms: u64) -> bool {
     job.start_at_ms == 0u64 || job.start_at_ms <= now_ms
 }
 
+/// Next free queue number: one past the highest `order` among `jobs` (1 when empty).
+pub fn next_order(jobs: Vec<Job>) -> u64 {
+    let m: u64 = 0
+    for j in jobs {
+        if j.order > m { m = j.order }
+    }
+    m + 1
+}
+
+/// Ids of the `Queued` jobs sorted by `order` ascending, ties broken by `id` (stable insertion
+/// sort; queues are small).
+pub fn queued_order(jobs: Vec<Job>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let orders: Vec<u64> = []
+    for j in jobs {
+        if j.status != .Queued { continue }
+        let pos = out.len()
+        let i: u64 = 0
+        while i < out.len() {
+            if j.order < orders[i] || (j.order == orders[i] && j.id < out[i]) {
+                pos = i
+                break
+            }
+            i += 1
+        }
+        out.push(j.id)
+        orders.push(j.order)
+        let k = out.len() - 1u64
+        while k > pos {
+            out[k] = out[k - 1u64]
+            orders[k] = orders[k - 1u64]
+            k -= 1u64
+        }
+        out[pos] = j.id
+        orders[pos] = j.order
+    }
+    out
+}
+
+/// Returns `ids` with `id` moved to index `to` (clamped to `0..ids.len()`); a no-op when `id` is
+/// not present.
+pub fn move_id(ids: Vec<u64>, id: u64, to: u64) -> Vec<u64> {
+    let from: u64 = 0
+    let found = false
+    for i in 0..ids.len() {
+        if ids[i] == id { from = i; found = true; break }
+    }
+    if !found { return ids.clone() }
+    let rest: Vec<u64> = []
+    for i in 0..ids.len() {
+        if i != from { rest.push(ids[i]) }
+    }
+    let dst = if to > rest.len() { rest.len() } else { to }
+    let out: Vec<u64> = []
+    for i in 0..rest.len() + 1u64 {
+        if i == dst { out.push(id) } else if i < dst { out.push(rest[i]) } else { out.push(rest[i - 1u64]) }
+    }
+    out
+}
+
 pub fn next_to_start(queued_ids: Vec<u64>, running: u64, max_concurrent: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let free = slots_free(running, max_concurrent)
@@ -758,6 +818,7 @@ pub fn add_resolved_jobs(jobs: Vec<Job>, next_id: u64, catalog: artery.rakuten.C
             headers: hs.clone(),
             source: artery.model.Source.Rakuten { key: catalog.key.clone(), transfer_id: catalog.transfer_id.clone(), user_id: catalog.user_id.clone(), server: catalog.server.clone(), path: f.path.clone(), size: f.size },
             re_resolves: 0,
+            order: id,
         })
         added += 1
     }
@@ -815,6 +876,7 @@ pub fn add_zip_job(jobs: Vec<Job>, next_id: u64, catalog: artery.rakuten.Catalog
                 headers: artery.rakuten.headers(),
                 source: artery.model.Source.RakutenZip { key: catalog.key.clone(), transfer_id: catalog.transfer_id.clone(), user_id: catalog.user_id.clone(), server: catalog.server.clone() },
                 re_resolves: 0,
+                order: id,
             })
             added += 1
         },
@@ -1347,6 +1409,9 @@ pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.
     pub re_resolves: u64 = 0,
     /// Scheduled start time (epoch ms; `0` = start as soon as a slot is free).
     pub start_at_ms: u64 = 0,
+    /// Queue position: ready `Queued` jobs start in ascending `order` (ties broken by `id`).
+    /// `SetPriority` and `MoveJob` rewrite these numbers; new jobs take `max(order) + 1`.
+    pub order: u64 = 0,
 }
 
 @derive(std.Json) pub struct PersistState {
@@ -3034,6 +3099,7 @@ fn enqueue_job(core: std.sync.Shared<std.sync.Mutex<Core>>, url: str, dir: str, 
             speed_limit_kbps: lim,
             checksum_expected: sha256.clone(),
             start_at_ms,
+            order: next_order(c.jobs.clone()),
         })
         new_id = id
         c.dirty = true
@@ -3084,6 +3150,7 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                     eta_s: 0,
                     cancel_gen: 0,
                     headers: [],
+                    order: next_order(c.jobs.clone()),
                 })
                 new_id = id
                 c.dirty = true
@@ -3135,6 +3202,54 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
             })
             if found {
                 artery.log.write_event(core_log_path(core), "info", "engine", "speed limit set", "{\"id\":${id},\"kbps\":${lim}}")
+            }
+        },
+        .SetPriority { id, priority } => {
+            let moved = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool {
+                let ids = queued_order(c.jobs.clone())
+                let to = if priority > 0u64 { 0u64 } else { if ids.len() > 0u64 { ids.len() - 1u64 } else { 0u64 } }
+                let new_ids = move_id(ids, id, to)
+                if new_ids.len() == 0u64 { return false }
+                let found = false
+                for i in 0..new_ids.len() {
+                    match find_job_idx(c, new_ids[i]) {
+                        .Some(ji) => {
+                            c.jobs[ji].order = i + 1u64
+                            if new_ids[i] == id { found = true }
+                        },
+                        .None => (),
+                    }
+                }
+                if found { c.dirty = true; c.version += 1 }
+                found
+            })
+            if moved {
+                artery.log.write_event(core_log_path(core), "info", "engine", "priority set", "{\"id\":${id},\"priority\":${priority}}")
+            }
+        },
+        .MoveJob { id, up } => {
+            let moved = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool {
+                let ids = queued_order(c.jobs.clone())
+                let pos: u64 = 0
+                let found = false
+                for i in 0..ids.len() {
+                    if ids[i] == id { pos = i; found = true; break }
+                }
+                if !found { return false }
+                let to = if up { if pos > 0u64 { pos - 1u64 } else { 0u64 } } else { if pos + 1u64 < ids.len() { pos + 1u64 } else { ids.len() - 1u64 } }
+                let new_ids = move_id(ids, id, to)
+                for i in 0..new_ids.len() {
+                    match find_job_idx(c, new_ids[i]) {
+                        .Some(ji) => c.jobs[ji].order = i + 1u64,
+                        .None => (),
+                    }
+                }
+                c.dirty = true
+                c.version += 1
+                true
+            })
+            if moved {
+                artery.log.write_event(core_log_path(core), "info", "engine", "job moved", "{\"id\":${id},\"up\":${up}}")
             }
         },
         .ResolveLink { url } => {
@@ -3433,12 +3548,12 @@ pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command
             }
             let running_now = running.len()
             let to_start: Vec<u64> = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<u64> {
-                let queued: Vec<u64> = []
+                let ready: Vec<Job> = []
                 let nowm = now_ms()
                 for j in c.jobs {
-                    if job_ready(j, nowm) { queued.push(j.id) }
+                    if job_ready(j, nowm) { ready.push(j.clone()) }
                 }
-                next_to_start(queued, running_now, c.settings.max_concurrent)
+                next_to_start(queued_order(ready), running_now, c.settings.max_concurrent)
             })
             for id in to_start {
                 let gen = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
