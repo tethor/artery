@@ -94,11 +94,16 @@ Results of the last full run are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 | `blood_artery_clipboard_text` | Read the clipboard into a caller buffer (UTF-8 byte length) |
 | `blood_artery_shutdown_pc` | Power off (Windows enables `SE_SHUTDOWN_NAME` first) |
 | `blood_artery_register_protocol` | Register the `artery://` protocol handler |
+| `blood_artery_hash_file` | Stream a file through SHA-256/SHA-512/SHA-1/MD5 in 64 KiB chunks (`native/hash.c`) |
+| `blood_artery_free_space` | Free bytes available on the volume containing a path (`u64`, 0 on error) |
 
 ABI conventions: strings are passed as UTF-8 `(const uint8_t* ptr, size_t len)` (Blood coerces
 `str` to `[u8]` for the extern service); booleans return `i32` (`0`/`1`); `clipboard_text` writes
 UTF-8 into the caller's buffer and returns the byte length (`0` empty, `<0` error). The Blood wrapper
 copies that buffer into an owned `str`, so no native pointer is returned or freed across the ABI.
+`hash_file(algo: i32, path, out, out_cap) -> i32` uses the same buffer pattern: algo `0..3` =
+SHA-256/SHA-512/SHA-1/MD5, `out_cap >= 129`, lowercase hex + NUL, returns hex length or `< 0`.
+`free_space(path) -> u64` returns free bytes (0 when no ancestor resolves).
 
 Behaviour is best effort: Linux shells out to `xdg-open`, `xclip`/`xsel`/`wl-paste`, `systemctl
 poweroff`/`shutdown`, and `xdg-mime`; macOS uses `NSWorkspace`/`NSPasteboard` and `osascript`, and

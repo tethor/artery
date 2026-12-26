@@ -29,3 +29,14 @@ test "protocol_arg rejects invalid arguments" {
     assert artery.sys.protocol_arg("artery://ftp://example.com/x") == ""
     assert artery.sys.protocol_arg("artery://http://") == ""
 }
+
+test "hash algo ids and hex lengths match the native ABI" {
+    assert artery.sys.hash_algo_id(artery.sys.HashAlgo.Sha256) == 0
+    assert artery.sys.hash_algo_id(artery.sys.HashAlgo.Sha512) == 1
+    assert artery.sys.hash_algo_id(artery.sys.HashAlgo.Sha1) == 2
+    assert artery.sys.hash_algo_id(artery.sys.HashAlgo.Md5) == 3
+    assert artery.sys.hash_hex_len(artery.sys.HashAlgo.Sha256) == 64u64
+    assert artery.sys.hash_hex_len(artery.sys.HashAlgo.Sha512) == 128u64
+    assert artery.sys.hash_hex_len(artery.sys.HashAlgo.Sha1) == 40u64
+    assert artery.sys.hash_hex_len(artery.sys.HashAlgo.Md5) == 32u64
+}

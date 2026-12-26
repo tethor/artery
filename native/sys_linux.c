@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 
 static char* dup_utf8(const uint8_t* s, size_t len) {
@@ -239,4 +240,34 @@ int32_t blood_artery_register_protocol(const uint8_t* exe_path, size_t exe_len) 
     if (!ok) return 0;
     (void)system("xdg-mime default artery.desktop x-scheme-handler/artery >/dev/null 2>&1");
     return 1;
+}
+
+// Returns free bytes available to the current user on the volume containing `path`.
+// Walks up to the nearest existing ancestor; returns 0 when nothing resolves.
+uint64_t blood_artery_free_space(const uint8_t* path, size_t path_len) {
+    char* p = dup_utf8(path, path_len);
+    if (!p || !p[0]) {
+        free(p);
+        return 0;
+    }
+    size_t n = strlen(p);
+    while (n > 1 && p[n - 1] == '/') p[--n] = '\0';
+    uint64_t result = 0;
+    for (;;) {
+        struct statvfs st;
+        if (statvfs(p, &st) == 0) {
+            result = (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
+            break;
+        }
+        if (strcmp(p, "/") == 0) break;
+        char* slash = strrchr(p, '/');
+        if (!slash) break;
+        if (slash == p) {
+            p[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+    }
+    free(p);
+    return result;
 }

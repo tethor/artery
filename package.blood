@@ -18,18 +18,18 @@ Package {
         symbols: ["blood_artery_*"]
         common: Link { include_dirs: ["native"] }
         windows: Link {
-            c_sources: ["native/picker_win.c", "native/sys_win.c"]
+            c_sources: ["native/picker_win.c", "native/sys_win.c", "native/hash.c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
             libs: ["shell32", "ole32", "user32", "advapi32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
         macos: Link {
-            c_sources: ["native/picker_mac.m", "native/sys_mac.m"]
+            c_sources: ["native/picker_mac.m", "native/sys_mac.m", "native/hash.c"]
             c_flags: ["-std=c23", "-fobjc-arc"]
             frameworks: ["AppKit", "Foundation"]
         }
         linux: Link {
-            c_sources: ["native/picker_linux.c", "native/sys_linux.c"]
+            c_sources: ["native/picker_linux.c", "native/sys_linux.c", "native/hash.c"]
             c_flags: ["-std=c11"]
         }
     } }

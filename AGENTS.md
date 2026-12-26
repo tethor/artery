@@ -28,12 +28,15 @@ artery/
   picker.blood       Native folder chooser wrapper (Windows SHBrowseForFolderW, macOS NSOpenPanel,
                      Linux zenity/kdialog) behind the `artery.picker.PickerSys` extern service
   sys.blood          Native desktop integration wrapper (open/reveal file, open URL, clipboard,
-                     shutdown, artery:// protocol registration) behind `artery.sys.SysNative`
-  sys_tests.blood    Pure unit tests for the `first_url` / `protocol_arg` helpers
-  sys_smoke.blood    Smoke check for clipboard FFI + URL helpers (`artery.sys_smoke.main`)
+                     shutdown, artery:// protocol registration, file hashing, free disk space)
+                     behind `artery.sys.SysNative`
+  sys_tests.blood    Pure unit tests for `first_url` / `protocol_arg` and hash algo ids/lengths
+  sys_smoke.blood    Smoke check for clipboard FFI, file hashing (test vectors), free space and
+                     URL helpers (`artery.sys_smoke.main`)
   main.blood         Entry point: boots engine on a worker task, then runs the UI
-native/              C/ObjC FFI sources: folder picker (picker_win.c, picker_mac.m, picker_linux.c)
-                     and desktop integration (sys_win.c, sys_mac.m, sys_linux.c)
+native/              C/ObjC FFI sources: folder picker (picker_win.c, picker_mac.m, picker_linux.c),
+                     desktop integration (sys_win.c, sys_mac.m, sys_linux.c) and portable
+                     streaming hashing (hash.c: SHA-256/512, SHA-1, MD5, 64 KiB chunks)
 assets/              App icon: icon.svg (source), icon.png (512), icon-256.png (256), icon.ico (256 PNG)
   bench.blood        Engine CLI: benchmark + pause/resume/restart verification (prints BLAKE3)
   smoke.blood        Headless end-to-end: UI state machine -> Command.Add -> engine -> toasts
@@ -49,7 +52,9 @@ The root `package.blood` declares the `blood_artery_*` FFI symbols and per-platf
 `artery.ui_screen.apply_browse(mut state, picked)`. Desktop integration (`artery/sys.blood`) uses the
 same ABI conventions: strings cross as UTF-8 (`const uint8_t*` + length), booleans return `i32` 0/1,
 and `blood_artery_clipboard_text` writes into a caller buffer and returns its byte length (0 empty,
-<0 error); the Blood wrapper copies it into an owned `str`.
+<0 error); the Blood wrapper copies it into an owned `str`. `blood_artery_hash_file` uses the same
+pattern (lowercase hex + NUL, returns hex length, `out_cap >= 129`); `blood_artery_free_space`
+returns `u64` free bytes (0 on error).
 
 `main.blood` provides `artery.sys.SysNative` alongside `PickerSys`; `ui.blood` performs all native
 effects (reveal/open, clipboard read for Paste and clipboard watch, protocol registration, shutdown)
