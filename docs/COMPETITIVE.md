@@ -2,7 +2,7 @@
 
 _As of 2026-12-25. Inspected releases: Rayburst v4.1.4, AB Download Manager v1.12.0, Gopeed v2.0.0. Sources are the repositories, READMEs, docs, release notes and issue trackers linked below; no code was copied._
 
-The three projects are mature, full-suite download managers. Rayburst is the closest to Artery's "IDM-class + native desktop" positioning; AB Download Manager is the strongest task/queue organizer; Gopeed is the broadest protocol and automation platform. None is lightweight in Artery's sense (single 3.4 MB native binary, no runtime).
+The three projects are mature, full-suite download managers. Rayburst is the closest to Artery's "IDM-class + native desktop" positioning; AB Download Manager is the strongest task/queue organizer; Gopeed is the broadest protocol and automation platform. None is lightweight in Artery's sense (single ~4 MB native binary, no runtime).
 
 ## At a glance
 
@@ -67,21 +67,21 @@ The three projects are mature, full-suite download managers. Rayburst is the clo
 
 ## 4. What Artery should take (and not take)
 
-**Copy the behavior, not the code.** Rayburst's handoff protocol and expected-length verification; AB's queue/scheduler model, per-host rules, checksum UI and disk-full handling; Gopeed's batch/resolve API, checksum verification, mirrors, task groups and CLI JSON are the best ideas. Do **not** copy GPL code (Gopeed, aria2-next) or the unlicensed Gopeed extension; AB is Apache-2.0 but Artery is Blood, so reimplement patterns. Do **not** import WebView/Electron/JVM runtimes, BT/ED2K stacks, a JS/WASM extension runtime, MCP/AI, or `rpc-listen-all`-style network exposure into the 3.4 MB core.
+**Copy the behavior, not the code.** Rayburst's handoff protocol and expected-length verification; AB's queue/scheduler model, per-host rules, checksum UI and disk-full handling; Gopeed's batch/resolve API, checksum verification, mirrors, task groups and CLI JSON are the best ideas. Do **not** copy GPL code (Gopeed, aria2-next) or the unlicensed Gopeed extension; AB is Apache-2.0 but Artery is Blood, so reimplement patterns. Do **not** import WebView/Electron/JVM runtimes, BT/ED2K stacks, a JS/WASM extension runtime, MCP/AI, or `rpc-listen-all`-style network exposure into the ~4 MB core.
 
 ## 5. Artery gap analysis
 
-Artery already wins on footprint, startup and simplicity: one 3.4 MB Blood binary, no runtime/GC, native retained UI, token + extension-origin loopback API, HTML-landing rejection, safe filenames, duplicate detection, resume and in-flight HLS/aria2-RPC/Rakuten work. The gaps below are therefore about depth, not basic capability.
+Artery already wins on footprint, startup and simplicity: one ~4 MB Blood binary, no runtime/GC, native retained UI, token + extension-origin loopback API, HTML-landing rejection, safe filenames, duplicate detection, resume and in-flight HLS/aria2-RPC/Rakuten work. The gaps below are therefore about depth, not basic capability.
 
-- **Engine correctness:** fixed segment plan at start (no adaptive split/merge or endgame duplication), retry backoff without `Retry-After`, no ETag/Last-Modified resume validation, no disk-space preflight, no checksum verification, no proxy, no mirrors.
-- **Task model:** per-job connections exist only at add time; no per-task speed limit, scheduler, categories/rules, history/archive, multi-URL import, or post-download action.
-- **Desktop/platform:** no tray/background mode or OS notifications; English only; dark/light only; no installer, code signing or auto-update; Windows-only releases while Linux/macOS CI exists.
-- **Browser:** pairing currently requires copying `api.json`; no native-messaging auto-launch; no per-site allow/skip rules or Alt-click bypass; sniffer v3 and media capture are in flight; Rakuten helper is site-specific.
+- **Engine correctness (v0.2.0 update):** adaptive work-stealing chunks + endgame, `Retry-After`/terminal HTTP policy, `ETag`/`Last-Modified` + `If-Range` resume validation, disk-space preflight, SHA-256 verification and per-task limits are now shipped. Remaining: proxy, mirrors/multi-source, keep-alive reuse, configurable retry policy, DASH/FTP/Metalink.
+- **Task model (v0.2.0 update):** scheduler, history archive, categories rules, multi-URL paste, per-task speed limit and post-download reveal are shipped. Remaining: categories editor, queue priorities/reordering, queue import/export, tray/background mode and native OS notifications.
+- **Desktop/platform:** no tray/background mode or OS notifications; English only; dark/light only; no installer, code signing or auto-update; Windows-only releases while Linux/macOS CI is gated behind `ARTERY_CROSS_PLATFORM`.
+- **Browser (v0.2.0 update):** automatic pairing, native-messaging auto-launch, interception hook and sniffer v3 are shipped. Remaining: per-site allow/skip rules, Alt-click bypass, broader media capture; the in-app transfer picker/helpers are optional site adapters.
 - **What not to chase:** BT/ED2K, embedded JS/WASM extension runtime, bundled FFmpeg, WebView/JVM shells, MCP/AI and QR sharing would erase Artery's footprint advantage and multiply maintenance/security cost.
 
 ## 6. Prioritized roadmap for Artery
 
-Impact/effort are for Artery's current Blood engine; S ≈ 1–2 days, M ≈ 3–5, L ≈ 1–2+ weeks.
+Impact/effort are for Artery's current Blood engine; S ≈ 1–2 days, M ≈ 3–5, L ≈ 1–2+ weeks. **Status after v0.2.0:** most P0 items and several P1 items (per-task limit, scheduler, history, checksum, categories rules, auto-pairing, native host) are shipped; the list below is the remaining backlog, kept for prioritization.
 
 ### P0 — correctness and speed of the existing HTTP engine
 

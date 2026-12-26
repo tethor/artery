@@ -47,6 +47,9 @@ browser-extension/   MV3 browser extension (background.js, hook.js, content.js, 
 tools/               Helper scripts (Node, no deps): rakuten-drive.mjs resolves Rakuten transfer links to /v1/add;
                      blood-resolve.mjs drives Blood Browser (CDP) to resolve JS/SPA landing pages into direct
                      file URLs for /v1/add (tests: blood-resolve.test.mjs, `node --test`)
+docs/                Reference docs: API.md (loopback API, pairing, JSON-RPC), CLI.md (all flags),
+                     BROWSER.md (extension, site adapters, Blood Browser helper), HLS.md,
+                     ENGINE.md (engine/UI architecture), BENCHMARKS.md, COMPETITIVE.md
 package.blood        Blood package manifest (deps: ui, ui.app, http, http.tls)
 package.lock         Verified dependency lock (commit changes when deps change)
 ```
