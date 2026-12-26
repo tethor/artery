@@ -6,7 +6,7 @@ namespace artery.ui_screen
 pub enum ViewFilter { All, Active, Completed, Failed }
 
 @derive(Eq, Show, Copy)
-pub enum DialogKind { None, NewDownload, Settings, ConfirmRemove }
+pub enum DialogKind { None, NewDownload, Settings, ConfirmRemove, LinkPicker }
 
 /// Which dialog folder field an in-flight native folder picker will fill.
 @derive(Eq, Show, Copy)
@@ -49,6 +49,13 @@ pub enum Msg {
     ToggleAdvanced
     NewConns(u64)
     SubmitNew
+    PickerSearch(ui.FieldChange)
+    PickerToggle(u64)
+    PickerSelectAll
+    PickerSelectNone
+    PickerAdd
+    PickerRetry
+    PickerCancel
     SetMax(u64)
     SetSpeed(u64)
     SetConns(u64)
@@ -69,6 +76,8 @@ pub enum Msg {
     Retry(u64)
     RetryFailed
     ClearCompleted
+    PauseAll
+    ResumeAll
     Reveal(u64)
     RevealFolder
     OpenFile(u64)
@@ -96,6 +105,12 @@ pub struct UiState {
     pub sel: Option<u64>
     pub dialog: DialogKind
     pub confirm_remove_id: u64
+    pub resolving: bool
+    pub resolving_url: str
+    pub picker_url: str
+    pub picker_error: str
+    pub picker_search: ui.TextField
+    pub picker_checked: Vec<bool>
     pub new_url: ui.TextField
     pub new_name: ui.TextField
     pub new_dir: ui.TextField
@@ -130,6 +145,8 @@ pub struct UiState {
 
 pub const APP_VERSION: str = "0.1.0"
 pub const TOAST_TTL_MS: u64 = 6000u64
+pub const MAX_URL_LIST: u64 = 100u64
+pub const PICKER_MAX_ROWS: u64 = 200u64
 pub const CONCURRENT_OPTS: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 6u64, 8u64]
 const SPEED_OPTS: [u64; 4] = [0u64, 1024u64, 5120u64, 10240u64]
 const CONN_OPTS: [u64; 4] = [1u64, 4u64, 8u64, 16u64]
@@ -368,6 +385,54 @@ pub fn id_retry_failed() -> ui.Id {
     ui.key("app").child("shell").child("body").child("main").child("content").child("list_card").child("list_head").child("retry_failed")
 }
 
+pub fn id_pause_all() -> ui.Id {
+    ui.key("app").child("shell").child("body").child("main").child("content").child("list_card").child("list_head").child("pause_all")
+}
+
+pub fn id_resume_all() -> ui.Id {
+    ui.key("app").child("shell").child("body").child("main").child("content").child("list_card").child("list_head").child("resume_all")
+}
+
+fn dlg_picker_root() -> ui.Id {
+    ui.key("app").child("dlg_picker")
+}
+
+pub fn id_picker_search() -> ui.Id {
+    dlg_picker_root().child("center").child("panel").child("f_search").child("q")
+}
+
+pub fn id_picker_select_all() -> ui.Id {
+    dlg_picker_root().child("center").child("panel").child("pbar").child("select_all")
+}
+
+pub fn id_picker_select_none() -> ui.Id {
+    dlg_picker_root().child("center").child("panel").child("pbar").child("select_none")
+}
+
+pub fn id_picker_row(ix: u64) -> ui.Id {
+    dlg_picker_root().child("center").child("panel").child("plist").child("f_${ix}")
+}
+
+pub fn id_picker_add() -> ui.Id {
+    dlg_picker_root().child("center").child("panel").child("foot").child("add")
+}
+
+pub fn id_picker_cancel() -> ui.Id {
+    dlg_picker_root().child("center").child("panel").child("foot").child("cancel")
+}
+
+pub fn id_picker_retry() -> ui.Id {
+    dlg_picker_root().child("center").child("panel").child("foot").child("retry")
+}
+
+pub fn id_picker_close() -> ui.Id {
+    dlg_picker_root().child("center").child("panel").child("foot").child("close")
+}
+
+pub fn id_detail_error() -> ui.Id {
+    id_detail().child("actions").child("errbox").child("msg")
+}
+
 // ---------------------------------------------------------------------------
 // Text helpers
 // ---------------------------------------------------------------------------
@@ -399,15 +464,176 @@ fn lower_ascii(s: str) -> str {
     out
 }
 
+/// Splits pasted text into unique http(s) URLs (whitespace separated, order preserved, max 100).
+pub fn parse_url_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < text.len && out.len() < MAX_URL_LIST {
+        while i < text.len && is_space_byte(bytes[i]) { i += 1u64 }
+        let start = i
+        while i < text.len && !is_space_byte(bytes[i]) { i += 1u64 }
+        if i > start {
+            let tok = text[start..i]
+            let ok = if tok.starts_with("https://") { tok.len > 8u64 } else if tok.starts_with("http://") { tok.len > 7u64 } else { false }
+            if ok {
+                let dup = false
+                for j in 0..out.len() {
+                    if out[j] == tok {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup { out.push(tok.clone()) }
+            }
+        }
+    }
+    out
+}
+
 fn url_valid(raw: str) -> bool {
-    let t = trim(raw)
-    let ok = if t.starts_with("https://") { t.len > 8u64 } else if t.starts_with("http://") { t.len > 7u64 } else { false }
-    if !ok { return false }
-    !std.text.contains(t, " ")
+    parse_url_list(raw).len() > 0u64
 }
 
 fn url_invalid(raw: str) -> bool {
-    raw.len > 0u64 && !url_valid(raw)
+    raw.len > 0u64 && parse_url_list(raw).len() == 0u64
+}
+
+/// True when `url` is a Rakuten Drive transfer link (`/transfer/download/<KEY>`, `/dl/<KEY>`).
+pub fn is_rakuten_transfer_url(url: str) -> bool {
+    artery.rakuten.parse_transfer_url(url).len() > 0u64
+}
+
+/// Indices of catalog files whose path matches `query` (case-insensitive; empty query keeps all).
+pub fn filter_catalog(files: Vec<artery.rakuten.CatalogFile>, query: str) -> Vec<u64> {
+    let q = lower_ascii(trim(query))
+    let out: Vec<u64> = []
+    for i in 0..files.len() {
+        if q.len == 0u64 || std.text.contains(lower_ascii(files[i].path), q) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Indices of catalog files whose checkbox is set (0-based, in catalog order).
+pub fn selected_indices(files: Vec<artery.rakuten.CatalogFile>, checked: Vec<bool>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..files.len() {
+        if i < checked.len() && checked[i] { out.push(i) }
+    }
+    out
+}
+
+/// `(selected file count, selected total bytes)` for the current checkbox vector.
+pub fn catalog_selection_totals(files: Vec<artery.rakuten.CatalogFile>, checked: Vec<bool>) -> (u64, u64) {
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..files.len() {
+        if i < checked.len() && checked[i] {
+            count += 1u64
+            bytes += files[i].size
+        }
+    }
+    (count, bytes)
+}
+
+/// Summary line for a resolved catalog: `N files · <size>`.
+pub fn catalog_summary(cat: artery.rakuten.Catalog) -> str {
+    let n = if cat.total_files > 0u64 { cat.total_files } else { cat.files.len() }
+    let size = if cat.total_size > 0u64 {
+        cat.total_size
+    } else {
+        let sum: u64 = 0
+        for i in 0..cat.files.len() { sum += cat.files[i].size }
+        sum
+    }
+    let label = if n == 1u64 { "1 file" } else { "${n} files" }
+    "${label} · ${artery.ui_theme.fmt_bytes(size)}"
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+/// UTC calendar date for a Unix timestamp in seconds (pure; used for the transfer expiry hint).
+fn fmt_unix_date(secs: u64) -> str {
+    let days = secs / 86_400u64
+    let z = days + 719_468u64
+    let era = z / 146_097u64
+    let doe = z - era * 146_097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y0 = yoe + era * 400u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let y = if m <= 2u64 { y0 + 1u64 } else { y0 }
+    "${y}-${pad2(m)}-${pad2(d)}"
+}
+
+/// Human expiry hint for a catalog (`Expires YYYY-MM-DD`), or "" when unknown.
+pub fn expiry_hint(expires_at: u64) -> str {
+    if expires_at == 0u64 { return "" }
+    "Expires ${fmt_unix_date(expires_at)}"
+}
+
+/// Jobs that "Pause all" targets: Queued, Connecting and Downloading.
+pub fn pause_all_ids(view: Vec<artery.model.DownloadView>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..view.len() {
+        let st = view[i].status
+        if st is .Queued || st is .Connecting || st is .Downloading { out.push(view[i].id) }
+    }
+    out
+}
+
+/// Jobs that "Resume all" targets: Paused, Failed and Cancelled (anything resumable/retryable
+/// that is not running or finished).
+pub fn resume_all_ids(view: Vec<artery.model.DownloadView>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..view.len() {
+        let st = view[i].status
+        if st is .Paused || st is .Failed || st is .Cancelled { out.push(view[i].id) }
+    }
+    out
+}
+
+/// Chip label for a non-direct job source ("" for Direct/empty).
+pub fn source_chip_label(kind: str) -> str {
+    if kind == "Rakuten" { return "Rakuten Drive".clone() }
+    if std.text.eq_ignore_ascii_case(kind, "hls") { return "HLS".clone() }
+    if kind == "Direct" || kind.len == 0u64 { return "" }
+    kind.clone()
+}
+
+/// `Custom headers: A, B` line for the detail inspector, or "" when there are none.
+pub fn headers_line(names: Vec<str>) -> str {
+    if names.len() == 0u64 { return "" }
+    let out = "Custom headers: "
+    for i in 0..names.len() {
+        if i > 0u64 { std.text.push(mut out, ", ") }
+        std.text.push(mut out, names[i])
+    }
+    out
+}
+
+/// Truncates `s` to `max_chars` Unicode scalars, appending "…" when shortened.
+pub fn clamp_text(s: str, max_chars: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < s.len {
+        let c = std.text.decode_char(s, at)
+        if count >= max_chars {
+            out.push("…")
+            return out
+        }
+        std.text.push_scalar(mut out, c.c)
+        at += c.len
+        count += 1u64
+    }
+    out
 }
 
 fn matches_query(d: artery.model.DownloadView, q: str) -> bool {
@@ -559,6 +785,12 @@ pub fn initial(move snap: artery.model.Snapshot) -> UiState {
         sel
         dialog: .None
         confirm_remove_id: 0u64
+        resolving: false
+        resolving_url: ""
+        picker_url: ""
+        picker_error: ""
+        picker_search: ui.TextField {}
+        picker_checked: []
         new_url: ui.TextField {}
         new_name: ui.TextField {}
         new_dir: ui.TextField {}
@@ -635,6 +867,22 @@ pub fn on_snapshot(mut s: UiState) {
         s.shutdown_request = true
     }
     s.prev_pending = next_pending
+    // A resolved Rakuten catalog (or its error) opens the in-app LinkPicker.
+    if s.resolving && s.snap.link_catalog_url == s.resolving_url {
+        s.resolving = false
+        s.picker_url = s.resolving_url.clone()
+        s.picker_error = ""
+        s.picker_search.set("")
+        s.picker_checked = []
+        if s.snap.link_catalog_error.len > 0u64 {
+            s.picker_error = s.snap.link_catalog_error.clone()
+        } else if s.snap.link_catalog is .Some(cat) {
+            let checked: Vec<bool> = []
+            for i in 0..cat.files.len() { checked.push(true) }
+            s.picker_checked = move checked
+        }
+        s.dialog = .LinkPicker
+    }
     // Selected download speed history (60-sample ring).
     if s.sel is .Some(id) {
         if s.hist_id != id {
@@ -750,20 +998,45 @@ fn headers_of(s: UiState) -> Vec<artery.model.Header> {
     hs
 }
 
-/// Pure submit helper: builds `Command.AddRequest` when any advanced header is set, otherwise
-/// `Command.Add`; returns `.None` for an invalid URL.
-pub fn build_add(s: UiState) -> Option<artery.model.Command> {
-    if !url_valid(s.new_url.value) { return .None }
-    let url = trim(s.new_url.value)
-    let name = trim(s.new_name.value)
+fn add_cmd_for(s: UiState, url: str, file_name: str) -> artery.model.Command {
     let dir = trim(s.new_dir.value)
     let final_dir = if dir.len > 0u64 { dir } else { s.snap.settings.dir.clone() }
     let conns = conn_from_index(s.new_conns)
     let hs = headers_of(s)
     if hs.len() > 0u64 {
-        return .Some(artery.model.Command.AddRequest { url, dir: final_dir, connections: conns, file_name: name, headers: hs })
+        return artery.model.Command.AddRequest { url: url.clone(), dir: final_dir, connections: conns, file_name: file_name.clone(), headers: hs }
     }
-    .Some(artery.model.Command.Add { url, dir: final_dir, connections: conns, file_name: name })
+    artery.model.Command.Add { url: url.clone(), dir: final_dir, connections: conns, file_name: file_name.clone() }
+}
+
+/// Pure submit helper for the URL field: one command per parsed URL (Add, or AddRequest when
+/// advanced headers are set). Empty when no valid http(s) URL is present.
+pub fn build_adds(s: UiState) -> Vec<artery.model.Command> {
+    let urls = parse_url_list(s.new_url.value)
+    let out: Vec<artery.model.Command> = []
+    let name = trim(s.new_name.value)
+    for i in 0..urls.len() {
+        let fname = if urls.len() == 1u64 { name.clone() } else { "" }
+        out.push(add_cmd_for(s, urls[i].clone(), fname))
+    }
+    out
+}
+
+/// Single-command submit helper (first parsed URL); kept for single-link callers and tests.
+pub fn build_add(s: UiState) -> Option<artery.model.Command> {
+    let cmds = build_adds(s)
+    if cmds.len() == 0u64 { return .None }
+    .Some(cmds[0u64].clone())
+}
+
+/// Cancels the LinkPicker: drops the cached catalog and closes the dialog.
+fn close_picker(mut s: UiState) {
+    s.pending.push(artery.model.Command.ClearCatalog)
+    s.dialog = .None
+    s.picker_url = ""
+    s.picker_error = ""
+    s.picker_search.set("")
+    s.picker_checked = []
 }
 
 fn schedule_clipboard_tick(mut s: UiState, mut cmds: ui.Cmds<Msg>) {
@@ -831,6 +1104,8 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .OpenNew => {
             if s.dialog != .None { return }
             s.dialog = .NewDownload
+            s.resolving = false
+            s.resolving_url = ""
             s.new_url.set("")
             s.new_name.set("")
             s.new_dir.set(s.snap.settings.dir.clone())
@@ -855,6 +1130,14 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.protocol_request = false
         }
         .CloseDialog => {
+            if s.dialog is .LinkPicker {
+                close_picker(mut s)
+                return
+            }
+            if s.resolving {
+                s.resolving = false
+                s.pending.push(artery.model.Command.ClearCatalog)
+            }
             s.dialog = .None
             s.browse_request = .None
             s.confirm_remove_id = 0u64
@@ -882,19 +1165,88 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleAdvanced => s.new_advanced = !s.new_advanced
         .NewConns(i) => s.new_conns = i
         .SubmitNew => {
-            let detail_src = if trim(s.new_name.value).len > 0u64 { trim(s.new_name.value) } else { trim(s.new_url.value) }
-            if build_add(s) is .Some(cmd) {
-                s.pending.push(cmd)
-                s.dialog = .None
-                s.browse_request = .None
-                s.new_advanced = false
-                s.new_ref.set("")
-                s.new_ua.set("")
-                s.new_cookie.set("")
+            let urls = parse_url_list(s.new_url.value)
+            if urls.len() == 0u64 { return }
+            // Single Rakuten Drive transfer link: resolve the catalog first and open the LinkPicker.
+            if urls.len() == 1u64 && is_rakuten_transfer_url(urls[0u64]) {
+                let u = urls[0u64].clone()
+                s.new_url.set(u.clone())
+                s.resolving = true
+                s.resolving_url = u.clone()
+                s.picker_error = ""
+                s.pending.push(artery.model.Command.ResolveLink { url: u })
+                return
+            }
+            let detail_src = if trim(s.new_name.value).len > 0u64 { trim(s.new_name.value) } else { urls[0u64].clone() }
+            let adds = build_adds(s)
+            let n = adds.len()
+            for i in 0..adds.len() { s.pending.push(adds[i].clone()) }
+            s.dialog = .None
+            s.browse_request = .None
+            s.new_advanced = false
+            s.new_ref.set("")
+            s.new_ua.set("")
+            s.new_cookie.set("")
+            if n == 1u64 {
                 add_toast(mut s, "Added to queue", detail_src, .Ok)
-                schedule_tick(mut s, mut cmds)
+            } else {
+                add_toast(mut s, "Added ${n} downloads", "Queued ${n} links", .Ok)
+            }
+            schedule_tick(mut s, mut cmds)
+        }
+        .PickerSearch(change) => {
+            let _ = s.picker_search.apply_change(change)
+        }
+        .PickerToggle(ix) => {
+            if ix < s.picker_checked.len() {
+                s.picker_checked[ix] = !s.picker_checked[ix]
             }
         }
+        .PickerSelectAll => {
+            let all: Vec<bool> = []
+            for i in 0..s.picker_checked.len() { all.push(true) }
+            s.picker_checked = move all
+        }
+        .PickerSelectNone => {
+            let none: Vec<bool> = []
+            for i in 0..s.picker_checked.len() { none.push(false) }
+            s.picker_checked = move none
+        }
+        .PickerAdd => {
+            if s.snap.link_catalog is .Some(cat) {
+                let files = cat.files.clone()
+                let idx = selected_indices(files.clone(), s.picker_checked.clone())
+                if idx.len() > 0u64 {
+                    let (n, bytes) = catalog_selection_totals(files.clone(), s.picker_checked.clone())
+                    s.pending.push(artery.model.Command.AddResolved {
+                        url: s.picker_url.clone()
+                        indices: idx
+                        dir: s.snap.settings.dir.clone()
+                        connections: s.snap.settings.connections
+                    })
+                    s.pending.push(artery.model.Command.ClearCatalog)
+                    s.dialog = .None
+                    s.picker_url = ""
+                    s.picker_error = ""
+                    s.picker_search.set("")
+                    s.picker_checked = []
+                    add_toast(mut s, "Added ${n} downloads", "${artery.ui_theme.fmt_bytes(bytes)} from Rakuten Drive", .Ok)
+                    schedule_tick(mut s, mut cmds)
+                }
+            }
+        }
+        .PickerRetry => {
+            if s.picker_url.len > 0u64 {
+                let u = s.picker_url.clone()
+                s.resolving = true
+                s.resolving_url = u.clone()
+                s.picker_error = ""
+                s.dialog = .NewDownload
+                s.new_url.set(u.clone())
+                s.pending.push(artery.model.Command.ResolveLink { url: u })
+            }
+        }
+        .PickerCancel => close_picker(mut s)
         .SetMax(i) => s.set_max = i
         .SetSpeed(i) => s.set_speed = i
         .SetConns(i) => s.set_conns = i
@@ -973,6 +1325,14 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 }
             }
         }
+        .PauseAll => {
+            let ids = pause_all_ids(s.snap.downloads.clone())
+            for id in ids { s.pending.push(artery.model.Command.Pause(id)) }
+        }
+        .ResumeAll => {
+            let ids = resume_all_ids(s.snap.downloads.clone())
+            for id in ids { s.pending.push(artery.model.Command.Resume(id)) }
+        }
         .OpenFile(id) => {
             if find_index(s, id) is .Some(ix) {
                 let path = s.snap.downloads[ix].path.clone()
@@ -1014,7 +1374,13 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .Escape => {
-            if s.dialog != .None {
+            if s.dialog is .LinkPicker {
+                close_picker(mut s)
+            } else if s.dialog != .None {
+                if s.resolving {
+                    s.resolving = false
+                    s.pending.push(artery.model.Command.ClearCatalog)
+                }
                 s.dialog = .None
                 s.browse_request = .None
                 s.confirm_remove_id = 0u64
@@ -1070,6 +1436,7 @@ pub fn draw(s: UiState, mut v: ui.View<Msg>) {
         if s.dialog is .NewDownload { draw_new_dialog(s, mut v) }
         if s.dialog is .Settings { draw_settings_dialog(s, mut v) }
         if s.dialog is .ConfirmRemove { draw_confirm_dialog(s, mut v) }
+        if s.dialog is .LinkPicker { draw_picker_dialog(s, mut v) }
         draw_toasts(s, mut v)
     }
 }
@@ -1372,9 +1739,17 @@ fn draw_list(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
     v.col("list_card", ui.Box { style: card_st, w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
         let completed_n = count_filter(s, .Completed)
         let failed_n = count_filter(s, .Failed)
-        if completed_n > 0u64 || failed_n > 0u64 {
-            v.row("list_head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0 } }, |mut v| {
+        let pause_n = pause_all_ids(s.snap.downloads.clone()).len()
+        let resume_n = resume_all_ids(s.snap.downloads.clone()).len()
+        if pause_n > 0u64 || resume_n > 0u64 || completed_n > 0u64 || failed_n > 0u64 {
+            v.row("list_head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 2.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0 } }, |mut v| {
                 v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                if pause_n > 0u64 {
+                    artery.ui_theme.button(mut v, "pause_all", "Pause all", .Ghost, .Sm, p, false, Msg.PauseAll)
+                }
+                if resume_n > 0u64 {
+                    artery.ui_theme.button(mut v, "resume_all", "Resume all", .Ghost, .Sm, p, false, Msg.ResumeAll)
+                }
                 if failed_n > 0u64 {
                     artery.ui_theme.button(mut v, "retry_failed", "Retry all failed", .Ghost, .Sm, p, false, Msg.RetryFailed)
                 }
@@ -1563,7 +1938,7 @@ fn draw_empty(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
         action = Msg.SetFilter(ViewFilter.All)
     } else {
         title = "No downloads yet"
-        detail = "Click New download or press Ctrl+N to get started."
+        detail = "Direct links, Rakuten Drive transfers, browser handoffs, artery:// links or clipboard captures."
         action_label = "New download"
         glyph = .Plus
         action = Msg.OpenNew
@@ -1649,11 +2024,21 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
                 v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
                 artery.ui_theme.icon_button(mut v, "close", "Close details", .Close, 26.0, 14.0, p.muted, p, Msg.ClearSelection)
             })
-            v.col("titlebox", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+            v.col("titlebox", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
                 artery.ui_theme.text_w(mut v, "name", d.file_name, 15.0, ui.FACE_SEMIBOLD, p.text, .Fill)
                 let host = if d.host.len > 0u64 { d.host.clone() } else { "unknown host" }
                 let conns = if d.connections == 1u64 { "1 connection" } else { "${d.connections} connections" }
-                artery.ui_theme.text(mut v, "host", "${host} · ${conns}", 12.0, ui.FACE_REGULAR, p.muted)
+                v.row("hostrow", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    artery.ui_theme.text(mut v, "host", "${host} · ${conns}", 12.0, ui.FACE_REGULAR, p.muted)
+                    let chip = source_chip_label(d.source_kind.clone())
+                    if chip.len() > 0u64 {
+                        artery.ui_theme.badge(mut v, "src", chip, .Accent, p, false)
+                    }
+                })
+                let hdr = headers_line(d.header_names.clone())
+                if hdr.len() > 0u64 {
+                    artery.ui_theme.text_line(mut v, "headers", hdr, 11.4, ui.FACE_REGULAR, p.subtle, .Fill)
+                }
             })
             // Big progress
             v.col("prog", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
@@ -1674,8 +2059,10 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
                     "Paused — resume to continue".clone()
                 } else if completed {
                     "${artery.ui_theme.fmt_bytes(d.downloaded)} saved · ${artery.ui_theme.fmt_relative(s.now_ms, d.completed_ms)}".clone()
+                } else if st is .Failed {
+                    "Transfer failed".clone()
                 } else if failed {
-                    if d.error.len > 0u64 { d.error.clone() } else { "Transfer failed".clone() }
+                    if d.error.len > 0u64 { clamp_text(d.error.clone(), 140u64) } else { "Cancelled".clone() }
                 } else {
                     "Cancelled".clone()
                 }
@@ -1736,6 +2123,19 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
             gap: 8.0
             pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 14.0 }
         }) { mut v =>
+            if st is .Failed && d.error.len > 0u64 {
+                let err_st = v.style(ui.Style {
+                    bg: .Some(p.danger.with_alpha(if p.dark { 0.12 } else { 0.08 }))
+                    border_w: 1.0
+                    border: .Some(p.danger.with_alpha(0.32))
+                    radius: 8.0
+                    pad: ui.Insets.xy(10.0, 8.0)
+                })
+                v.col("errbox", ui.Box { style: err_st, w: .Fill, h: .Hug }, |mut v| {
+                    let tst = v.style(ui.Style { font: ui.Font.sized(11.8, ui.FACE_REGULAR), color: .Some(p.danger_text) })
+                    v.text_box("msg", clamp_text(d.error.clone(), 240u64), .Fill, .Hug, tst)
+                })
+            }
             if completed {
                 artery.ui_theme.button_wide(mut v, "primary", "Open file", .File, .Primary, .Md, p, false, Msg.OpenFile(d.id))
             } else if failed {
@@ -1812,17 +2212,48 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                         artery.ui_theme.button_icon(mut v, "paste", "Paste", .Clipboard, .Secondary, .Md, p, false, Msg.PasteUrl)
                     })
                     v.row("hint", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 5.0, align: .Center }, |mut v| {
+                        let urls = parse_url_list(s.new_url.value)
                         if url_invalid(s.new_url.value) {
                             artery.ui_theme.icon(mut v, "ic", .Alert, 12.5, p.danger_text)
                             artery.ui_theme.text(mut v, "t", "Enter a full URL starting with http:// or https://", 11.5, ui.FACE_MEDIUM, p.danger_text)
-                        } else if url_valid(s.new_url.value) {
+                        } else if urls.len() > 1u64 {
+                            artery.ui_theme.icon(mut v, "ic", .CheckCircle, 12.5, p.ok_text)
+                            artery.ui_theme.text(mut v, "t", "${urls.len()} links — will be added as separate downloads", 11.5, ui.FACE_REGULAR, p.ok_text)
+                        } else if urls.len() == 1u64 && is_rakuten_transfer_url(urls[0u64]) {
+                            artery.ui_theme.icon(mut v, "ic", .Download, 12.5, p.accent_text)
+                            artery.ui_theme.text(mut v, "t", "Rakuten Drive transfer — start to pick files", 11.5, ui.FACE_MEDIUM, p.accent_text)
+                        } else if urls.len() == 1u64 {
                             artery.ui_theme.icon(mut v, "ic", .CheckCircle, 12.5, p.ok_text)
                             artery.ui_theme.text(mut v, "t", "Link looks good — ready to download", 11.5, ui.FACE_REGULAR, p.ok_text)
                         } else {
-                            artery.ui_theme.text(mut v, "t", "Must start with http:// or https://", 11.5, ui.FACE_REGULAR, p.subtle)
+                            artery.ui_theme.text(mut v, "t", "Must start with http:// or https:// — paste one or more links", 11.5, ui.FACE_REGULAR, p.subtle)
                         }
                     })
                 })
+                if s.resolving {
+                    let res_st = v.style(ui.Style {
+                        bg: .Some(p.accent.with_alpha(if p.dark { 0.12 } else { 0.07 }))
+                        border_w: 1.0
+                        border: .Some(p.accent.with_alpha(0.32))
+                        radius: 8.0
+                        pad: ui.Insets.xy(10.0, 8.0)
+                    })
+                    v.row("resolving", ui.Box { style: res_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                        v.canvas("dots", ui.Size { w: 28.0, h: 14.0 }) { mut c, _ =>
+                            let d0 = ui.canvas.StrokeStyle { width: 5.0, ink: p.accent, caps: ui.CAP_ROUND }
+                            c.line(ui.canvas.Pt.new(5.0, 6.94), ui.canvas.Pt.new(5.0, 7.06), d0)
+                            let d1 = ui.canvas.StrokeStyle { width: 5.0, ink: p.accent.with_alpha(0.55), caps: ui.CAP_ROUND }
+                            c.line(ui.canvas.Pt.new(14.0, 6.94), ui.canvas.Pt.new(14.0, 7.06), d1)
+                            let d2 = ui.canvas.StrokeStyle { width: 5.0, ink: p.accent.with_alpha(0.28), caps: ui.CAP_ROUND }
+                            c.line(ui.canvas.Pt.new(23.0, 6.94), ui.canvas.Pt.new(23.0, 7.06), d2)
+                        }
+                        v.decorative()
+                        v.col("rt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                            artery.ui_theme.text(mut v, "t", "Resolving transfer…", 12.6, ui.FACE_MEDIUM, p.text)
+                            artery.ui_theme.text(mut v, "d", "Fetching the file list from Rakuten Drive", 11.5, ui.FACE_REGULAR, p.muted)
+                        })
+                    })
+                }
                 // File name
                 v.col("f_name", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     field_label(mut v, "File name (optional)", p)
@@ -1880,9 +2311,19 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                     }
                 })
                 artery.ui_theme.hline(mut v, "div", p.border)
+                let foot_urls = parse_url_list(s.new_url.value)
+                let start_label: str = if s.resolving {
+                    "Resolving…".clone()
+                } else if foot_urls.len() > 1u64 {
+                    "Add ${foot_urls.len()} downloads"
+                } else if foot_urls.len() == 1u64 && is_rakuten_transfer_url(foot_urls[0u64]) {
+                    "Resolve transfer".clone()
+                } else {
+                    "Start download".clone()
+                }
                 v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
-                    artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, false, Msg.CloseDialog)
-                    artery.ui_theme.button_icon(mut v, "start", "Start download", .Download, .Primary, .Md, p, !url_valid(s.new_url.value), Msg.SubmitNew)
+                    artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, s.resolving, Msg.CloseDialog)
+                    artery.ui_theme.button_icon(mut v, "start", start_label, .Download, .Primary, .Md, p, s.resolving || foot_urls.len() == 0u64, Msg.SubmitNew)
                 })
             }
         }
@@ -1992,11 +2433,206 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                         artery.ui_theme.button_icon(mut v, "register", "Register artery:// links", .Bolt, .Secondary, .Sm, p, false, Msg.RegisterProtocol)
                     })
                 })
+                let diag_st = v.style(ui.Style {
+                    bg: .Some(p.surface)
+                    border_w: 1.0
+                    border: .Some(p.border)
+                    radius: 9.0
+                    pad: ui.Insets.xy(10.0, 8.0)
+                })
+                v.col("diag", ui.Box { style: diag_st, w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                    artery.ui_theme.text_spaced(mut v, "h", "BROWSER & DIAGNOSTICS", 10.0, ui.FACE_SEMIBOLD, p.subtle)
+                    v.row("r_ext", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        artery.ui_theme.text(mut v, "l", "Browser extension", 11.8, ui.FACE_REGULAR, p.muted)
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        let paired = s.snap.paired_extension.len > 0u64
+                        artery.ui_theme.text_tab(mut v, "v", if paired { s.snap.paired_extension.clone() } else { "Not paired".clone() }, 11.8, ui.FACE_MEDIUM, if paired { p.ok_text } else { p.muted })
+                    })
+                    v.row("r_api", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        artery.ui_theme.text(mut v, "l", "Local API", 11.8, ui.FACE_REGULAR, p.muted)
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        let api_txt: str = if s.snap.api_online { "127.0.0.1:${s.snap.api_port}" } else { "offline".clone() }
+                        artery.ui_theme.text_tab(mut v, "v", api_txt, 11.8, ui.FACE_MEDIUM, if s.snap.api_online { p.text } else { p.danger_text })
+                    })
+                    if s.snap.last_api_error.len > 0u64 {
+                        artery.ui_theme.text_line(mut v, "err", "Last API error: ${s.snap.last_api_error}", 11.4, ui.FACE_REGULAR, p.warn_text, .Fill)
+                    }
+                })
                 artery.ui_theme.hline(mut v, "div", p.border)
                 v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
                     artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, false, Msg.CloseDialog)
                     artery.ui_theme.button(mut v, "apply", "Apply", .Primary, .Md, p, false, Msg.ApplySettings)
                 })
+            }
+        }
+    }
+}
+
+fn folder_of(path: str) -> str {
+    let p = trim(path)
+    let len = p.len
+    let bs = std.text.rfind(p, "\\") catch { _ => len }
+    let fs = std.text.rfind(p, "/") catch { _ => len }
+    let slash = if bs < len && (fs >= len || bs > fs) { bs } else { fs }
+    if slash >= len { return "".clone() }
+    if slash == 0u64 { return "/".clone() }
+    p[0..slash].clone()
+}
+
+fn picker_checkbox<M>(mut v: ui.View<M>, checked: bool, p: artery.ui_theme.Palette) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(if checked { p.accent } else { p.bg })
+        border_w: 1.0
+        border: .Some(if checked { p.accent } else { p.border_strong })
+        radius: 4.0
+    })
+    v.stack("cb", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } }) { mut v =>
+        v.rect("box", ui.Box { w: .Fill, h: .Fill, style: box_st })
+        if checked {
+            v.col("ck", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                artery.ui_theme.icon(mut v, "ic", .Check, 10.5, ui.Color.from_rgb(0xffffffu32, 1.0))
+            }
+        }
+    }
+}
+
+fn draw_picker_dialog(s: UiState, mut v: ui.View<Msg>) {
+    let p = artery.ui_theme.palette(s.dark)
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(p.scrim) })
+    v.stack("dlg_picker", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: back_st })
+        v.on_click(Msg.PickerCancel)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: false
+                bg: .Some(p.elevated)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: 14.0
+                shadow_blur: 48.0
+                shadow_dy: 16.0
+                shadow_alpha: if p.dark { 0.55 } else { 0.22 }
+            })
+            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 560.0 }, h: .Hug, pad: ui.Insets.all(24.0), gap: 12.0 }) { mut v =>
+                v.describe_dialog()
+                v.on_click(Msg.Noop)
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.PickerCancel)
+                let files: Vec<artery.rakuten.CatalogFile> = if s.snap.link_catalog is .Some(cat) { cat.files.clone() } else { [] }
+                let cat_title: str = if s.snap.link_catalog is .Some(cat) { cat.title.clone() } else { "".clone() }
+                let cat_summary: str = if s.snap.link_catalog is .Some(cat) { catalog_summary(cat) } else { "".clone() }
+                let cat_expiry: str = if s.snap.link_catalog is .Some(cat) { expiry_hint(cat.expires_at) } else { "".clone() }
+                v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+                    v.col("ht", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "title", "Rakuten Drive transfer", 18.0, ui.FACE_SEMIBOLD, p.text)
+                        if cat_title.len > 0u64 {
+                            artery.ui_theme.text_line(mut v, "sub", cat_title, 13.0, ui.FACE_MEDIUM, p.text, .Fill)
+                        }
+                        if cat_summary.len > 0u64 {
+                            let meta: str = if cat_expiry.len > 0u64 { "${cat_summary} · ${cat_expiry}" } else { cat_summary.clone() }
+                            artery.ui_theme.text_line(mut v, "meta", meta, 11.8, ui.FACE_REGULAR, p.muted, .Fill)
+                        }
+                    })
+                    artery.ui_theme.icon_button(mut v, "x", "Close dialog", .Close, 28.0, 15.0, p.muted, p, Msg.PickerCancel)
+                })
+                if s.picker_error.len > 0u64 {
+                    let err_st = v.style(ui.Style {
+                        bg: .Some(p.danger.with_alpha(if p.dark { 0.12 } else { 0.08 }))
+                        border_w: 1.0
+                        border: .Some(p.danger.with_alpha(0.32))
+                        radius: 9.0
+                        pad: ui.Insets.xy(12.0, 10.0)
+                    })
+                    v.col("errbox", ui.Box { style: err_st, w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Could not resolve this transfer", 12.6, ui.FACE_SEMIBOLD, p.danger_text)
+                        let tst = v.style(ui.Style { font: ui.Font.sized(11.8, ui.FACE_REGULAR), color: .Some(p.danger_text) })
+                        v.text_box("msg", clamp_text(s.picker_error.clone(), 240u64), .Fill, .Hug, tst)
+                    })
+                    v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                        artery.ui_theme.button(mut v, "close", "Close", .Secondary, .Md, p, false, Msg.PickerCancel)
+                        artery.ui_theme.button_icon(mut v, "retry", "Retry", .Refresh, .Primary, .Md, p, false, Msg.PickerRetry)
+                    })
+                } else {
+                    v.col("f_search", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        artery.ui_theme.input(mut v, "q", "Search files by name or folder", s.picker_search, p, false, |move c| Msg.PickerSearch(move c))
+                    })
+                    let filtered = filter_catalog(files.clone(), s.picker_search.value)
+                    let shown_n = if filtered.len() < PICKER_MAX_ROWS { filtered.len() } else { PICKER_MAX_ROWS }
+                    let (sel_n, sel_bytes) = catalog_selection_totals(files.clone(), s.picker_checked.clone())
+                    v.row("pbar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        artery.ui_theme.button(mut v, "select_all", "Select all", .Ghost, .Sm, p, false, Msg.PickerSelectAll)
+                        artery.ui_theme.button(mut v, "select_none", "None", .Ghost, .Sm, p, false, Msg.PickerSelectNone)
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        let count_hint: str = if filtered.len() > PICKER_MAX_ROWS {
+                            "showing ${PICKER_MAX_ROWS} of ${filtered.len()}"
+                        } else if filtered.len() != files.len() {
+                            "${filtered.len()} of ${files.len()} files"
+                        } else if files.len() == 1u64 {
+                            "1 file"
+                        } else {
+                            "${files.len()} files"
+                        }
+                        artery.ui_theme.text_tab(mut v, "hint", count_hint, 11.2, ui.FACE_REGULAR, p.muted)
+                    })
+                    if files.len() == 0u64 {
+                        artery.ui_theme.text(mut v, "none", "This transfer has no files.", 12.2, ui.FACE_REGULAR, p.muted)
+                    } else {
+                        let rows_h: f32 = if shown_n == 0u64 {
+                            36.0
+                        } else {
+                            let raw = shown_n.to_f32() * 36.0 + (shown_n - 1u64).to_f32() * 2.0
+                            if raw > 300.0 { 300.0 } else { raw }
+                        }
+                        v.scroll("plist", ui.Box { w: .Fill, h: .Fixed { pt: rows_h }, gap: 2.0 }) { mut v =>
+                            for k in 0..shown_n {
+                                let ix = filtered[k]
+                                let f = files[ix]
+                                let checked = ix < s.picker_checked.len() && s.picker_checked[ix]
+                                let rid = v.scope_id().child("f_${ix}")
+                                let rst = v.style(ui.Style {
+                                    bg: .Some(if checked { p.accent.with_alpha(if p.dark { 0.10 } else { 0.06 }) } else { ui.Color.clear() })
+                                    hover_bg: .Some(p.surface)
+                                    pressed_bg: .Some(p.surface2)
+                                    border_w: 1.0
+                                    border: .Some(if checked { p.accent.with_alpha(0.35) } else { ui.Color.clear() })
+                                    radius: 7.0
+                                    pad: ui.Insets.xy(8.0, 0.0)
+                                    focus_for: rid
+                                })
+                                v.row("f_${ix}", ui.Box { style: rst, w: .Fill, h: .Fixed { pt: 36.0 }, gap: 9.0, align: .Center }, |mut v| {
+                                    let fname = artery.rakuten.basename(f.path)
+                                    v.describe(if checked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, fname)
+                                    v.on_click(Msg.PickerToggle(ix))
+                                    picker_checkbox(mut v, checked, p)
+                                    v.col("fi", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                                        artery.ui_theme.text_line(mut v, "name", fname, 12.6, ui.FACE_MEDIUM, p.text, .Fill)
+                                        let folder = folder_of(f.path)
+                                        if folder.len > 0u64 {
+                                            artery.ui_theme.text_line(mut v, "dir", folder, 11.0, ui.FACE_REGULAR, p.subtle, .Fill)
+                                        }
+                                    })
+                                    v.col("sz", ui.Box { w: .Fixed { pt: 78.0 }, h: .Hug, align: .End }, |mut v| {
+                                        artery.ui_theme.text_tab(mut v, "s", artery.ui_theme.fmt_bytes(f.size), 11.4, ui.FACE_REGULAR, p.muted)
+                                    })
+                                })
+                            }
+                        }
+                    }
+                    v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        artery.ui_theme.text_tab(mut v, "sel", "${sel_n} selected · ${artery.ui_theme.fmt_bytes(sel_bytes)}", 11.6, ui.FACE_REGULAR, p.muted)
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, false, Msg.PickerCancel)
+                        let add_label: str = if sel_n == 1u64 {
+                            "Add 1 file (${artery.ui_theme.fmt_bytes(sel_bytes)})"
+                        } else {
+                            "Add ${sel_n} files (${artery.ui_theme.fmt_bytes(sel_bytes)})"
+                        }
+                        artery.ui_theme.button_icon(mut v, "add", add_label, .Download, .Primary, .Md, p, sel_n == 0u64, Msg.PickerAdd)
+                    })
+                }
             }
         }
     }

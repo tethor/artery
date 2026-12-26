@@ -60,6 +60,12 @@ and `blood_artery_clipboard_text` writes into a caller buffer and returns its by
 pattern (lowercase hex + NUL, returns hex length, `out_cap >= 129`); `blood_artery_free_space`
 returns `u64` free bytes (0 on error).
 
+Rakuten Drive links stay in-app: `ui_screen` emits `Command.ResolveLink` for a single Rakuten
+transfer URL, opens `DialogKind.LinkPicker` when `Snapshot.link_catalog_url` matches the resolving URL
+(or shows `link_catalog_error`), and emits `Command.AddResolved` + `Command.ClearCatalog` when the
+user confirms the selection. `artery/ui_preview.blood` exposes a `picker` preview
+(`artery.ui_preview.picker.main`, `preview_picker.png`).
+
 `main.blood` provides `artery.sys.SysNative` alongside `PickerSys`; `ui.blood` performs all native
 effects (reveal/open, clipboard read for Paste and clipboard watch, protocol registration, shutdown)
 and feeds results back through pure hooks: `apply_browse`, `apply_pasted_url`, `on_clipboard`,
@@ -92,8 +98,8 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 55 pure tests, < 10 s
-blood test artery/ui_tests.blood            # 18 headless UI interaction tests, < 10 s
+blood test artery/engine_tests.blood        # 60 pure tests, < 10 s
+blood test artery/ui_tests.blood            # 24 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
 ```
