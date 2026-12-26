@@ -52,6 +52,101 @@ pub fn host_of(url: str) -> str {
     hostport[0..colon].clone()
 }
 
+// ───────────────────────────── custom request headers ─────────────────────────────
+
+fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = a.len()
+    let i: u64 = 0
+    while i < n {
+        let x = ab[i]
+        let y = bb[i]
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if lx != ly { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_tchar(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 { return true }
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    let specials: [u8] = "!#$%&'*+-.^_`|~"
+    for i in 0..specials.len() {
+        if specials[i] == b { return true }
+    }
+    false
+}
+
+/// RFC 9110 token: non-empty, ASCII `tchar` bytes only.
+pub fn valid_header_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    let bytes: [u8] = name
+    for i in 0..name.len() {
+        if !is_tchar(bytes[i]) { return false }
+    }
+    true
+}
+
+/// RFC 9110 field value: no CR, LF, NUL or other control bytes except HTAB.
+pub fn valid_header_value(value: str) -> bool {
+    let bytes: [u8] = value
+    for i in 0..value.len() {
+        let b = bytes[i]
+        if b == 9u8 { continue }
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+pub fn headers_valid(headers: Vec<artery.model.Header>) -> bool {
+    for h in headers {
+        if !valid_header_name(h.name) || !valid_header_value(h.value) { return false }
+    }
+    true
+}
+
+/// Case-insensitive header lookup; returns `""` when absent.
+pub fn header_value(headers: Vec<artery.model.Header>, name: str) -> str {
+    for h in headers {
+        if eq_ci(h.name, name) { return h.value.clone() }
+    }
+    ""
+}
+
+/// Drops header entries that are not valid to send on the wire.
+pub fn sanitize_headers(headers: Vec<artery.model.Header>) -> Vec<artery.model.Header> {
+    let out: Vec<artery.model.Header> = []
+    for h in headers {
+        if valid_header_name(h.name) && valid_header_value(h.value) { out.push(artery.model.Header { name: h.name.clone(), value: h.value.clone() }) }
+    }
+    out
+}
+
+/// Headers safe to forward across a redirect. When the host changes, credentials (`Cookie` and
+/// `Authorization`) are stripped so they never leak to a third-party origin.
+pub fn redirect_headers(headers: Vec<artery.model.Header>, from_host: str, to_host: str) -> Vec<artery.model.Header> {
+    if eq_ci(from_host, to_host) { return headers.clone() }
+    let out: Vec<artery.model.Header> = []
+    for h in headers {
+        let secret = eq_ci(h.name, "cookie") || eq_ci(h.name, "authorization")
+        if !secret { out.push(artery.model.Header { name: h.name.clone(), value: h.value.clone() }) }
+    }
+    out
+}
+
+fn apply_headers(move req: http.ClientRequest, headers: Vec<artery.model.Header>) -> http.ClientRequest fails { DlError } {
+    let cur: http.ClientRequest = move req
+    for h in headers {
+        cur = cur.with_header(h.name, h.value) catch { _ => fail DlError { message: "bad header", retryable: false } }
+    }
+    cur
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
     if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
@@ -216,20 +311,22 @@ pub fn parent_dir(path: str) -> str {
 
 // ───────────────────────────── HTTP streaming ─────────────────────────────
 
-pub fn open_stream(url: str, range: Option<str>) -> http.HttpStream from {}
+pub fn open_stream(url: str, range: Option<str>, headers: Vec<artery.model.Header>) -> http.HttpStream from {}
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
     fails { DlError } {
     let cur = url.clone()
+    let hs = sanitize_headers(headers)
     let depth: u64 = 0
     while true {
         let req0 = http.ClientRequest.get(cur)
-        let req1 = req0.with_header("Accept-Encoding", "identity") catch { _ => fail DlError { message: "bad header", retryable: false } }
-        let req2 = req1.with_header("User-Agent", "Artery/0.1 (Blood)") catch { _ => fail DlError { message: "bad header", retryable: false } }
-        let req3 = match range {
-            .Some(r) => req2.with_header("Range", r) catch { _ => fail DlError { message: "bad range header", retryable: false } },
-            .None => req2,
+        let req1 = req0.with_header("User-Agent", "Artery/0.1 (Blood)") catch { _ => fail DlError { message: "bad header", retryable: false } }
+        let req2 = apply_headers(req1, hs.clone())?
+        let req3 = req2.with_header("Accept-Encoding", "identity") catch { _ => fail DlError { message: "bad header", retryable: false } }
+        let req4 = match range {
+            .Some(r) => req3.with_header("Range", r) catch { _ => fail DlError { message: "bad range header", retryable: false } },
+            .None => req3,
         }
-        let req = req3.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 0, idle_ms: 1_500 })
+        let req = req4.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 0, idle_ms: 1_500 })
         let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 65_536 }
         let s = http.HttpStream.open(req, cfg) catch { e => fail map_net_err(e) }
         let st = http.HttpStream.status(s)
@@ -237,7 +334,9 @@ pub fn open_stream(url: str, range: Option<str>) -> http.HttpStream from {}
             let loc = header_text_s(s, "location")
             http.HttpStream.close(move s)
             if loc.len() == 0 || depth >= 8 { fail DlError { message: "too many redirects", retryable: false } }
-            cur = resolve_url(cur, loc)?
+            let next = resolve_url(cur, loc)?
+            hs = redirect_headers(hs.clone(), host_of(cur), host_of(next))
+            cur = next
             depth += 1
             continue
         }
@@ -254,15 +353,17 @@ pub struct Probe {
     pub etag: str,
 }
 
-pub fn probe(url: str) -> Probe needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { DlError } {
+pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { DlError } {
     let cur = url.clone()
+    let hs = sanitize_headers(headers)
     let depth: u64 = 0
     while true {
         let req0 = http.ClientRequest.get(cur)
-        let req1 = req0.with_header("Accept-Encoding", "identity") catch { _ => fail DlError { message: "bad header", retryable: false } }
-        let req2 = req1.with_header("User-Agent", "Artery/0.1 (Blood)") catch { _ => fail DlError { message: "bad header", retryable: false } }
-        let req3 = req2.with_header("Range", "bytes=0-0") catch { _ => fail DlError { message: "bad range header", retryable: false } }
-        let req = req3.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 20_000, total_ms: 0, idle_ms: 20_000 })
+        let req1 = req0.with_header("User-Agent", "Artery/0.1 (Blood)") catch { _ => fail DlError { message: "bad header", retryable: false } }
+        let req2 = apply_headers(req1, hs.clone())?
+        let req3 = req2.with_header("Accept-Encoding", "identity") catch { _ => fail DlError { message: "bad header", retryable: false } }
+        let req4 = req3.with_header("Range", "bytes=0-0") catch { _ => fail DlError { message: "bad range header", retryable: false } }
+        let req = req4.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 20_000, total_ms: 0, idle_ms: 20_000 })
         let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 16_384 }
         let s = http.HttpStream.open(req, cfg) catch { e => fail map_net_err(e) }
         let st = http.HttpStream.status(s)
@@ -270,7 +371,9 @@ pub fn probe(url: str) -> Probe needs { http.Tls, std.sys.Net, std.sys.Poll, std
             let loc = header_text_s(s, "location")
             http.HttpStream.close(move s)
             if loc.len() == 0 || depth >= 8 { fail DlError { message: "too many redirects", retryable: false } }
-            cur = resolve_url(cur, loc)?
+            let next = resolve_url(cur, loc)?
+            hs = redirect_headers(hs.clone(), host_of(cur), host_of(next))
+            cur = next
             depth += 1
             continue
         }
@@ -331,6 +434,7 @@ pub fn probe(url: str) -> Probe needs { http.Tls, std.sys.Net, std.sys.Poll, std
     pub last_bytes: u64,
     pub eta_s: u64,
     pub cancel_gen: u64,
+    pub headers: Vec<artery.model.Header> = [],
 }
 
 @derive(std.Json) pub struct PersistState {
@@ -455,7 +559,7 @@ fn report_progress(mut c: Core, job_id: u64, seg_idx: u64, done_total: u64, delt
 
 // ───────────────────────────── segment worker ─────────────────────────────
 
-fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx: u64, gen: u64, url: str, path: str, start: u64, end: u64, initial_done: u64, use_range: bool) -> SegResult
+fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx: u64, gen: u64, url: str, path: str, start: u64, end: u64, initial_done: u64, use_range: bool, headers: Vec<artery.model.Header>) -> SegResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch { _ => return SegResult { ok: false, cancelled: false, message: "cannot open destination file" } }
     defer std.sys.Fs.close_quiet(move fd)
@@ -466,7 +570,7 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
         if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
         if expected > 0 && done >= expected { return SegResult { ok: true, cancelled: false, message: "" } }
         let range_opt: Option<str> = if use_range { .Some("bytes=${start + done}-$end") } else { .None }
-        let s = match try open_stream(url, range_opt) {
+        let s = match try open_stream(url, range_opt, headers.clone()) {
             .Ok(v) => v,
             .Err(e) => {
                 if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
@@ -594,9 +698,12 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].url.clone(), .None => "" }
     })
     if url.len() == 0 { return }
+    let headers = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<artery.model.Header> {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].headers.clone(), .None => [] }
+    })
     set_status(core, job_id, .Connecting, "")
     if !job_alive(core, job_id, gen) { return }
-    let p: Probe = match try probe(url) {
+    let p: Probe = match try probe(url, headers.clone()) {
         .Ok(v) => v,
         .Err(e) => {
             if !job_alive(core, job_id, gen) { return }
@@ -689,7 +796,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
             let t = fork {
                 let c2 = core.share()
                 defer std.sync.Shared.release_mutex(move c2)
-                seg_worker(c2, job_id, i, gen, p.final_url, path, seg_start, seg_end, seg_done, use_range)
+                seg_worker(c2, job_id, i, gen, p.final_url, path, seg_start, seg_end, seg_done, use_range, headers.clone())
             }
             tasks.push_linear(move t)
             i += 1
@@ -939,6 +1046,46 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                     last_bytes: 0,
                     eta_s: 0,
                     cancel_gen: 0,
+                    headers: [],
+                })
+                c.dirty = true
+                c.version += 1
+            })
+        },
+        .AddRequest { url, dir, connections, file_name, headers } => {
+            let u = std.text.trim(url)
+            if !(u.starts_with("http://") || u.starts_with("https://")) { return }
+            let now = now_ms()
+            let clean = sanitize_headers(headers)
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                let id = c.next_id
+                c.next_id += 1
+                let wanted = if connections < 1 { c.settings.connections } else { connections }
+                let conn = if wanted < 1 { 1 } else if wanted > 16 { 16 } else { wanted }
+                let d = if dir.len() > 0 { dir.clone() } else { c.settings.dir.clone() }
+                let fnm = if file_name.len() > 0 { sanitize_file_name(file_name) } else { "" }
+                c.jobs.push(Job {
+                    id,
+                    url: u.clone(),
+                    final_url: "",
+                    file_name: fnm,
+                    host: host_of(u),
+                    dir: d,
+                    path: "",
+                    total: 0,
+                    downloaded: 0,
+                    status: .Queued,
+                    error: "",
+                    connections: conn,
+                    segs: [],
+                    added_ms: now,
+                    completed_ms: 0,
+                    resumable: false,
+                    speed_bps: 0,
+                    last_bytes: 0,
+                    eta_s: 0,
+                    cancel_gen: 0,
+                    headers: clean.clone(),
                 })
                 c.dirty = true
                 c.version += 1
