@@ -22,7 +22,7 @@ fn state_dir() -> str needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, artery.picker.PickerSys, std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, artery.picker.PickerSys, artery.sys.SysNative, std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks } {
         let cli = artery.cli.parse_cli_args(std.os.args())
         if cli.action is .Help {
             let out: [u8] = artery.cli.usage_text()

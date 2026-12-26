@@ -176,6 +176,10 @@ pub enum Icon {
     Gauge
     ArrowUp
     Bolt
+    Clipboard
+    ChevronDown
+    ChevronRight
+    File
 }
 
 fn ip(x: f32, y: f32, k: f32) -> ui.canvas.Pt {
@@ -361,6 +365,33 @@ pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, glyph: Icon, size: f32, ink: ui.
                 line(mut c, 8.0, 3.4, 11.8, 7.2, k, st)
             }
             .Bolt => draw_bolt(mut c, k, ink, ink)
+            .Clipboard => {
+                line(mut c, 4.6, 4.4, 4.6, 13.2, k, st)
+                line(mut c, 4.6, 13.2, 11.4, 13.2, k, st)
+                line(mut c, 11.4, 13.2, 11.4, 4.4, k, st)
+                line(mut c, 6.4, 2.8, 9.6, 2.8, k, st)
+                line(mut c, 6.4, 2.8, 6.4, 4.4, k, st)
+                line(mut c, 9.6, 2.8, 9.6, 4.4, k, st)
+                line(mut c, 6.4, 8.2, 9.6, 8.2, k, thin)
+                line(mut c, 6.4, 10.6, 9.6, 10.6, k, thin)
+            }
+            .ChevronDown => {
+                line(mut c, 4.5, 6.4, 8.0, 9.9, k, st)
+                line(mut c, 8.0, 9.9, 11.5, 6.4, k, st)
+            }
+            .ChevronRight => {
+                line(mut c, 6.4, 4.5, 9.9, 8.0, k, st)
+                line(mut c, 9.9, 8.0, 6.4, 11.5, k, st)
+            }
+            .File => {
+                line(mut c, 4.2, 2.4, 9.4, 2.4, k, st)
+                line(mut c, 9.4, 2.4, 11.8, 4.8, k, st)
+                line(mut c, 11.8, 4.8, 11.8, 13.6, k, st)
+                line(mut c, 11.8, 13.6, 4.2, 13.6, k, st)
+                line(mut c, 4.2, 13.6, 4.2, 2.4, k, st)
+                line(mut c, 9.4, 2.4, 9.4, 4.8, k, thin)
+                line(mut c, 9.4, 4.8, 11.8, 4.8, k, thin)
+            }
         }
     }
     v.decorative()
@@ -945,6 +976,13 @@ pub fn speed_parts(bps: u64) -> (str, str) {
 pub fn fmt_speed(bps: u64) -> str {
     let (num, unit) = speed_parts(bps)
     "${num} ${unit}"
+}
+
+/// Formats a global speed cap given in KB/s (0 = unlimited -> "").
+pub fn fmt_kbps(kbps: u64) -> str {
+    if kbps == 0u64 { return "" }
+    if kbps % 1024u64 == 0u64 { return "${kbps / 1024u64} MB/s" }
+    "${kbps} KB/s"
 }
 
 pub fn fmt_eta(secs: u64) -> str {

@@ -62,6 +62,9 @@ jobs:
       - name: Engine unit tests
         run: blood test artery/engine_tests.blood
 
+      - name: Sys helper unit tests
+        run: blood test artery/sys_tests.blood
+
       - name: UI interaction tests
         run: blood test artery/ui_tests.blood
 
@@ -137,6 +140,9 @@ jobs:
 
       - name: Engine unit tests
         run: blood test artery/engine_tests.blood
+
+      - name: Sys helper unit tests
+        run: blood test artery/sys_tests.blood
 
       - name: UI interaction tests
         run: blood test artery/ui_tests.blood
@@ -215,6 +221,9 @@ jobs:
 
       - name: Engine unit tests
         run: blood test artery/engine_tests.blood
+
+      - name: Sys helper unit tests
+        run: blood test artery/sys_tests.blood
 
       - name: UI interaction tests
         run: blood test artery/ui_tests.blood

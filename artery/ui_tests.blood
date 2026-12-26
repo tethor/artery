@@ -343,12 +343,25 @@ test "settings Apply pushes UpdateSettings and closes" {
     assert app.dialog is .Settings
     assert w.a11y.node(artery.ui_screen.id_set_apply()) is .Some(_)
 
+    assert w.a11y.node(artery.ui_screen.id_set_speed("5 MB/s")) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_set_clipboard()) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_set_shutdown()) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_set_protocol()) is .Some(_)
+
     w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_max("2") }, artery.ui_screen.draw, on)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_speed("5 MB/s") }, artery.ui_screen.draw, on)
     w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_conns("16") }, artery.ui_screen.draw, on)
     w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_theme("Light") }, artery.ui_screen.draw, on)
     w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_notify() }, artery.ui_screen.draw, on)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_clipboard() }, artery.ui_screen.draw, on)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_shutdown() }, artery.ui_screen.draw, on)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_set_protocol() }, artery.ui_screen.draw, on)
     let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
-    assert app.set_max == 1u64 && app.set_conns == 3u64 && !app.set_dark && !app.set_notify
+    assert app.set_max == 1u64 && app.set_speed == 2u64 && app.set_conns == 3u64
+    assert !app.set_dark && !app.set_notify && app.set_clipboard && app.set_shutdown
+    assert app.protocol_request
+    artery.ui_screen.apply_protocol(mut app, true)
+    assert app.protocol_state is .Registered && !app.protocol_request
 
     let change = ui.FieldChange { operation: .Paste, text: "E:\\Downloads", selection: ui.FieldSelection { anchor: 12u64, caret: 0u64 } }
     w.input_with(mut app, .Focus { id: artery.ui_screen.id_set_dir() }, artery.ui_screen.draw, on)
@@ -365,10 +378,14 @@ test "settings Apply pushes UpdateSettings and closes" {
     match cmds[0u64].clone() {
         .UpdateSettings(s) => {
             assert s.max_active == 2u64
+            assert s.max_concurrent == 2u64
             assert s.connections == 16u64
             assert s.dir == "E:\\Downloads"
             assert !s.dark
             assert !s.notify
+            assert s.speed_limit_kbps == 5120u64
+            assert s.clipboard_watch
+            assert s.shutdown_when_done
         }
         _ => assert false
     }
@@ -494,4 +511,213 @@ test "browse buttons request the native folder picker and apply_browse fills the
     artery.ui_screen.apply_browse(mut app, .Some("E:\\Artery\\Downloads"))
     assert app.browse_request is .None
     assert app.set_dir.value == "E:\\Artery\\Downloads"
+}
+
+test "advanced headers emit AddRequest and Paste fills the URL from clipboard" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_new_advanced()) is .Some(_)
+
+    // Paste button requests a clipboard read; the pure apply helper fills the URL.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_paste() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.paste_request
+    artery.ui_screen.apply_pasted_url(mut app, "https://pasted.example/files/a.zip")
+    assert app.new_url.value == "https://pasted.example/files/a.zip"
+    artery.ui_screen.apply_pasted_url(mut app, "")
+    assert app.new_url.value == "https://pasted.example/files/a.zip"
+
+    // Expand Advanced and type request headers.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_advanced() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.new_advanced
+    assert w.a11y.node(artery.ui_screen.id_new_ref()) is .Some(_)
+    type_into(mut w, mut app, artery.ui_screen.id_new_ref(), "https://ref.example/page")
+    type_into(mut w, mut app, artery.ui_screen.id_new_ua(), "ArteryTest/1.0")
+    type_into(mut w, mut app, artery.ui_screen.id_new_cookie(), "sid=abc")
+    assert app.new_ref.value == "https://ref.example/page"
+    assert app.new_ua.value == "ArteryTest/1.0"
+    assert app.new_cookie.value == "sid=abc"
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    let cmds = artery.ui_screen.take_commands(mut app)
+    assert cmds.len() == 1u64
+    match cmds[0u64].clone() {
+        .AddRequest { url, dir, connections, file_name, headers } => {
+            assert url == "https://pasted.example/files/a.zip"
+            assert dir == "D:\\Downloads"
+            assert connections == 8u64
+            assert file_name == ""
+            assert headers.len() == 3u64
+            assert headers[0u64].name == "Referer" && headers[0u64].value == "https://ref.example/page"
+            assert headers[1u64].name == "User-Agent" && headers[1u64].value == "ArteryTest/1.0"
+            assert headers[2u64].name == "Cookie" && headers[2u64].value == "sid=abc"
+        }
+        _ => assert false
+    }
+
+    // Pure submit helper: no headers -> Add, one header -> AddRequest, invalid URL -> None.
+    let st = artery.ui_screen.initial(empty_snap())
+    st.new_url.set("https://example.com/x.bin")
+    match artery.ui_screen.build_add(st) {
+        .Some(cmd) => match cmd {
+            .Add { url, dir, connections, file_name } => {
+                assert url == "https://example.com/x.bin"
+                assert dir == "D:\\Downloads"
+                assert connections == 8u64
+                assert file_name == ""
+            }
+            _ => assert false
+        }
+        .None => assert false
+    }
+    st.new_ref.set("https://ref.example/")
+    match artery.ui_screen.build_add(st) {
+        .Some(cmd) => match cmd {
+            .AddRequest { url, dir, connections, file_name, headers } => {
+                assert url == "https://example.com/x.bin"
+                assert headers.len() == 1u64 && headers[0u64].name == "Referer" && headers[0u64].value == "https://ref.example/"
+            }
+            _ => assert false
+        }
+        .None => assert false
+    }
+    st.new_url.set("not-a-url")
+    assert artery.ui_screen.build_add(st) is .None
+}
+
+test "clipboard watch dedupes URLs and prefills the new download dialog" {
+    assert artery.ui_screen.clipboard_pick("https://a.test", "see https://b.test/file.zip now") == "https://b.test/file.zip"
+    assert artery.ui_screen.clipboard_pick("https://b.test/file.zip", "https://b.test/file.zip") == ""
+    assert artery.ui_screen.clipboard_pick("", "no link here") == ""
+
+    let app = artery.ui_screen.initial(mixed_snap())
+    artery.ui_screen.on_snapshot(mut app)
+    assert artery.ui_screen.on_clipboard(mut app, "copy https://new.example/a.zip")
+    assert app.dialog is .NewDownload
+    assert app.new_url.value == "https://new.example/a.zip"
+    assert app.toasts[app.toasts.len() - 1u64].title == "Link copied from clipboard"
+    let n = app.toasts.len()
+    assert !artery.ui_screen.on_clipboard(mut app, "https://new.example/a.zip")
+    assert app.toasts.len() == n
+
+    // A URL already present in the job list is ignored.
+    let known = artery.ui_screen.initial(mixed_snap())
+    artery.ui_screen.on_snapshot(mut known)
+    assert !artery.ui_screen.on_clipboard(mut known, "https://releases.ubuntu.com/ubuntu-24.04.1-desktop-amd64.iso")
+    assert known.dialog is .None && known.toasts.len() == 0u64
+
+    // With notifications off the dialog still opens, without a toast.
+    let quiet = artery.ui_screen.initial(mixed_snap())
+    quiet.snap.settings.notify = false
+    artery.ui_screen.on_snapshot(mut quiet)
+    assert artery.ui_screen.on_clipboard(mut quiet, "https://quiet.example/q.zip")
+    assert quiet.dialog is .NewDownload && quiet.toasts.len() == 0u64
+
+    // Polling only arms while clipboard_watch is enabled.
+    let app3 = artery.ui_screen.initial(mixed_snap())
+    let sink = ui.Cmds.new<artery.ui_screen.Msg>()
+    artery.ui_screen.update(mut app3, .ClipboardPoll, mut sink)
+    assert !app3.clipboard_pending && !app3.clipboard_tick_pending
+    app3.snap.settings.clipboard_watch = true
+    artery.ui_screen.update(mut app3, .ClipboardPoll, mut sink)
+    assert app3.clipboard_pending && app3.clipboard_tick_pending
+}
+
+test "shutdown when done fires once after the queue drains without failures" {
+    let on = artery.model.Settings { shutdown_when_done: true }
+    assert artery.ui_screen.should_shutdown(on, 2u64, 0u64, 1u64, 0u64, false)
+    assert !artery.ui_screen.should_shutdown(on, 0u64, 0u64, 1u64, 0u64, false)
+    assert !artery.ui_screen.should_shutdown(on, 2u64, 1u64, 1u64, 0u64, false)
+    assert !artery.ui_screen.should_shutdown(on, 2u64, 0u64, 0u64, 0u64, false)
+    assert !artery.ui_screen.should_shutdown(on, 2u64, 0u64, 1u64, 1u64, false)
+    assert !artery.ui_screen.should_shutdown(on, 2u64, 0u64, 1u64, 0u64, true)
+    let off = artery.model.Settings { shutdown_when_done: false }
+    assert !artery.ui_screen.should_shutdown(off, 2u64, 0u64, 1u64, 0u64, false)
+
+    let snap = mixed_snap()
+    snap.settings.shutdown_when_done = true
+    let app = artery.ui_screen.initial(snap)
+    artery.ui_screen.on_snapshot(mut app)
+    assert !app.shutdown_request
+    // Complete the downloading job, cancel the paused and failed ones: queue drained, no failures.
+    app.snap.downloads[0u64].status = .Completed
+    app.snap.downloads[2u64].status = .Cancelled
+    app.snap.downloads[3u64].status = .Cancelled
+    app.snap.completed_count = 2u64
+    app.snap.failed_count = 0u64
+    artery.ui_screen.on_snapshot(mut app)
+    assert app.shutdown_request && app.shutdown_requested
+    app.shutdown_request = false
+    artery.ui_screen.on_snapshot(mut app)
+    assert !app.shutdown_request
+}
+
+test "completed detail opens the file and shows it in the folder" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row(2u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.sel == .Some(2u64)
+    assert w.a11y.node(artery.ui_screen.id_detail_secondary("cancel")) is .None
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_detail_primary() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.open_request is .Some("D:\\Downloads\\blender-4.2.0-windows-x64.zip")
+    assert artery.ui_screen.take_commands(mut app).len() == 0u64
+    app.open_request = .None
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_detail_secondary("reveal") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.reveal_request is .Some("D:\\Downloads\\blender-4.2.0-windows-x64.zip")
+
+    // Failed row keeps Retry as its primary action.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row(3u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_detail_primary() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c = artery.ui_screen.take_commands(mut app)
+    assert c.len() == 1u64
+    match c[0u64].clone() { .Retry(id) => assert id == 3u64, _ => assert false }
+}
+
+test "list toolbar clears completed and retries failed" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_clear_completed()) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_retry_failed()) is .Some(_)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_clear_completed() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c1 = artery.ui_screen.take_commands(mut app)
+    assert c1.len() == 1u64
+    match c1[0u64].clone() { .Remove(id) => assert id == 2u64, _ => assert false }
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_retry_failed() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c2 = artery.ui_screen.take_commands(mut app)
+    assert c2.len() == 1u64
+    match c2[0u64].clone() { .Retry(id) => assert id == 3u64, _ => assert false }
+
+    // Nothing to act on: the toolbar is hidden.
+    let w2 = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let app2 = artery.ui_screen.initial(empty_snap())
+    let _ = w2.step_with(app2, mut sh, outline, artery.ui_screen.draw)
+    assert w2.a11y.node(artery.ui_screen.id_clear_completed()) is .None
+    assert w2.a11y.node(artery.ui_screen.id_retry_failed()) is .None
 }
