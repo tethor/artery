@@ -19,6 +19,18 @@ retained UI toolkit (`pkg/ui`).
 - **Global speed limit** — `speed_limit_kbps` (0 = unlimited) caps aggregate throughput across all
   segment workers with a shared rate window, so a 10 MiB file at `2000` KB/s completes in ~5 s
   regardless of connection count.
+- **Per-task speed limit** — `Job.speed_limit_kbps` (KiB/s, 0 = none) paces a single job against
+  its own rate window; the tighter of the global and per-task limits wins. Set it at add time
+  (`speed_limit_kbps` in `POST /v1/add`, `--limit-kbps N`) or later with `POST /v1/speed`
+  (`{"id":<n>,"kbps":<n>}`; 0 clears it).
+- **Disk-space preflight** — before creating/truncating a destination file the engine checks the
+  destination drive has `total + 64 MiB` free and fails the job with
+  `Not enough disk space: need <size> free in <dir>` when it does not. `GET /v1/status` reports
+  `free_space` for the default download folder.
+- **SHA-256 verification** — `sha256` in `POST /v1/add` (or `--sha256 <hex>`) makes the engine hash
+  the finished file; a mismatch fails the job with `checksum mismatch: expected <exp>, got <act>`
+  and keeps the file on disk. The computed digest is exposed as `checksum` in `/v1/jobs` and
+  `/v1/status` (HLS jobs skip verification).
 - **Expert controls in the UI** — Settings exposes max concurrent downloads (1/2/3/4/6/8), the
   global speed limit (Unlimited / 1 / 5 / 10 MB/s), clipboard watch, shut down when done and
   one-click `artery://` protocol registration, plus a **Browser & diagnostics** card (paired
@@ -31,9 +43,9 @@ retained UI toolkit (`pkg/ui`).
 - **Safe filenames & duplicate detection** — existing files and other jobs' reserved paths are never
   overwritten (`file.zip`, `file (1).zip`, `file (2).zip`, keeping the extension); re-adding a URL
   that is already queued, downloading or paused in the same folder is ignored.
-- **CLI & single instance** — `artery.exe <url>` / `--add <url> [--dir <folder>] [--conns N]` hands
-  URLs to a running instance over the loopback API, or opens the UI and queues them when no instance
-  is running; `--help` prints usage.
+- **CLI & single instance** — `artery.exe <url>` / `--add <url> [--dir <folder>] [--conns N]
+  [--limit-kbps N] [--sha256 <hex>]` hands URLs to a running instance over the loopback API, or
+  opens the UI and queues them when no instance is running; `--help` prints usage.
 - **Robustness** — redirect following (signed CDN URLs; cookies kept on same-site hops), RFC 6266/5987
   `Content-Disposition` (`filename*`) and percent-decoded filenames with sanitization and collision
   suffixes, single-request streaming for single-use signed URLs and chunked responses without
@@ -121,8 +133,10 @@ Statuses: `Queued` → `Connecting` → `Downloading` → `Completed` / `Failed`
 (failed, paused and cancelled jobs can be resumed or retried; partial files are kept for resume).
 
 Command line: `artery.exe --help` lists all flags. `artery.exe https://example.com/file.zip` or
-`artery.exe --add <url> [--dir <folder>] [--conns 1-16]` queues the URL in the running instance
-through the loopback API and exits, or starts the UI and queues it when no instance is running.
+`artery.exe --add <url> [--dir <folder>] [--conns 1-16] [--limit-kbps N] [--sha256 <hex>]` queues
+the URL in the running instance through the loopback API and exits, or starts the UI and queues it
+when no instance is running (`--limit-kbps` sets a per-task speed limit, `--sha256` verifies the
+finished file).
 `artery.exe --api-only` runs the engine and local API with no window.
 
 ## Architecture
@@ -270,13 +284,14 @@ Endpoints:
 | `GET` | `/v1/health` | none | `{"ok":true,"name":"artery","version":"0.1.0","port":<n>,"paired":<bool>,"active":<n>,"queued":<n>}` |
 | `POST` | `/v1/pair` | extension origin (or `X-Artery-Extension-Id`) | Pair the browser extension; returns the current token + `"paired":"new"\|"known"` |
 | `POST` | `/v1/unpair` | `X-Artery-Token` | Forget the paired extension (`paired.json`) |
-| `GET` | `/v1/status` | `X-Artery-Token` | Paths, pairing, counts, jobs, `last_error`, last 30 log lines |
+| `GET` | `/v1/status` | `X-Artery-Token` | Paths, pairing, counts, jobs, `free_space`, `last_error`, last 30 log lines |
 | `GET` | `/v1/jobs` | `X-Artery-Token` | `{"ok":true,"jobs":[...]}` (status, bytes, error, source, header names) |
 | `GET` | `/v1/logs?tail=N` | `X-Artery-Token` | Last `N` lines of `artery.log` (default 100, cap 500) |
 | `POST` | `/v1/add` | `X-Artery-Token` | Enqueue a download; returns `201 {"id":0,"queued":true}`. Batch: `{"urls":[...]}` (same options for every URL) → `200 {"ok":true,"queued":<n>}` |
 | `POST` | `/v1/cancel` | `X-Artery-Token` | Cancel a job by id: `{"id":<n>}` → `{"ok":true,"cancelled":true}` |
 | `POST` | `/v1/pause` | `X-Artery-Token` | Pause a job by id: `{"id":<n>}` → `{"ok":true,"paused":true}` |
 | `POST` | `/v1/resume` | `X-Artery-Token` | Resume a paused job by id: `{"id":<n>}` → `{"ok":true,"resumed":true}` |
+| `POST` | `/v1/speed` | `X-Artery-Token` | Set a job's per-task speed limit: `{"id":<n>,"kbps":<n>}` (0 = unlimited) |
 | `POST` | `/v1/resolve` | `X-Artery-Token` | Resolve a Rakuten Drive transfer link into its file catalog |
 
 All errors share one envelope (with the usual HTTP status):
@@ -303,7 +318,9 @@ Codes: `UNAUTHORIZED` (401), `FORBIDDEN_ORIGIN` / `ALREADY_PAIRED` (403), `BAD_R
   "connections": 8,
   "indices": [0, 3],
   "path": "optional catalog path or file name",
-  "urls": ["optional", "batch of http(s) urls; url is ignored when non-empty"]
+  "urls": ["optional", "batch of http(s) urls; url is ignored when non-empty"],
+  "speed_limit_kbps": 0,
+  "sha256": "optional 64-hex expected SHA-256; job fails with checksum mismatch on difference"
 }
 ```
 
@@ -657,7 +674,10 @@ Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry po
 - Resume validates the stored `ETag`/`Last-Modified` and total against the new probe and sends
   `If-Range` on ranged requests; a changed remote restarts from zero (servers that send no
   validators at all can only be checked by size).
-- No checksum verification in the app (the bench harness computes BLAKE3; the UI does not).
+- SHA-256 verification only covers plain HTTP(S) downloads (HLS jobs skip it), and the UI does not
+  expose the `sha256`/`speed_limit_kbps` add options yet (use the CLI or the local API).
+- The per-task speed limit is a cooperative token-bucket-style window (1 s window); expect brief
+  bursts at the start of a window rather than strict shaping.
 
 ## License
 

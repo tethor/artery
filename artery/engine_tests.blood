@@ -845,7 +845,7 @@ test "api status_json includes paths, paired, counts, jobs and log tail" {
     let data = artery.api.StatusData { active: 1u64, queued: 2u64, completed: 3u64, failed: 4u64, downloads: dls, last_error: "HTTP 401 UNAUTHORIZED" }
     let paired = artery.pairing.Pairing { extension_id: "chrome-extension://abc", name: "Artery Download Helper", version: "0.3.0", secret: "do-not-leak", paired_at_ms: 99u64 }
     let lines: Vec<str> = ["{\"ts\":1}", "{\"ts\":2}"]
-    let body = artery.api.status_json(17890u64, paths, data, Option.Some(paired), lines)
+    let body = artery.api.status_json(17890u64, paths, data, Option.Some(paired), lines, 123456789u64)
     assert std.text.contains(body, "\"api_json\":\"/s/api.json\"")
     assert std.text.contains(body, "\"state_path\":\"/s/state.json\"")
     assert std.text.contains(body, "\"log_path\":\"/s/artery.log\"")
@@ -859,7 +859,7 @@ test "api status_json includes paths, paired, counts, jobs and log tail" {
     assert !std.text.contains(body, "token=secret")
     assert !std.text.contains(body, "do-not-leak")
     assert std.text.contains(body, "\"log_tail\":[\"{\\\"ts\\\":1}\",\"{\\\"ts\\\":2}\"]")
-    let body2 = artery.api.status_json(17890u64, paths, data, Option.None, [])
+    let body2 = artery.api.status_json(17890u64, paths, data, Option.None, [], 0u64)
     assert std.text.contains(body2, "\"paired\":null")
 }
 
@@ -1384,4 +1384,82 @@ test "api pause and resume routes require a job id" {
         .Respond(r) => assert r.status == 405u16,
         _ => assert false,
     }
+}
+
+test "space_ok, sha256 validation and checksum comparison" {
+    assert artery.engine.space_ok(0u64, 1_000_000u64)
+    assert artery.engine.space_ok(200_000_000u64, 100_000_000u64)
+    assert !artery.engine.space_ok(100_000_000u64, 100_000_000u64)
+    assert !artery.engine.space_ok(100_000_000u64, 10_000_000_000u64)
+    let ok = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert artery.engine.valid_sha256_hex(ok)
+    assert artery.engine.valid_sha256_hex("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855")
+    assert !artery.engine.valid_sha256_hex("abc")
+    assert !artery.engine.valid_sha256_hex("g3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert artery.engine.checksum_matches(ok, ok)
+    assert artery.engine.checksum_matches("ABCD", "abcd")
+    assert !artery.engine.checksum_matches("abcd", "abce")
+}
+
+test "rate_delay_ms paces a per-task speed limit" {
+    assert artery.engine.rate_delay_ms(0u64, 10_000_000u64, 100u64) == 0u64
+    assert artery.engine.rate_delay_ms(1024u64, 1024u64, 100u64) == 0u64
+    // 256 KiB/s: 200 KiB sent after 100 ms -> allowed ~25.6 KiB, excess ~174.4 KiB -> ~681 ms.
+    let d = artery.engine.rate_delay_ms(256u64, 204_800u64, 100u64)
+    assert d >= 660u64 && d <= 700u64
+}
+
+test "api add accepts sha256 and speed_limit_kbps, rejects bad sha256; /v1/speed" {
+    let auth: Vec<artery.api.AddHeader> = []
+    auth.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    auth.push(artery.api.AddHeader { name: "Content-Type", value: "application/json" })
+    let h = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let body = "{\"url\":\"https://example.com/a.bin\",\"sha256\":\"${h}\",\"speed_limit_kbps\":128}"
+    match artery.api.route("POST", "/v1/add", "", auth.clone(), body, "tok", 17890u64, false, 0u64, 0u64) {
+        .Add(p) => {
+            assert p.sha256 == h
+            assert p.speed_limit_kbps == 128u64
+            match artery.api.build_command(p) {
+                .AddChecked { sha256, speed_limit_kbps, .. } => {
+                    assert sha256 == h
+                    assert speed_limit_kbps == 128u64
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let bad = "{\"url\":\"https://example.com/a.bin\",\"sha256\":\"nothex\"}"
+    match artery.api.route("POST", "/v1/add", "", auth.clone(), bad, "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => {
+            assert r.status == 400u16
+            assert std.text.contains(r.body, "sha256 must be 64 hex characters")
+        },
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/speed", "", auth.clone(), "{\"id\":3,\"kbps\":512}", "tok", 17890u64, false, 0u64, 0u64) {
+        .SetSpeed { id, kbps } => {
+            assert id == 3u64
+            assert kbps == 512u64
+        },
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/speed", "", auth.clone(), "{\"id\":3,\"kbps\":999999999}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 400u16,
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/speed", "", auth, "{\"id\":0,\"kbps\":10}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 400u16,
+        _ => assert false,
+    }
+}
+
+test "cli parses --limit-kbps and --sha256" {
+    let args: Vec<str> = ["--add", "https://example.com/a.bin", "--limit-kbps", "256", "--sha256", "abc123"]
+    let cli = artery.cli.parse_cli_args(args)
+    assert cli.action == artery.cli.CliAction.Add
+    assert cli.limit_kbps == 256u64
+    assert cli.sha256 == "abc123"
+    assert std.text.contains(artery.cli.usage_text(), "--limit-kbps")
+    assert std.text.contains(artery.cli.usage_text(), "--sha256")
 }

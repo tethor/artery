@@ -55,7 +55,7 @@ fn send_cmd(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, mo
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, artery.sys.SysNative } {
         let args = std.os.args()
         if args.len() < 1 {
             std.sys.Stdio.eprintln("usage: bench <url> [connections] [out_dir] [plain|pause|restart] [pause_ms] [speed_kbps]")

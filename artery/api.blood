@@ -43,6 +43,16 @@ pub const VERSION: str = "0.1.0"
     /// Batch add: when non-empty, every URL is queued with the same options (dir/connections/
     /// headers) and `url` is ignored. Returns `200 {"ok":true,"queued":<n>}`.
     pub urls: Vec<str> = []
+    /// Per-task speed limit in KiB/s (`0` = only the global limit applies).
+    pub speed_limit_kbps: u64 = 0,
+    /// Expected SHA-256 hex digest; the job fails with `checksum mismatch: ...` when it differs.
+    pub sha256: str = ""
+}
+
+/// JSON body of `POST /v1/speed`.
+@derive(std.Json, Eq, Show) pub struct SpeedPayload {
+    pub id: u64 = 0,
+    pub kbps: u64 = 0,
 }
 
 /// JSON body of `POST /v1/resolve`.
@@ -120,6 +130,7 @@ pub const VERSION: str = "0.1.0"
     JsonRpc { body: str },
     Pause { id: u64 },
     Resume { id: u64 },
+    SetSpeed { id: u64, kbps: u64 },
     AddBatch(AddPayload),
 }
 
@@ -297,6 +308,13 @@ pub fn validate_add(token: str, header_token: str, origin: str, content_type: st
     if p.cookies.len() > 0 && !artery.engine.valid_header_value(p.cookies) {
         return Result.Err(.BadRequest("invalid cookies"))
     }
+    let sh = std.text.trim(p.sha256).clone()
+    if sh.len() > 0u64 && !artery.engine.valid_sha256_hex(sh.clone()) {
+        return Result.Err(.BadRequest("sha256 must be 64 hex characters"))
+    }
+    if p.speed_limit_kbps > 1_000_000u64 {
+        return Result.Err(.BadRequest("speed_limit_kbps is too large"))
+    }
     Result.Ok(AddPayload {
         url: u.clone(),
         filename: p.filename.clone(),
@@ -309,6 +327,8 @@ pub fn validate_add(token: str, header_token: str, origin: str, content_type: st
         indices: p.indices.clone(),
         path: p.path.clone(),
         urls: p.urls.clone(),
+        speed_limit_kbps: p.speed_limit_kbps,
+        sha256: sh,
     })
 }
 
@@ -322,12 +342,24 @@ pub fn build_command(p: AddPayload) -> artery.model.Command {
     for h in p.headers {
         hs.push(artery.model.Header { name: h.name.clone(), value: h.value.clone() })
     }
-    artery.model.Command.AddRequest {
-        url: p.url.clone(),
-        dir: p.dir.clone(),
-        connections: p.connections,
-        file_name: p.filename.clone(),
-        headers: hs,
+    if p.sha256.len() > 0u64 || p.speed_limit_kbps > 0u64 {
+        artery.model.Command.AddChecked {
+            url: p.url.clone(),
+            dir: p.dir.clone(),
+            connections: p.connections,
+            file_name: p.filename.clone(),
+            headers: hs,
+            sha256: p.sha256.clone(),
+            speed_limit_kbps: p.speed_limit_kbps,
+        }
+    } else {
+        artery.model.Command.AddRequest {
+            url: p.url.clone(),
+            dir: p.dir.clone(),
+            connections: p.connections,
+            file_name: p.filename.clone(),
+            headers: hs,
+        }
     }
 }
 
@@ -427,6 +459,27 @@ pub fn route(method: str, path: str, query: str, headers: Vec<AddHeader>, body: 
             return Action.Pause { id: p.id }
         }
         return Action.Resume { id: p.id }
+    }
+    if path == "/v1/speed" {
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        let ct = header_get(headers, "Content-Type")
+        match validate_envelope(token, htoken, origin, ct, body.len()) {
+            .Ok(_) => (),
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+        let p = match try std.json.decode<SpeedPayload>(body) {
+            .Ok(v) => v,
+            .Err(_) => return Action.Respond(error_response(.BadRequest("invalid json"))),
+        }
+        if p.id == 0u64 {
+            return Action.Respond(error_response(.BadRequest("id must be a job id")))
+        }
+        if p.kbps > 1_000_000u64 {
+            return Action.Respond(error_response(.BadRequest("kbps is too large")))
+        }
+        return Action.SetSpeed { id: p.id, kbps: p.kbps }
     }
     if path == "/v1/status" || path == "/v1/jobs" || path == "/v1/logs" {
         if method != "GET" { return Action.Respond(error_response(.MethodNotAllowed)) }
@@ -545,7 +598,7 @@ fn string_array_json(items: Vec<str>) -> str {
 
 /// One job in the `/v1/status` and `/v1/jobs` shape (header names only, never values).
 pub fn job_json(j: artery.model.DownloadView) -> str {
-    "{\"id\":${j.id},\"name\":\"${json_escape(j.file_name)}\",\"url\":\"${json_escape(short_url(j.url, 120u64))}\",\"status\":\"${status_name(j.status)}\",\"downloaded\":${j.downloaded},\"total\":${j.total},\"error\":\"${json_escape(j.error)}\",\"source\":\"${json_escape(j.source_kind)}\",\"headers\":${string_array_json(j.header_names.clone())}}"
+    "{\"id\":${j.id},\"name\":\"${json_escape(j.file_name)}\",\"url\":\"${json_escape(short_url(j.url, 120u64))}\",\"status\":\"${status_name(j.status)}\",\"downloaded\":${j.downloaded},\"total\":${j.total},\"error\":\"${json_escape(j.error)}\",\"source\":\"${json_escape(j.source_kind)}\",\"headers\":${string_array_json(j.header_names.clone())},\"checksum\":\"${json_escape(j.checksum)}\"}"
 }
 
 pub fn jobs_array_json(dls: Vec<artery.model.DownloadView>) -> str {
@@ -577,8 +630,8 @@ pub struct StatusData {
 }
 
 /// Full `GET /v1/status` body. Pure: the transport gathers the snapshot, pairing and log lines.
-pub fn status_json(port: u64, paths: ApiPaths, data: StatusData, paired: Option<artery.pairing.Pairing>, log_lines: Vec<str>) -> str {
-    "{\"ok\":true,\"name\":\"artery\",\"version\":\"${VERSION}\",\"port\":${port},\"api_json\":\"${json_escape(paths.api_path)}\",\"state_path\":\"${json_escape(paths.state_path)}\",\"log_path\":\"${json_escape(paths.log_path)}\",\"paired\":${paired_json(paired)},\"counts\":{\"active\":${data.active},\"queued\":${data.queued},\"completed\":${data.completed},\"failed\":${data.failed}},\"jobs\":${jobs_array_json(data.downloads)},\"last_error\":\"${json_escape(data.last_error)}\",\"log_tail\":${string_array_json(log_lines)}}"
+pub fn status_json(port: u64, paths: ApiPaths, data: StatusData, paired: Option<artery.pairing.Pairing>, log_lines: Vec<str>, free_space: u64) -> str {
+    "{\"ok\":true,\"name\":\"artery\",\"version\":\"${VERSION}\",\"port\":${port},\"api_json\":\"${json_escape(paths.api_path)}\",\"state_path\":\"${json_escape(paths.state_path)}\",\"log_path\":\"${json_escape(paths.log_path)}\",\"paired\":${paired_json(paired)},\"counts\":{\"active\":${data.active},\"queued\":${data.queued},\"completed\":${data.completed},\"failed\":${data.failed}},\"jobs\":${jobs_array_json(data.downloads)},\"free_space\":${free_space},\"last_error\":\"${json_escape(data.last_error)}\",\"log_tail\":${string_array_json(log_lines)}}"
 }
 
 /// Short, secret-free label for the request log: `extension`, `web`, `none` or `other`.
@@ -735,7 +788,7 @@ fn add_log_detail(p: AddPayload) -> str {
 }
 
 fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>)
-    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Poll, http.Tls, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Poll, http.Tls, http.HostLookup, artery.sys.SysNative } {
     let _ = std.sys.Net.set_nonblocking(conn, true) catch { _ => () }
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let deadline = std.perf.now_ns() + 5_000_000_000u64
@@ -870,7 +923,9 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
                 }
             })
             let lines = artery.log.tail(paths.log_path, 30u64)
-            Response { status: 200, body: status_json(port, paths.clone(), data, paired_now, lines) }
+            let free_dir = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> str { s.settings.dir.clone() })
+            let free_bytes = artery.sys.free_space(free_dir)
+            Response { status: 200, body: status_json(port, paths.clone(), data, paired_now, lines, free_bytes) }
         },
         .Jobs => {
             let dls = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> Vec<artery.model.DownloadView> { s.downloads.clone() })
@@ -926,6 +981,12 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
             artery.log.write_event(paths.log_path, "info", "api", "resume requested", "{\"id\":${id}}")
             Response { status: 200, body: "{\"ok\":true,\"resumed\":true}" }
         },
+        .SetSpeed { id, kbps } => {
+            let cmd = artery.model.Command.SetSpeedLimit { id, kbps }
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+            artery.log.write_event(paths.log_path, "info", "api", "speed limit requested", "{\"id\":${id},\"kbps\":${kbps}}")
+            Response { status: 200, body: "{\"ok\":true,\"id\":${id},\"speed_limit_kbps\":${kbps}}" }
+        },
         .AddBatch(p) => {
             let count = p.urls.len()
             for u in p.urls {
@@ -933,7 +994,7 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
                     let cmd = artery.model.Command.AddResolved { url: u.clone(), indices: p.indices.clone(), dir: p.dir.clone(), connections: p.connections }
                     std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
                 } else {
-                    let one = AddPayload { url: u.clone(), filename: "", referrer: p.referrer.clone(), user_agent: p.user_agent.clone(), cookies: p.cookies.clone(), headers: p.headers.clone(), dir: p.dir.clone(), connections: p.connections, indices: [], path: "", urls: [] }
+                    let one = AddPayload { url: u.clone(), filename: "", referrer: p.referrer.clone(), user_agent: p.user_agent.clone(), cookies: p.cookies.clone(), headers: p.headers.clone(), dir: p.dir.clone(), connections: p.connections, indices: [], path: "", urls: [], speed_limit_kbps: p.speed_limit_kbps, sha256: "" }
                     let cmd = build_command(one)
                     std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
                 }
@@ -950,7 +1011,7 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
 /// connections, keeps `Snapshot.api_port`/`api_online` in sync, and removes `api.json` on a clean
 /// exit. Returns the bound port (`0` if none was free).
 pub fn serve(paths: ApiPaths, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, announce: bool) -> u16
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Stdio, std.sys.Poll, http.Tls, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Stdio, std.sys.Poll, http.Tls, http.HostLookup, artery.sys.SysNative } {
     let listener = match open_listener() {
         .Some(fd) => fd,
         .None => return 0u16,
@@ -1017,7 +1078,7 @@ fn paired_flag(paired_path: str) -> bool needs { std.sys.Fs } {
 /// Hands `urls` to an already running Artery instance discovered through `api_path`. Returns
 /// `.NoInstance` when `api.json` is missing/stale or nothing answers `/v1/health`, `.Queued`
 /// when every URL was accepted, and `.Failed` when the API was reachable but a request failed.
-pub fn handoff_to_running(api_path: str, urls: Vec<str>, dir: str, conns: u64) -> Handoff
+pub fn handoff_to_running(api_path: str, urls: Vec<str>, dir: str, conns: u64, speed_limit_kbps: u64, sha256: str) -> Handoff
     needs { std.sys.Fs, std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
     let text = std.sys.Fs.read_text(api_path) catch { _ => return .NoInstance }
     let info = std.json.decode<ApiInfo>(text) catch { _ => return .NoInstance }
@@ -1029,7 +1090,7 @@ pub fn handoff_to_running(api_path: str, urls: Vec<str>, dir: str, conns: u64) -
     }
     let failed = false
     for u in urls {
-        let body = std.json.encode<AddPayload>(AddPayload { url: u.clone(), dir: dir.clone(), connections: conns })
+        let body = std.json.encode<AddPayload>(AddPayload { url: u.clone(), dir: dir.clone(), connections: conns, speed_limit_kbps, sha256: sha256.clone() })
         let hs: Vec<artery.model.Header> = []
         hs.push(artery.model.Header { name: "X-Artery-Token", value: info.token.clone() })
         hs.push(artery.model.Header { name: "Content-Type", value: "application/json" })
