@@ -30,6 +30,15 @@ const MAX_HEAD_BYTES: u64 = 16_384
     pub dir: str = ""
     /// Connections per download; 0 uses the engine's configured default.
     pub connections: u64 = 0
+    /// Rakuten Drive transfer URLs only: 0-based catalog indices to enqueue.
+    pub indices: Vec<u64> = []
+    /// Rakuten Drive transfer URLs only: catalog path (or file name) to enqueue instead of indices.
+    pub path: str = ""
+}
+
+/// JSON body of `POST /v1/resolve`.
+@derive(std.Json, Eq, Show) pub struct ResolvePayload {
+    pub url: str = ""
 }
 
 /// Contents of `api.json` (the running instance's port and bearer token).
@@ -51,11 +60,14 @@ const MAX_HEAD_BYTES: u64 = 16_384
     pub body: str,
 }
 
-/// Result of routing one request: either a direct HTTP response or a validated add payload
-/// that the transport layer enqueues into the engine command queue.
+/// Result of routing one request: either a direct HTTP response or a validated action that the
+/// transport layer performs (enqueue a direct job, enqueue Rakuten catalog entries, or resolve a
+/// transfer link).
 @derive(std.Eq, Show) pub enum Action {
     Respond(Response),
     Add(AddPayload),
+    Resolve { url: str },
+    AddResolved { url: str, indices: Vec<u64>, path: str, dir: str, connections: u64 },
 }
 
 @derive(Eq) pub struct RequestHead {
@@ -164,9 +176,9 @@ pub fn find_head_end(bytes: [u8]) -> u64 {
 
 // ───────────────────────────── request validation ─────────────────────────────
 
-/// Validates a `POST /v1/add` request and decodes its body. Pure: used by both the transport
-/// loop and unit tests.
-pub fn validate_add(token: str, header_token: str, origin: str, content_type: str, body_len: u64, body: str) -> Result<AddPayload, ApiError> {
+/// Token, Origin allowlist, body-size and Content-Type checks shared by `POST /v1/add` and
+/// `POST /v1/resolve`.
+pub fn validate_envelope(token: str, header_token: str, origin: str, content_type: str, body_len: u64) -> Result<(), ApiError> {
     if token.len() == 0 || header_token != token { return Result.Err(.Unauthorized) }
     if origin.len() > 0 {
         if !(origin.starts_with("chrome-extension://") || origin.starts_with("moz-extension://")) {
@@ -177,6 +189,16 @@ pub fn validate_add(token: str, header_token: str, origin: str, content_type: st
     let ct = lower_trim(content_type)
     if ct.len() > 0 && !ct.starts_with("application/json") {
         return Result.Err(.UnsupportedMediaType)
+    }
+    Result.Ok(())
+}
+
+/// Validates a `POST /v1/add` request and decodes its body. Pure: used by both the transport
+/// loop and unit tests.
+pub fn validate_add(token: str, header_token: str, origin: str, content_type: str, body_len: u64, body: str) -> Result<AddPayload, ApiError> {
+    match validate_envelope(token, header_token, origin, content_type, body_len) {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
     }
     let p = match try std.json.decode<AddPayload>(body) {
         .Ok(v) => v,
@@ -209,6 +231,8 @@ pub fn validate_add(token: str, header_token: str, origin: str, content_type: st
         headers: p.headers.clone(),
         dir: p.dir.clone(),
         connections: p.connections,
+        indices: p.indices.clone(),
+        path: p.path.clone(),
     })
 }
 
@@ -258,12 +282,86 @@ pub fn route(method: str, path: str, headers: Vec<AddHeader>, body: str, token: 
         let origin = header_get(headers, "Origin")
         let ct = header_get(headers, "Content-Type")
         match validate_add(token, htoken, origin, ct, body.len(), body) {
-            .Ok(p) => Action.Add(p),
+            .Ok(p) => {
+                if artery.rakuten.parse_transfer_url(p.url).len() > 0 {
+                    Action.AddResolved { url: p.url.clone(), indices: p.indices.clone(), path: p.path.clone(), dir: p.dir.clone(), connections: p.connections }
+                } else {
+                    Action.Add(p)
+                }
+            },
             .Err(e) => Action.Respond(error_response(e)),
         }
+    } else if path == "/v1/resolve" {
+        if method != "POST" {
+            return Action.Respond(Response { status: 405, body: "{\"ok\":false,\"error\":\"method not allowed\"}" })
+        }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        let ct = header_get(headers, "Content-Type")
+        match validate_envelope(token, htoken, origin, ct, body.len()) {
+            .Ok(_) => (),
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+        let p = match try std.json.decode<ResolvePayload>(body) {
+            .Ok(v) => v,
+            .Err(_) => return Action.Respond(Response { status: 400, body: "{\"ok\":false,\"error\":\"bad request\"}" }),
+        }
+        if artery.rakuten.parse_transfer_url(p.url).len() == 0 {
+            return Action.Respond(Response { status: 400, body: "{\"ok\":false,\"error\":\"not a rakuten drive transfer url\"}" })
+        }
+        return Action.Resolve { url: std.text.trim(p.url).clone() }
     } else {
         Action.Respond(Response { status: 404, body: "{\"ok\":false,\"error\":\"not found\"}" })
     }
+}
+
+fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+fn json_escape(s: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = bytes[i]
+        if b == 34u8 || b == 92u8 || b < 32u8 {
+            if i > run_start { std.text.push(mut out, s[run_start..i]) }
+            if b == 34u8 {
+                std.text.push(mut out, "\\\"")
+            } else if b == 92u8 {
+                std.text.push(mut out, "\\\\")
+            } else {
+                std.text.push(mut out, "\\u00")
+                std.text.push_byte(mut out, hex_nibble(b >> 4u8))
+                std.text.push_byte(mut out, hex_nibble(b & 15u8))
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < s.len() { std.text.push(mut out, s[run_start..s.len()]) }
+    out
+}
+
+/// JSON error body with an escaped message.
+pub fn error_json_text(message: str) -> str {
+    "{\"ok\":false,\"error\":\"${json_escape(message)}\"}"
+}
+
+/// Response body of `POST /v1/resolve`: catalog totals and the `{path,size}` file list.
+pub fn resolve_json(cat: artery.rakuten.Catalog) -> str {
+    let out = "{\"key\":\"${json_escape(cat.key)}\",\"total_files\":${cat.total_files},\"total_size\":${cat.total_size},\"expires_at\":${cat.expires_at},\"files\":["
+    let i: u64 = 0
+    while i < cat.files.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        let f = cat.files[i]
+        std.text.push(mut out, "{\"path\":\"${json_escape(f.path)}\",\"size\":${f.size}}")
+        i += 1u64
+    }
+    std.text.push(mut out, "]}")
+    out
 }
 
 // ───────────────────────────── token & transport ─────────────────────────────
@@ -339,6 +437,7 @@ fn status_text(code: u16) -> str {
     if code == 405u16 { return "Method Not Allowed" }
     if code == 413u16 { return "Payload Too Large" }
     if code == 415u16 { return "Unsupported Media Type" }
+    if code == 502u16 { return "Bad Gateway" }
     "Error"
 }
 
@@ -348,7 +447,7 @@ fn status_text(code: u16) -> str {
 }
 
 fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>)
-    needs { std.sys.Net, std.tasks.Tasks } {
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup } {
     let _ = std.sys.Net.set_nonblocking(conn, true) catch { _ => () }
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let deadline = std.perf.now_ns() + 5_000_000_000u64
@@ -401,13 +500,51 @@ fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex
             std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
             send_response(conn, Response { status: 201, body: "{\"id\":0,\"queued\":true}" })
         },
+        .Resolve { url } => {
+            match artery.rakuten.fetch_catalog(url) {
+                .Ok(cat) => send_response(conn, Response { status: 200, body: resolve_json(cat) }),
+                .Err(e) => {
+                    let code = if e.expired { 404u16 } else { 502u16 }
+                    send_response(conn, Response { status: code, body: error_json_text(e.message) })
+                },
+            }
+        },
+        .AddResolved { url, indices, path, dir, connections } => {
+            let idx = indices.clone()
+            let err = ""
+            if idx.len() == 0 && path.len() > 0 {
+                match artery.rakuten.fetch_catalog(url) {
+                    .Ok(cat) => {
+                        let i: u64 = 0
+                        while i < cat.files.len() {
+                            let fp = cat.files[i].path
+                            if fp == path || artery.rakuten.basename(fp) == path {
+                                idx.push(i)
+                                break
+                            }
+                            i += 1u64
+                        }
+                        if idx.len() == 0 { err = "file not found in transfer" }
+                    },
+                    .Err(e) => { err = e.message.clone() },
+                }
+            }
+            if idx.len() == 0 && err.len() == 0 { err = "specify indices (or path)" }
+            if err.len() > 0 {
+                send_response(conn, Response { status: 400, body: error_json_text(err) })
+            } else {
+                let cmd = artery.model.Command.AddResolved { url: url.clone(), indices: idx.clone(), dir: dir.clone(), connections }
+                std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+                send_response(conn, Response { status: 201, body: "{\"id\":0,\"queued\":true,\"count\":${idx.len()}}" })
+            }
+        },
     }
 }
 
 /// Runs the loopback API until `stop` becomes true. Writes `api.json` before accepting
 /// connections and removes it on a clean exit. Returns the bound port (`0` if none was free).
 pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, announce: bool) -> u16
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Stdio, std.sys.Poll, http.Tls, http.HostLookup } {
     let listener = match open_listener() {
         .Some(fd) => fd,
         .None => return 0u16,
@@ -443,61 +580,10 @@ pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.mode
 
 // ───────────────────────────── CLI handoff client ─────────────────────────────
 
-@derive(Eq, Show) pub struct HttpReply {
-    pub status: u16,
-    pub body: str,
-}
-
 @derive(Eq, Show) pub enum Handoff {
     NoInstance,
     Queued,
     Failed,
-}
-
-fn client_with_headers(move req: http.ClientRequest, headers: Vec<artery.model.Header>) -> http.ClientRequest fails { http.InvalidHeader } {
-    let cur: http.ClientRequest = move req
-    for h in headers {
-        cur = cur.with_header(h.name, h.value)?
-    }
-    cur
-}
-
-/// Minimal buffered HTTP request used for local API calls (health checks and `--add` handoff).
-/// Empty `body` sends a GET; a non-empty body sends a JSON POST. Returns `None` on any
-/// connection or protocol error.
-pub fn http_request(url: str, headers: Vec<artery.model.Header>, body: str) -> Option<HttpReply>
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
-    let req0 = if body.len() > 0 { http.ClientRequest.post(url) } else { http.ClientRequest.get(url) }
-    let req1 = if body.len() > 0 { req0.with_json_body(body.clone()) } else { req0 }
-    let req2 = match try client_with_headers(req1, headers) {
-        .Ok(v) => v,
-        .Err(_) => return Option.None,
-    }
-    let req = req2.with_timeout(http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, total_ms: 10_000, idle_ms: 5_000 })
-    let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 16_384 }
-    let s = match try http.HttpStream.open(req, cfg) {
-        .Ok(v) => v,
-        .Err(_) => return Option.None,
-    }
-    let status = http.HttpStream.status(s)
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let reading = true
-    while reading {
-        let chunk_opt: Option<Vec<u8>> = http.HttpStream.next_chunk(mut s) catch { _ => { reading = false; Option.None } }
-        match chunk_opt {
-            .Some(chunk) => {
-                if buf.len() + chunk.len() > 1_048_576u64 {
-                    reading = false
-                } else {
-                    buf.push_bytes(chunk.view_of())
-                }
-            },
-            .None => { reading = false },
-        }
-    }
-    http.HttpStream.close(move s)
-    let text = std.bytes.Bytes.into_str_lossy(move buf)
-    Option.Some(HttpReply { status, body: text })
 }
 
 /// Hands `urls` to an already running Artery instance discovered through `api_path`. Returns
@@ -509,7 +595,7 @@ pub fn handoff_to_running(api_path: str, urls: Vec<str>, dir: str, conns: u64) -
     let info = std.json.decode<ApiInfo>(text) catch { _ => return .NoInstance }
     if info.port == 0u64 || info.token.len() == 0 { return .NoInstance }
     let base = "http://127.0.0.1:${info.port}"
-    match http_request("${base}/v1/health", [], "") {
+    match artery.rakuten.http_request("${base}/v1/health", [], "") {
         .Some(r) => { if r.status != 200u16 { return .NoInstance } },
         .None => return .NoInstance,
     }
@@ -519,7 +605,7 @@ pub fn handoff_to_running(api_path: str, urls: Vec<str>, dir: str, conns: u64) -
         let hs: Vec<artery.model.Header> = []
         hs.push(artery.model.Header { name: "X-Artery-Token", value: info.token.clone() })
         hs.push(artery.model.Header { name: "Content-Type", value: "application/json" })
-        match http_request("${base}/v1/add", hs, body) {
+        match artery.rakuten.http_request("${base}/v1/add", hs, body) {
             .Some(r) => {
                 if r.status == 201u16 || r.status == 200u16 {
                     std.sys.Stdio.eprintln("queued: $u -> job 0")

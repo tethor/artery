@@ -29,6 +29,42 @@ pub fn main() -> u8 {
             let _ = std.sys.Stdio.write_out(out) catch { _ => () }
             return 0u8
         }
+        // `--resolve <url>`: print the catalog of a Rakuten Drive transfer and exit.
+        if cli.action is .Resolve {
+            match artery.rakuten.fetch_catalog(cli.resolve_url) {
+                .Ok(cat) => {
+                    let out: [u8] = artery.rakuten.format_catalog(cat, 20u64)
+                    let _ = std.sys.Stdio.write_out(out) catch { _ => () }
+                    let hint: [u8] = "Queue files with: POST /v1/add {url, indices:[...]} or tools/rakuten-drive.mjs --add <index|all>\n"
+                    let _ = std.sys.Stdio.write_out(hint) catch { _ => () }
+                    return 0u8
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1u8
+                },
+            }
+        }
+        // A Rakuten Drive transfer link passed to `--add`/positionally is never expanded to all
+        // files: print the catalog and a hint to pick indices instead.
+        if cli.urls.len() > 0 {
+            let key = artery.rakuten.parse_transfer_url(cli.urls[0])
+            if key.len() > 0 {
+                match artery.rakuten.fetch_catalog(cli.urls[0]) {
+                    .Ok(cat) => {
+                        let out: [u8] = artery.rakuten.format_catalog(cat, 20u64)
+                        let _ = std.sys.Stdio.write_out(out) catch { _ => () }
+                        let hint: [u8] = "hint: this is a Rakuten Drive transfer; choose files with POST /v1/add {url, indices:[...]} or tools/rakuten-drive.mjs --add <index|all>\n"
+                        let _ = std.sys.Stdio.write_out(hint) catch { _ => () }
+                        return 0u8
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("error: ${e.message}")
+                        return 1u8
+                    },
+                }
+            }
+        }
         let api_only = cli.action is .ApiOnly
         let dir = default_download_dir()
         let sdir = state_dir()

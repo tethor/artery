@@ -1,0 +1,406 @@
+/// Rakuten Drive transfer support: pure URL/JSON parsing plus the HTTP calls that resolve a
+/// public transfer link into a file catalog and signed CDN URLs.
+///
+/// The transfer page (`https://www.rakuten-drive.com/transfer/download/<KEY>`) is a single-page
+/// app; the same JSON API works without a browser session:
+///   1. `POST https://api.rakuten-drive.com/transfer/v1/key/relay/query/<KEY>` -> transfer metadata
+///   2. `GET  {server}v1/link/<KEY>/list?start_pos=S&end_pos=E&transfer_id=...` -> files (200/page)
+///   3. `POST {server}v1/link/<KEY>/view` `{path,size,user_id,app_version,os_type}` -> signed CDN URL
+namespace artery.rakuten
+
+pub const API_ORIGIN: str = "https://api.rakuten-drive.com"
+pub const SITE_ORIGIN: str = "https://www.rakuten-drive.com"
+pub const SITE_REFERER: str = "https://www.rakuten-drive.com/"
+pub const BROWSER_UA: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+pub const APP_VERSION: str = "v21.11.10"
+pub const PAGE_SIZE: u64 = 200
+pub const MAX_FILES: u64 = 5000
+const HTTP_ATTEMPTS: u64 = 3
+
+@derive(std.Json, Eq, Show) pub struct CatalogFile {
+    pub path: str = ""
+    pub size: u64 = 0
+    pub key: str = ""
+}
+
+@derive(std.Json, Eq, Show) pub struct Catalog {
+    pub key: str = ""
+    pub transfer_id: str = ""
+    pub user_id: str = ""
+    pub server: str = ""
+    pub title: str = ""
+    pub total_files: u64 = 0
+    pub total_size: u64 = 0
+    pub expires_at: u64 = 0
+    pub files: Vec<CatalogFile> = []
+}
+
+/// Subset of the relay/query response we use (unknown keys are ignored by the decoder).
+@derive(std.Json, Eq, Show) pub struct QueryInfo {
+    pub transfer_id: str = ""
+    pub user_id: str = ""
+    pub server: str = ""
+    pub summary: str = ""
+    pub file_count: u64 = 0
+    pub file_size: u64 = 0
+    pub expires_at: u64 = 0
+}
+
+@derive(Eq, Show) pub struct RakutenError {
+    pub message: str,
+    pub expired: bool,
+}
+
+@derive(Eq, Show) pub struct HttpReply {
+    pub status: u16,
+    pub body: str,
+}
+
+@derive(std.Json) priv struct ListResponse {
+    pub files: Vec<CatalogFile> = []
+}
+
+@derive(std.Json) priv struct ViewResponse {
+    pub url: str = ""
+}
+
+@derive(std.Json) priv struct ViewRequest {
+    pub path: str
+    pub size: u64
+    pub user_id: str
+    pub app_version: str = APP_VERSION
+    pub os_type: str = "web"
+}
+
+// ───────────────────────────── pure parsing ─────────────────────────────
+
+fn is_key_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+}
+
+/// Extracts the transfer key from a Rakuten Drive transfer link
+/// (`/transfer/download/<KEY>`, `/dl/<KEY>`, optional trailing slash/query/fragment). Returns
+/// `""` when the URL is not a transfer link. Accepts a bare key as well.
+pub fn parse_transfer_url(url: str) -> str {
+    let u = std.text.trim(url)
+    if u.len() == 0 { return "" }
+    let q = std.text.find(u, "?") catch { _ => u.len() }
+    let h = std.text.find(u, "#") catch { _ => u.len() }
+    let end = if q < h { q } else { h }
+    let clean = u[0..end]
+    let marker1 = "/transfer/download/"
+    let marker2 = "/dl/"
+    let m1 = std.text.find(clean, marker1) catch { _ => clean.len() }
+    let m2 = std.text.find(clean, marker2) catch { _ => clean.len() }
+    let pos: u64 = if m1 < clean.len() {
+        m1 + marker1.len()
+    } else if m2 < clean.len() {
+        m2 + marker2.len()
+    } else if (std.text.find(clean, "/") catch { _ => clean.len() }) >= clean.len() {
+        // Bare key (no slash, no scheme).
+        0u64
+    } else {
+        return ""
+    }
+    let rest = clean[pos..clean.len()]
+    let slash = std.text.find(rest, "/") catch { _ => rest.len() }
+    let key = rest[0..slash]
+    if key.len() == 0 || key.len() > 64u64 { return "" }
+    let bytes: [u8] = key
+    for i in 0..key.len() {
+        if !is_key_byte(bytes[i]) { return "" }
+    }
+    key.clone()
+}
+
+pub fn parse_query_json(body: str) -> QueryInfo {
+    std.json.decode<QueryInfo>(body) catch { _ => QueryInfo {} }
+}
+
+pub fn parse_list_json(body: str) -> Vec<CatalogFile> {
+    match try std.json.decode<ListResponse>(body) {
+        .Ok(r) => r.files.clone(),
+        .Err(_) => [],
+    }
+}
+
+pub fn parse_view_json(body: str) -> str {
+    let r = std.json.decode<ViewResponse>(body) catch { _ => return "" }
+    r.url
+}
+
+/// File name from a catalog path: takes the last `/` or `\` segment, strips trailing
+/// separators and replaces characters that are unsafe in file names.
+pub fn basename(path: str) -> str {
+    let p0 = std.text.trim(path)
+    let end = p0.len()
+    let e = end
+    while e > 0u64 && (p0.byte(e - 1u64) == 47u8 || p0.byte(e - 1u64) == 92u8) { e -= 1u64 }
+    let p = p0[0..e]
+    let len = p.len()
+    if len == 0 { return "download.bin" }
+    let bs = std.text.rfind(p, "\\") catch { _ => len }
+    let fs = std.text.rfind(p, "/") catch { _ => len }
+    let slash = if bs < len && (fs >= len || bs > fs) { bs } else { fs }
+    let raw = if slash >= len { p } else { p[slash + 1..len] }
+    if raw.len() == 0 { return "download.bin" }
+    let out = ""
+    let bytes: [u8] = raw
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = bytes[i]
+        let bad = b < 32u8 || b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8
+        if bad {
+            if i > run_start { std.text.push(mut out, raw[run_start..i]) }
+            std.text.push_byte(mut out, 95u8)
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < raw.len() { std.text.push(mut out, raw[run_start..raw.len()]) }
+    let t = std.text.trim(out)
+    if t.len() == 0 || t == "." || t == ".." { return "download.bin" }
+    t.clone()
+}
+
+/// URL for one page of the file listing (`end` is inclusive).
+pub fn build_list_url(server: str, key: str, transfer_id: str, start: u64, end: u64) -> str {
+    let s = std.text.trim_end(server)
+    let base = if s.ends_with("/") { s.clone() } else { "${s}/" }
+    "${base}v1/link/${key}/list?start_pos=${start}&end_pos=${end}&transfer_id=${transfer_id}"
+}
+
+pub fn build_view_url(server: str, key: str) -> str {
+    let s = std.text.trim_end(server)
+    let base = if s.ends_with("/") { s.clone() } else { "${s}/" }
+    "${base}v1/link/${key}/view"
+}
+
+/// Request headers the Rakuten Drive web app sends (also forwarded to Artery jobs).
+pub fn headers() -> Vec<artery.model.Header> {
+    let hs: Vec<artery.model.Header> = []
+    hs.push(artery.model.Header { name: "Origin", value: SITE_ORIGIN })
+    hs.push(artery.model.Header { name: "Referer", value: SITE_REFERER })
+    hs.push(artery.model.Header { name: "User-Agent", value: BROWSER_UA })
+    hs.push(artery.model.Header { name: "Accept", value: "application/json, text/plain, */*" })
+    hs
+}
+
+/// Summary text for CLI output: totals plus the first `limit` files (1-based indices).
+pub fn format_catalog(cat: Catalog, limit: u64) -> str {
+    let out = ""
+    std.text.push(mut out, "${cat.total_files} files, ${cat.total_size} bytes (${format_bytes(cat.total_size)})\n")
+    let n = if limit < cat.files.len() { limit } else { cat.files.len() }
+    let i: u64 = 0
+    while i < n {
+        let f = cat.files[i]
+        std.text.push(mut out, "[${i + 1u64}] ${basename(f.path)}  ${format_bytes(f.size)}  ${f.path}\n")
+        i += 1u64
+    }
+    if cat.files.len() > n {
+        std.text.push(mut out, "... ${cat.files.len() - n} more\n")
+    }
+    out
+}
+
+pub fn format_bytes(n: u64) -> str {
+    if n >= 1_073_741_824u64 {
+        let whole = n / 1_073_741_824u64
+        let frac = (n % 1_073_741_824u64) * 100u64 / 1_073_741_824u64
+        return "${whole}.${frac} GiB"
+    }
+    if n >= 1_048_576u64 {
+        let whole = n / 1_048_576u64
+        let frac = (n % 1_048_576u64) * 100u64 / 1_048_576u64
+        return "${whole}.${frac} MiB"
+    }
+    if n >= 1024u64 {
+        let whole = n / 1024u64
+        let frac = (n % 1024u64) * 100u64 / 1024u64
+        return "${whole}.${frac} KiB"
+    }
+    "${n} B"
+}
+
+// ───────────────────────────── HTTP ─────────────────────────────
+
+fn client_with_headers(move req: http.ClientRequest, headers: Vec<artery.model.Header>) -> http.ClientRequest fails { http.InvalidHeader } {
+    let cur: http.ClientRequest = move req
+    for h in headers {
+        cur = cur.with_header(h.name, h.value)?
+    }
+    cur
+}
+
+/// Minimal buffered HTTP request used for the Rakuten API and local API calls. Empty `body`
+/// sends a GET; a non-empty body sends a JSON POST. Returns `None` on connection/protocol errors.
+pub fn http_request(url: str, headers: Vec<artery.model.Header>, body: str) -> Option<HttpReply>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let req0 = if body.len() > 0 { http.ClientRequest.post(url) } else { http.ClientRequest.get(url) }
+    let req1 = if body.len() > 0 { req0.with_json_body(body.clone()) } else { req0 }
+    let req2 = match try client_with_headers(req1, headers) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let req = req2.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 20_000, idle_ms: 5_000 })
+    let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 16_384 }
+    let s = match try http.HttpStream.open(req, cfg) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let status = http.HttpStream.status(s)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let reading = true
+    while reading {
+        let chunk_opt: Option<Vec<u8>> = http.HttpStream.next_chunk(mut s) catch { _ => { reading = false; Option.None } }
+        match chunk_opt {
+            .Some(chunk) => {
+                if buf.len() + chunk.len() > 4_194_304u64 {
+                    reading = false
+                } else {
+                    buf.push_bytes(chunk.view_of())
+                }
+            },
+            .None => { reading = false },
+        }
+    }
+    http.HttpStream.close(move s)
+    let text = std.bytes.Bytes.into_str_lossy(move buf)
+    Option.Some(HttpReply { status, body: text })
+}
+
+fn with_json_header(headers: Vec<artery.model.Header>) -> Vec<artery.model.Header> {
+    let hs = headers.clone()
+    hs.push(artery.model.Header { name: "Content-Type", value: "application/json" })
+    hs
+}
+
+fn http_retry(url: str, headers: Vec<artery.model.Header>, body: str) -> Option<HttpReply>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let attempt: u64 = 0
+    while attempt < HTTP_ATTEMPTS {
+        match http_request(url, headers.clone(), body.clone()) {
+            .Some(r) => {
+                if r.status >= 500u16 || r.status == 429u16 || r.status == 408u16 {
+                    attempt += 1
+                    if attempt < HTTP_ATTEMPTS {
+                        let _ = std.tasks.sleep(std.time.millis(400)) catch { _ => () }
+                    }
+                } else {
+                    return Option.Some(r)
+                }
+            },
+            .None => {
+                attempt += 1
+                if attempt < HTTP_ATTEMPTS {
+                    let _ = std.tasks.sleep(std.time.millis(400)) catch { _ => () }
+                }
+            },
+        }
+    }
+    Option.None
+}
+
+fn expired_error() -> RakutenError {
+    RakutenError { message: "This transfer link has expired or does not exist.", expired: true }
+}
+
+// ───────────────────────────── catalog & signed URLs ─────────────────────────────
+
+/// Fetches the catalog for a Rakuten Drive transfer link: query metadata, then paginate the file
+/// listing in pages of `PAGE_SIZE` (up to `MAX_FILES` entries, 3 attempts per request).
+pub fn fetch_catalog(url: str) -> Result<Catalog, RakutenError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let key = parse_transfer_url(url)
+    if key.len() == 0 {
+        return Result.Err(RakutenError { message: "Not a Rakuten Drive transfer link.", expired: false })
+    }
+    let query_url = "${API_ORIGIN}/transfer/v1/key/relay/query/${key}"
+    let qr = match http_retry(query_url, with_json_header(headers()), "{}") {
+        .Some(r) => r,
+        .None => return Result.Err(RakutenError { message: "Could not reach Rakuten Drive (network error).", expired: false }),
+    }
+    if qr.status == 404u16 || qr.status == 410u16 || qr.status == 400u16 || qr.status == 401u16 || qr.status == 403u16 {
+        return Result.Err(expired_error())
+    }
+    if qr.status != 200u16 {
+        return Result.Err(RakutenError { message: "Rakuten Drive returned HTTP ${qr.status}.", expired: false })
+    }
+    let info = parse_query_json(qr.body)
+    if info.server.len() == 0 || info.transfer_id.len() == 0 {
+        return Result.Err(expired_error())
+    }
+    let total = if info.file_count > MAX_FILES { MAX_FILES } else { info.file_count }
+    let files: Vec<CatalogFile> = []
+    let start: u64 = 0
+    let guard: u64 = 0
+    while files.len() < total && guard < 100u64 {
+        let end = if start + PAGE_SIZE > total { total - 1u64 } else { start + PAGE_SIZE - 1u64 }
+        let list_url = build_list_url(info.server, key, info.transfer_id, start, end)
+        let lr = match http_retry(list_url, headers(), "") {
+            .Some(r) => r,
+            .None => return Result.Err(RakutenError { message: "Could not reach Rakuten Drive (network error).", expired: false }),
+        }
+        if lr.status == 404u16 || lr.status == 410u16 || lr.status == 401u16 || lr.status == 403u16 {
+            return Result.Err(expired_error())
+        }
+        if lr.status != 200u16 {
+            return Result.Err(RakutenError { message: "Rakuten Drive returned HTTP ${lr.status}.", expired: false })
+        }
+        let batch = parse_list_json(lr.body)
+        if batch.len() == 0 { break }
+        let before = files.len()
+        for f in batch {
+            if files.len() < total { files.push(f.clone()) }
+        }
+        let added = files.len() - before
+        if added == 0 { break }
+        start += added
+        guard += 1u64
+    }
+    Result.Ok(Catalog {
+        key: key.clone(),
+        transfer_id: info.transfer_id.clone(),
+        user_id: info.user_id.clone(),
+        server: info.server.clone(),
+        title: info.summary.clone(),
+        total_files: info.file_count,
+        total_size: info.file_size,
+        expires_at: info.expires_at,
+        files: files,
+    })
+}
+
+/// Resolves a signed CDN URL for one catalog entry.
+pub fn view_url(cat: Catalog, index: u64) -> Result<str, RakutenError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    if index >= cat.files.len() {
+        return Result.Err(RakutenError { message: "File index out of range.", expired: false })
+    }
+    let f = cat.files[index]
+    view_for(cat.key, cat.user_id, cat.server, f.path, f.size)
+}
+
+/// Resolves a signed CDN URL from the stored job metadata (`Source.Rakuten`), so persisted jobs
+/// re-resolve on resume instead of storing an expiring URL.
+pub fn view_for(key: str, user_id: str, server: str, path: str, size: u64) -> Result<str, RakutenError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let body = std.json.encode<ViewRequest>(ViewRequest { path: path.clone(), size, user_id: user_id.clone() })
+    let url = build_view_url(server, key)
+    let r = match http_retry(url, with_json_header(headers()), body) {
+        .Some(v) => v,
+        .None => return Result.Err(RakutenError { message: "Could not reach Rakuten Drive (network error).", expired: false }),
+    }
+    if r.status == 404u16 || r.status == 410u16 || r.status == 401u16 || r.status == 403u16 {
+        return Result.Err(expired_error())
+    }
+    if r.status != 200u16 {
+        return Result.Err(RakutenError { message: "Rakuten Drive returned HTTP ${r.status}.", expired: false })
+    }
+    let signed = parse_view_json(r.body)
+    if signed.len() == 0 {
+        return Result.Err(RakutenError { message: "Rakuten Drive did not return a download URL.", expired: false })
+    }
+    Result.Ok(signed)
+}
