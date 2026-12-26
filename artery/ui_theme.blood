@@ -18,6 +18,10 @@ pub struct Palette {
     pub faint: ui.Color
     pub accent: ui.Color
     pub accent_hover: ui.Color
+    pub accent_pressed: ui.Color
+    pub accent_soft: ui.Color
+    pub on_accent: ui.Color
+    pub focus: ui.Color
     pub accent_text: ui.Color
     pub ok: ui.Color
     pub ok_text: ui.Color
@@ -31,7 +35,162 @@ pub struct Palette {
     pub scrim: ui.Color
 }
 
-pub fn palette(dark: bool) -> Palette {
+pub const ACCENT_COUNT: u64 = 5u64
+
+/// Accent color tokens for one scheme (base, hover, pressed, soft tint, on-accent ink, focus ring,
+/// and accent-colored text for dark/light surfaces).
+pub struct AccentTokens {
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_pressed: ui.Color
+    pub accent_soft: ui.Color
+    pub on_accent: ui.Color
+    pub focus: ui.Color
+    pub accent_text: ui.Color
+}
+
+/// Raw sRGB hex values behind an accent scheme. Base/hover/pressed/on-accent are shared by dark
+/// and light; `text_*` are the accent-colored text shades for each surface.
+struct AccentSpec {
+    base: u32
+    hover_dark: u32
+    pressed_dark: u32
+    hover_light: u32
+    pressed_light: u32
+    text_dark: u32
+    text_light: u32
+    on: u32
+}
+
+pub fn accent_index(index: u64) -> u64 {
+    if index < ACCENT_COUNT { index } else { 0u64 }
+}
+
+pub fn accent_name(index: u64) -> str {
+    match accent_index(index) {
+        0u64 => "Crimson"
+        1u64 => "Azure"
+        2u64 => "Emerald"
+        3u64 => "Amber"
+        _ => "Violet"
+    }
+}
+
+fn accent_spec(index: u64) -> AccentSpec {
+    match accent_index(index) {
+        0u64 => AccentSpec {
+            base: 0xdc2626u32
+            hover_dark: 0xc81e24u32
+            pressed_dark: 0xb91c1cu32
+            hover_light: 0xb91c1cu32
+            pressed_light: 0x991b1bu32
+            text_dark: 0xfca5a5u32
+            text_light: 0xb91c1cu32
+            on: 0xffffffu32
+        }
+        1u64 => AccentSpec {
+            base: 0x2563ebu32
+            hover_dark: 0x1d4ed8u32
+            pressed_dark: 0x1e40afu32
+            hover_light: 0x1d4ed8u32
+            pressed_light: 0x1e40afu32
+            text_dark: 0x93c5fdu32
+            text_light: 0x1d4ed8u32
+            on: 0xffffffu32
+        }
+        2u64 => AccentSpec {
+            base: 0x047857u32
+            hover_dark: 0x065f46u32
+            pressed_dark: 0x064e3bu32
+            hover_light: 0x065f46u32
+            pressed_light: 0x064e3bu32
+            text_dark: 0x6ee7b7u32
+            text_light: 0x047857u32
+            on: 0xffffffu32
+        }
+        3u64 => AccentSpec {
+            base: 0xb45309u32
+            hover_dark: 0x92400eu32
+            pressed_dark: 0x78350fu32
+            hover_light: 0x92400eu32
+            pressed_light: 0x78350fu32
+            text_dark: 0xfcd34du32
+            text_light: 0x92400eu32
+            on: 0xffffffu32
+        }
+        _ => AccentSpecViolet(),
+    }
+}
+
+fn AccentSpecViolet() -> AccentSpec {
+    AccentSpec {
+        base: 0x7c3aedu32
+        hover_dark: 0x6d28d9u32
+        pressed_dark: 0x5b21b6u32
+        hover_light: 0x6d28d9u32
+        pressed_light: 0x5b21b6u32
+        text_dark: 0xc4b5fdu32
+        text_light: 0x6d28d9u32
+        on: 0xffffffu32
+    }
+}
+
+/// Base sRGB hex of accent scheme `index` (for swatches and contrast checks).
+pub fn accent_base_hex(index: u64) -> u32 {
+    accent_spec(index).base
+}
+
+/// Hover sRGB hex of accent scheme `index` for the dark/light surface.
+pub fn accent_hover_hex(dark: bool, index: u64) -> u32 {
+    let s = accent_spec(index)
+    if dark { s.hover_dark } else { s.hover_light }
+}
+
+/// Pressed sRGB hex of accent scheme `index` for the dark/light surface.
+pub fn accent_pressed_hex(dark: bool, index: u64) -> u32 {
+    let s = accent_spec(index)
+    if dark { s.pressed_dark } else { s.pressed_light }
+}
+
+/// WCAG relative luminance of an sRGB hex color (`0xRRGGBB`).
+pub fn relative_luminance(hex: u32) -> f32 {
+    let r = ((hex >> 16u32) & 0xffu32).to_f32() / 255.0
+    let g = ((hex >> 8u32) & 0xffu32).to_f32() / 255.0
+    let b = (hex & 0xffu32).to_f32() / 255.0
+    0.2126 * lin_channel(r) + 0.7152 * lin_channel(g) + 0.0722 * lin_channel(b)
+}
+
+fn lin_channel(c: f32) -> f32 {
+    if c <= 0.03928 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// WCAG contrast ratio between two sRGB hex colors (1..21).
+pub fn contrast_ratio(hex_a: u32, hex_b: u32) -> f32 {
+    let la = relative_luminance(hex_a)
+    let lb = relative_luminance(hex_b)
+    let hi = if la > lb { la } else { lb }
+    let lo = if la > lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn accent_tokens(dark: bool, index: u64) -> AccentTokens {
+    let spec = accent_spec(index)
+    let base = ui.Color.from_rgb(spec.base, 1.0)
+    let hover = ui.Color.from_rgb(if dark { spec.hover_dark } else { spec.hover_light }, 1.0)
+    let pressed = ui.Color.from_rgb(if dark { spec.pressed_dark } else { spec.pressed_light }, 1.0)
+    AccentTokens {
+        accent: base
+        accent_hover: hover
+        accent_pressed: pressed
+        accent_soft: base.with_alpha(if dark { 0.14 } else { 0.10 })
+        on_accent: ui.Color.from_rgb(spec.on, 1.0)
+        focus: base
+        accent_text: ui.Color.from_rgb(if dark { spec.text_dark } else { spec.text_light }, 1.0)
+    }
+}
+
+pub fn palette(dark: bool, accent: u64) -> Palette {
+    let toks = accent_tokens(dark, accent)
     if dark {
         Palette {
             dark: true
@@ -46,9 +205,13 @@ pub fn palette(dark: bool) -> Palette {
             muted: ui.Color.from_rgb(0xa1a1aau32, 1.0)
             subtle: ui.Color.from_rgb(0x8a8a94u32, 1.0)
             faint: ui.Color.from_rgb(0x55555fu32, 1.0)
-            accent: ui.Color.from_rgb(0xdc2626u32, 1.0)
-            accent_hover: ui.Color.from_rgb(0xc81e24u32, 1.0)
-            accent_text: ui.Color.from_rgb(0xfca5a5u32, 1.0)
+            accent: toks.accent
+            accent_hover: toks.accent_hover
+            accent_pressed: toks.accent_pressed
+            accent_soft: toks.accent_soft
+            on_accent: toks.on_accent
+            focus: toks.focus
+            accent_text: toks.accent_text
             ok: ui.Color.from_rgb(0x10b981u32, 1.0)
             ok_text: ui.Color.from_rgb(0x34d399u32, 1.0)
             warn: ui.Color.from_rgb(0xf59e0bu32, 1.0)
@@ -74,9 +237,13 @@ pub fn palette(dark: bool) -> Palette {
             muted: ui.Color.from_rgb(0x52525bu32, 1.0)
             subtle: ui.Color.from_rgb(0x6b6b75u32, 1.0)
             faint: ui.Color.from_rgb(0xa1a1aau32, 1.0)
-            accent: ui.Color.from_rgb(0xdc2626u32, 1.0)
-            accent_hover: ui.Color.from_rgb(0xb91c1cu32, 1.0)
-            accent_text: ui.Color.from_rgb(0xb91c1cu32, 1.0)
+            accent: toks.accent
+            accent_hover: toks.accent_hover
+            accent_pressed: toks.accent_pressed
+            accent_soft: toks.accent_soft
+            on_accent: toks.on_accent
+            focus: toks.focus
+            accent_text: toks.accent_text
             ok: ui.Color.from_rgb(0x059669u32, 1.0)
             ok_text: ui.Color.from_rgb(0x047857u32, 1.0)
             warn: ui.Color.from_rgb(0xd97706u32, 1.0)
@@ -494,11 +661,11 @@ fn btn_colors(p: Palette, kind: BtnKind) -> (ui.Color, ui.Color, ui.Color, f32, 
     match kind {
         BtnKind.Primary => (
             p.accent,
-            ui.Color.from_rgb(0xffffffu32, 1.0),
+            p.on_accent,
             ui.Color.clear(),
             0.0,
             p.accent_hover,
-            ui.Color.from_rgb(0xb91c1cu32, 1.0),
+            p.accent_pressed,
         )
         BtnKind.Secondary => (
             p.surface2,
@@ -525,7 +692,7 @@ fn btn_colors(p: Palette, kind: BtnKind) -> (ui.Color, ui.Color, ui.Color, f32, 
             p.danger.with_alpha(0.32),
         )
         BtnKind.Soft => (
-            p.accent.with_alpha(0.14),
+            p.accent_soft,
             p.accent_text,
             p.accent.with_alpha(0.32),
             1.0,
@@ -992,16 +1159,16 @@ pub fn fmt_kbps(kbps: u64) -> str {
 
 pub fn fmt_eta(secs: u64) -> str {
     if secs == 0u64 { return "" }
-    if secs < 60u64 { return "${secs}s left" }
+    if secs < 60u64 { return "${secs}s" }
     if secs < 3600u64 {
         let m = secs / 60u64
         let s = secs % 60u64
-        if s == 0u64 { return "${m}m left" }
-        return "${m}m ${s}s left"
+        if s == 0u64 { return "${m}m" }
+        return "${m}m ${s}s"
     }
     let h = secs / 3600u64
     let m = (secs % 3600u64) / 60u64
-    if m == 0u64 { "${h}h left" } else { "${h}h ${m}m left" }
+    if m == 0u64 { "${h}h" } else { "${h}h ${m}m" }
 }
 
 pub fn fmt_ratio_pct(ratio: f32) -> str {
@@ -1018,8 +1185,8 @@ pub fn fmt_relative(now_ms: u64, then_ms: u64) -> str {
     if then_ms == 0u64 { return "—" }
     if now_ms <= then_ms { return "just now" }
     let d = now_ms - then_ms
-    if d < 60_000u64 { return "just now" }
-    if d < 3_600_000u64 { return "${d / 60_000u64} min ago" }
-    if d < 86_400_000u64 { return "${d / 3_600_000u64} h ago" }
-    "${d / 86_400_000u64} d ago"
+    if d < 60_000u64 { return "now".clone() }
+    if d < 3_600_000u64 { return "${d / 60_000u64}m" }
+    if d < 86_400_000u64 { return "${d / 3_600_000u64}h" }
+    "${d / 86_400_000u64}d"
 }

@@ -71,8 +71,9 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
   first, capped at 500) and survives `Clear completed` and restarts; browse, search, reveal and
   download again from the **History** dialog, `--history` or `GET /v1/history`.
 - **Categories and post-download reveal** — `Settings.categories` rules pick a folder by extension
-  when no destination is given; `open_folder_when_done` reveals finished files. Both are engine
-  settings today (state.json/API); the settings editor is a later UI wave.
+  when no destination is given (first match wins; relative folders join the download folder);
+  `open_folder_when_done` reveals finished files. Both are editable in **Settings** and through
+  `state.json`/API.
 - **Lifecycle** — pause, resume, cancel, retry, pause all, resume all, retry all failed and clear
   completed; partial files stay for resume.
 
@@ -109,11 +110,14 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
 - **New download** — multi-URL paste (up to 100, deduplicated), **Paste** button, destination free
   space, HLS hint, **Advanced** headers/SHA-256/per-task limit, and schedule chips
   (Now / +15 min / +1 hour / +6 hours).
-- **Settings** — max concurrent, global speed limit, theme, notifications, clipboard watch, shut
-  down when done, `artery://` registration and a **Browser & diagnostics** card (paired extension,
-  API port/state, last API error).
+- **Settings** — scrollable sections for connections & speed, behaviour (open folder when done,
+  notifications, clipboard watch, shutdown, `artery://` registration), appearance (dark/light,
+  five accent themes, English/Español), a **Categories** editor (name, extensions, folder; add /
+  edit / remove with validation) and a **Browser & diagnostics** card (paired extension, API
+  port/state, last API error).
 - **History and polish** — History dialog with search/status pills/reveal/download again, toasts
-  with TTL, dark and light themes, keyboard shortcuts.
+  with TTL, dark and light themes, accent themes (Crimson, Azure, Emerald, Amber, Violet) and
+  English/Español (Settings → Appearance → Language).
 
 ### Site adapters and helpers
 
@@ -134,7 +138,10 @@ core depends on a particular site; see [docs/BROWSER.md](docs/BROWSER.md#site-ad
    and Pause / Resume / Cancel / Retry / Open file / Show in folder / Remove. The toolbar has
    **Pause all**, **Resume all**, **Retry all failed** and **Clear completed**.
 4. Open **Settings** for concurrency, global speed limit, notifications, clipboard watch, shutdown
-   when done, theme, `artery://` registration and **Browser & diagnostics**.
+   when done, **Open folder when done**, theme, accent colour, language (English / Español),
+   `artery://` registration and **Browser & diagnostics**. Expand **Categories** to add rules
+   (name, extensions like `zip,rar,7z`, folder — relative or absolute) that pick a destination by
+   extension when none is chosen; Apply saves everything.
 5. Close and reopen: active downloads come back paused with their progress and resume where they
    stopped. History keeps finished jobs in `history.json`.
 
@@ -216,8 +223,7 @@ and [browser-extension/README.md](browser-extension/README.md).
   Linux/macOS CI is behind `ARTERY_CROSS_PLATFORM` while the engine stabilises.
 - **Engine** — proxy support, mirrors/multi-source, keep-alive connection reuse, configurable retry
   policy, queue priorities and reordering.
-- **UI** — categories editor, i18n EN/ES, accent themes, tray/background mode and native OS
-  notifications.
+- **UI** — tray/background mode and native OS notifications.
 - **Persistence** — schema version + migrations, crash-safe journaling, queue import/export.
 - **Packaging** — installer, code signing, auto-update, winget/scoop manifests.
 - **Later protocols** — DASH, FTP/FTPS, Metalink.
@@ -272,9 +278,10 @@ Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry po
 - Clipboard watch polls the OS clipboard only while the app is running (about every 800 ms) and
   reacts to the first `http(s)://` URL. `artery://` registration is Windows-focused; shutdown when
   done uses the OS power-off command and is skipped when any job failed.
-- Categories and post-download reveal are engine settings (`Settings.categories`,
-  `open_folder_when_done`) today; the Settings editor for them, i18n and accent themes are later UI
-  work. The app UI is currently English with dark/light themes.
+- Categories match by file extension only (first rule wins); duplicate rule names get a numeric
+  suffix. The UI ships English and Español (other locales fall back to English) and shows dates in
+  UTC (`YYYY-MM-DD HH:MM`). Accent themes recolor buttons, progress and highlights; the brand mark
+  keeps its crimson bolt.
 - Resume validates stored `ETag`/`Last-Modified` and total against a new probe; servers that send
   no validators can only be checked by size. SHA-256 verification covers plain HTTP(S) downloads
   (HLS skips it); file-picker selections do not carry `sha256`/per-task limit at add time — set a
