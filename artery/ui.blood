@@ -14,12 +14,18 @@ fn pull_snapshot(snap_s: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>)
     std.sync.Shared.with_mutex(snap_s, |mut s: artery.model.Snapshot| -> artery.model.Snapshot { s.clone() })
 }
 
+fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { ns.to_u64() / 1_000_000u64 } else { 0u64 }
+}
+
 pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap_s: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, move initial: artery.model.Snapshot) -> u8
-    needs { ui.WindowHost, artery.picker.PickerSys, artery.sys.SysNative, std.sys.Process, std.sys.Env } {
+    needs { ui.WindowHost, artery.picker.PickerSys, artery.sys.SysNative, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let r = ui.app.Runner.open<ui.app.Main, artery.ui_screen.Msg>()
     defer r.close()
     r.set_idle_wait_ms(50u64)
     let state = artery.ui_screen.initial(move initial)
+    artery.ui_screen.apply_wall_now(mut state, wall_ms())
     artery.ui_screen.on_snapshot(mut state)
     let alive = true
     while alive {
@@ -35,6 +41,10 @@ pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, s
             let path = p.clone()
             let bytes = artery.sys.free_space(path)
             artery.ui_screen.apply_free_space(mut state, path, bytes)
+            r.invalidate(ui.app.MAIN)
+        }
+        if state.wall_request {
+            artery.ui_screen.apply_wall_now(mut state, wall_ms())
             r.invalidate(ui.app.MAIN)
         }
         if state.reveal_request is .Some(p) {
@@ -74,6 +84,7 @@ pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, s
         let fresh = pull_snapshot(snap_s)
         if fresh.version != state.snap.version {
             state.snap = fresh
+            artery.ui_screen.apply_wall_now(mut state, wall_ms())
             artery.ui_screen.on_snapshot(mut state)
             r.invalidate(ui.app.MAIN)
         }
