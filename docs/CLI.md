@@ -64,6 +64,12 @@ artery.exe --resolve "https://www.rakuten-drive.com/transfer/download/<KEY>"
 
 `--resolve` prints the catalog (file count, total size, first 20 files) of a supported multi-file transfer link and exits. It does not queue anything; pass the link to the API with `indices`/`path`, or use `tools/rakuten-drive.mjs --add <index|all>`. Pasting the link into **New download** opens the in-app file picker. See [BROWSER.md](BROWSER.md#site-adapters).
 
+```powershell
+artery.exe --add "https://www.rakuten-drive.com/transfer/download/<KEY>" --zip --dir D:\IAN
+```
+
+`--zip` queues the whole transfer as one ZIP (single stream, like the page's "Save to Computer"); without a running instance it starts the GUI and queues the job. `POST /v1/add {"url": "...", "zip": true}` is the API equivalent.
+
 ## UI/CI helpers
 
 ```powershell

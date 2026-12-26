@@ -62,6 +62,7 @@ Body (`Content-Type: application/json`, at most 64 KiB):
   "connections": 8,
   "indices": [0, 3],
   "path": "optional catalog path or file name",
+  "zip": false,
   "urls": ["optional", "batch of http(s) urls; url is ignored when non-empty"],
   "speed_limit_kbps": 0,
   "sha256": "optional 64-hex expected SHA-256; job fails on mismatch",
@@ -76,6 +77,7 @@ Body (`Content-Type: application/json`, at most 64 KiB):
 - `sha256` is checked after completion; a mismatch fails the job and keeps the file on disk.
 - `urls` queues every URL with the same options and returns `{"ok":true,"queued":<n>}`.
 - When `url` is a supported multi-file transfer link, `indices` (0-based) or `path` select catalog entries. A link never expands to every file by accident; omitting both returns `400 BAD_REQUEST` with `specify indices (or path)`.
+- `zip: true` on a transfer link queues the **whole transfer as one ZIP** (the page's "Save to Computer" flow: `POST .../download/web` returns a single-use signed URL, downloaded in one stream; the file name comes from `Content-Disposition`). Returns `201 {"id":0,"queued":true,"zip":true}`. `zip` is only accepted for transfer links (`400` otherwise).
 
 Examples:
 

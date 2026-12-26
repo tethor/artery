@@ -277,11 +277,28 @@ pub fn main() -> u8 {
                 },
             }
         }
+        // `--zip`: download a Rakuten Drive transfer as one bulk ZIP (single stream).
+        if cli.zip {
+            if cli.urls.len() == 0 {
+                std.sys.Stdio.eprintln("error: --zip needs a Rakuten Drive transfer URL (artery.exe --add <url> --zip)")
+                return 1u8
+            }
+            let zkey = artery.rakuten.parse_transfer_url(cli.urls[0])
+            if zkey.len() == 0 {
+                std.sys.Stdio.eprintln("error: --zip only supports Rakuten Drive transfer links")
+                return 1u8
+            }
+            match artery.api.handoff_zip_to_running(api_path.clone(), cli.urls[0], cli.dir.clone(), cli.conns) {
+                .Queued => return 0u8,
+                .Failed => return 1u8,
+                .NoInstance => (),
+            }
+        }
         // A Rakuten Drive transfer link passed to `--add`/positionally is never expanded to all
         // files: print the catalog and a hint to pick indices instead.
         if cli.urls.len() > 0 {
             let key = artery.rakuten.parse_transfer_url(cli.urls[0])
-            if key.len() > 0 {
+            if key.len() > 0 && !cli.zip {
                 match artery.rakuten.fetch_catalog(cli.urls[0]) {
                     .Ok(cat) => {
                         let out: [u8] = artery.rakuten.format_catalog(cat, 20u64)
@@ -337,6 +354,10 @@ pub fn main() -> u8 {
             if cli.urls.len() > 0 {
                 for u in cli.urls {
                     std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () {
+                        if cli.zip && artery.rakuten.parse_transfer_url(u).len() > 0 {
+                            q.push(artery.model.Command.AddResolvedZip { url: u.clone(), dir: cli.dir.clone(), connections: cli.conns })
+                            return
+                        }
                         let start_ms = if cli.start_at_ms > 0u64 { cli.start_at_ms } else if cli.start_in_min > 0u64 { let ns = std.time.wall_ns(); (if ns > 0 { ns.to_u64() / 1_000_000 } else { 0u64 }) + cli.start_in_min * 60_000u64 } else { 0u64 }
                         if cli.limit_kbps > 0u64 || cli.sha256.len() > 0u64 || start_ms > 0u64 {
                             q.push(artery.model.Command.AddChecked { url: u.clone(), dir: cli.dir.clone(), connections: cli.conns, file_name: "", headers: [], sha256: cli.sha256.clone(), speed_limit_kbps: cli.limit_kbps, start_at_ms: start_ms })

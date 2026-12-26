@@ -41,6 +41,8 @@ node tools/rakuten-drive.mjs "https://www.rakuten-drive.com/transfer/download/<K
 
 `--list` prints the file count, total size and first 20 files; `--add` accepts a 1-based index (from `--list`), a case-insensitive name substring, or `all`. The port/token come from `api.json` unless `--api`/`--token` are given. Requires Node 18+ and no dependencies. Old transfer links may expire or be deleted by the sender; the helper and the in-app adapter both report an expired/unknown key clearly.
 
+**Whole transfer as one ZIP:** the LinkPicker's **All as ZIP** button (also `artery.exe --add <transfer-link> --zip` and `POST /v1/add {"url":"<transfer-link>","zip":true}`) calls the page's bulk endpoint (`POST .../download/web` with no file list) and downloads the signed single-use URL in one stream. The server builds the ZIP on the fly, ignores `Range` and caps a single stream at a few MB/s, so the ZIP is not parallelized; the file name comes from `Content-Disposition` (`Rakuten Drive(YYYY-MM-DD HH-MM-SS).zip`). For fast parallel downloads of large transfers, pick files individually instead.
+
 ### Blood Browser-assisted resolution
 
 Some pages only reveal a file URL after JavaScript runs or after a few clicks. [`tools/blood-resolve.mjs`](../tools/blood-resolve.mjs) drives a real browser session through [Blood Browser](https://bloodbrowser.context.dev), captures network responses and DOM links, and prints or queues direct file URLs with filename, size, referrer and session cookies.

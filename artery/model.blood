@@ -15,6 +15,9 @@ namespace artery.model
 @derive(std.Json, Eq, Show) pub enum Source {
     Direct,
     Rakuten { key: str, transfer_id: str, user_id: str, server: str, path: str, size: u64 },
+    /// Bulk ZIP of a whole Rakuten Drive transfer (`POST .../download/web` signed URL resolved on
+    /// demand; single stream, no Range support).
+    RakutenZip { key: str, transfer_id: str, user_id: str, server: str },
     /// HLS stream recorded from `playlist_url` (VOD or live; resumes restart from scratch).
     Hls { playlist_url: str },
 }
@@ -149,6 +152,8 @@ pub enum Command {
     ResolveLink { url: str }
     /// Enqueue catalog entries (`indices`, 0-based) of a Rakuten Drive transfer link.
     AddResolved { url: str, indices: Vec<u64>, dir: str, connections: u64 }
+    /// Enqueue the whole Rakuten Drive transfer as one ZIP (bulk "Save to Computer" download).
+    AddResolvedZip { url: str, dir: str, connections: u64 }
     /// Drop the cached link catalog from the snapshot.
     ClearCatalog
     Pause(u64)

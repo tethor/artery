@@ -1944,3 +1944,90 @@ test "cli parses native host flags" {
     assert std.text.contains(u, "--uninstall-native-host")
     assert std.text.contains(u, "--native-host")
 }
+
+test "rakuten zip helpers: download/web url, snippets and error messages" {
+    assert artery.rakuten.build_download_web_url("https://forest-sr01.sendycloud.com/cloud/service/transfer/", "KEY1") == "https://forest-sr01.sendycloud.com/cloud/service/transfer/v1/link/KEY1/download/web"
+    assert artery.rakuten.build_download_web_url("https://s", "K") == "https://s/v1/link/K/download/web"
+    assert artery.rakuten.body_snippet("{\"error\":\"SENDY_ERR_LINK_NO_SUCH_KEY\"}\n", 160u64) == "{\"error\":\"SENDY_ERR_LINK_NO_SUCH_KEY\"}"
+    assert artery.rakuten.body_snippet("   ", 160u64) == ""
+    assert artery.rakuten.body_snippet("line1\nline2", 160u64) == "line1"
+    assert artery.rakuten.body_snippet("01234567890123456789", 10u64) == "0123456789"
+    assert artery.rakuten.http_error_message(400u16, "{\"error\":\"invalid_key\"}") == "Rakuten Drive returned HTTP 400: {\"error\":\"invalid_key\"}"
+    assert artery.rakuten.http_error_message(500u16, "") == "Rakuten Drive returned HTTP 500."
+    assert artery.rakuten.parse_download_json("{\"url\":\"https://x/v1/download/tok\"}") == "https://x/v1/download/tok"
+    assert artery.rakuten.parse_download_json("{}") == ""
+    // `/dl/` and `/transfer/download/` both parse and keep the full key (e.g. the J and M).
+    assert artery.rakuten.parse_transfer_url("https://www.rakuten-drive.com/dl/6W58LJM528XN") == "6W58LJM528XN"
+    assert artery.rakuten.parse_transfer_url("https://www.rakuten-drive.com/transfer/download/6W58LJM528XN") == "6W58LJM528XN"
+}
+
+test "add_zip_job builds one RakutenZip job and dedupes active ones" {
+    let cat = artery.rakuten.Catalog { key: "KEY1", transfer_id: "tid-1", user_id: "uid-1", server: "https://s/", title: "t", total_files: 1u64, total_size: 10u64, expires_at: 0u64, files: [] }
+    let none: Vec<artery.engine.Job> = []
+    let out = artery.engine.add_zip_job(none, 3u64, cat.clone(), "https://www.rakuten-drive.com/dl/KEY1", "/tmp/out", 0u64, "/tmp/settings", 8u64, 99u64)
+    assert out.added == 1u64
+    assert out.next_id == 4u64
+    assert out.jobs.len() == 1u64
+    let j = out.jobs[0u64]
+    assert j.id == 3u64
+    assert j.file_name == ""
+    assert j.dir == "/tmp/out"
+    assert j.connections == 8u64
+    assert j.status == artery.model.Status.Queued
+    assert j.source is .RakutenZip { key: "KEY1", transfer_id: "tid-1", user_id: "uid-1", server: "https://s/", .. }
+    assert artery.engine.header_value(j.headers, "Referer") == "https://www.rakuten-drive.com/"
+    assert artery.engine.header_value(j.headers, "User-Agent") == artery.rakuten.BROWSER_UA
+
+    // Active duplicate in the same dir is skipped; another dir is allowed.
+    let again = artery.engine.add_zip_job(out.jobs.clone(), out.next_id, cat.clone(), "https://www.rakuten-drive.com/dl/KEY1", "/tmp/out", 4u64, "/tmp/settings", 8u64, 100u64)
+    assert again.added == 0u64
+    assert again.jobs.len() == 1u64
+    let other = artery.engine.add_zip_job(out.jobs.clone(), out.next_id, cat.clone(), "https://www.rakuten-drive.com/dl/KEY1", "/tmp/other", 4u64, "/tmp/settings", 8u64, 101u64)
+    assert other.added == 1u64
+    assert other.jobs[1u64].connections == 4u64
+    assert other.jobs[1u64].dir == "/tmp/other"
+
+    // Empty dir uses the settings dir and connections 0 uses settings.connections.
+    let defaults = artery.engine.add_zip_job([], 1u64, cat, "https://www.rakuten-drive.com/dl/KEY1", "", 0u64, "/tmp/default", 6u64, 1u64)
+    assert defaults.added == 1u64
+    assert defaults.jobs[0u64].dir == "/tmp/default"
+    assert defaults.jobs[0u64].connections == 6u64
+    assert artery.engine.find_duplicate_zip(defaults.jobs, "KEY1", "/tmp/default") == Option.Some(1u64)
+    assert artery.engine.find_duplicate_zip(defaults.jobs, "OTHER", "/tmp/default") == Option.None
+}
+
+test "api routes Rakuten zip add to AddResolvedZip and rejects zip on plain URLs" {
+    let headers: Vec<artery.api.AddHeader> = []
+    headers.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    headers.push(artery.api.AddHeader { name: "Content-Type", value: "application/json" })
+    let body = "{\"url\":\"https://www.rakuten-drive.com/dl/KEY1\",\"zip\":true,\"dir\":\"/tmp/z\",\"connections\":1}"
+    match artery.api.route("POST", "/v1/add", "", headers, body, "tok", 17890u64, false, 0u64, 0u64) {
+        .AddResolvedZip { url, dir, connections } => {
+            assert url == "https://www.rakuten-drive.com/dl/KEY1"
+            assert dir == "/tmp/z"
+            assert connections == 1u64
+        },
+        _ => assert false,
+    }
+    let plain = "{\"url\":\"https://example.com/file.zip\",\"zip\":true}"
+    match artery.api.route("POST", "/v1/add", "", headers, plain, "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 400u16,
+        _ => assert false,
+    }
+    // Without zip the same transfer URL still becomes AddResolved.
+    let nozip = "{\"url\":\"https://www.rakuten-drive.com/dl/KEY1\",\"indices\":[0]}"
+    match artery.api.route("POST", "/v1/add", "", headers, nozip, "tok", 17890u64, false, 0u64, 0u64) {
+        .AddResolved { .. } => (),
+        _ => assert false,
+    }
+}
+
+test "cli parses --zip for Rakuten bulk downloads" {
+    let a = artery.cli.parse_cli_args(["--add", "https://www.rakuten-drive.com/dl/KEY1", "--zip", "--dir", "D:\\IAN"])
+    assert a.action is .Add
+    assert a.zip
+    assert a.urls.len() == 1u64
+    assert a.dir == "D:\\IAN"
+    let b = artery.cli.parse_cli_args(["--add", "https://example.com/file.zip"])
+    assert !b.zip
+}

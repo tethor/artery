@@ -39,10 +39,12 @@ namespace artery.cli
     pub start_at_ms: u64 = 0,
     /// `--start-at +Nm`: scheduled start in N minutes (converted to epoch ms when adding).
     pub start_in_min: u64 = 0,
+    /// `--zip`: download a Rakuten Drive transfer as one ZIP ("Save to Computer").
+    pub zip: bool = false,
 }
 
 pub fn usage_text() -> str {
-    "Artery 0.3.0 - multi-connection download manager\n\nUsage:\n  artery.exe                       Open the desktop UI\n  artery.exe <url> [<url>...]      Queue URLs in the running instance, or open the UI and download\n  artery.exe --add <url> ...       Same as positional URLs\n  artery.exe --resolve <url>       Print the file catalog of a Rakuten Drive transfer link\n  artery.exe --api-only            Run engine + local loopback API without a window\n  artery.exe --dir <path>          Destination directory for --add URLs\n  artery.exe --conns <1-16>        Connections per download for --add URLs\n  artery.exe --limit-kbps <N>      Per-task speed limit in KiB/s for --add URLs (0 = unlimited)\n  artery.exe --sha256 <hex>        Expected SHA-256 of the --add file (job fails on mismatch)\n  artery.exe --start-at <when>     Schedule --add URLs: epoch ms or +Nm (N minutes from now)\n  artery.exe --logs [--tail N]     Print the last N lines of artery.log (default 100)\n  artery.exe --history [--limit N] Print the last N finished jobs from history.json (default 20)\n  artery.exe --doctor              Print a diagnostics report (API, pairing, jobs, log tail)\n  artery.exe --install-native-host  Register the browser native-messaging host (auto-launch)\n  artery.exe --uninstall-native-host Remove the native-messaging host manifest and registry keys\n  artery.exe --native-host         Run the browser native-messaging host on stdio (launched by the extension)\n  artery.exe --unpair              Reset the paired browser extension\n  artery.exe --help                Show this help\n\nRakuten Drive transfer links are resolved in-app: use the API (POST /v1/resolve, then\nPOST /v1/add with indices) or tools/rakuten-drive.mjs to queue files.\nBrowser handoff API: http://127.0.0.1:17890; the extension pairs automatically via\nPOST /v1/pair (state in paired.json). Logs: artery.log next to state.json.\n"
+    "Artery 0.3.0 - multi-connection download manager\n\nUsage:\n  artery.exe                       Open the desktop UI\n  artery.exe <url> [<url>...]      Queue URLs in the running instance, or open the UI and download\n  artery.exe --add <url> ...       Same as positional URLs\n  artery.exe --resolve <url>       Print the file catalog of a Rakuten Drive transfer link\n  artery.exe --add <url> --zip     Download a Rakuten Drive transfer as one ZIP (single stream)\n  artery.exe --api-only            Run engine + local loopback API without a window\n  artery.exe --dir <path>          Destination directory for --add URLs\n  artery.exe --conns <1-16>        Connections per download for --add URLs\n  artery.exe --limit-kbps <N>      Per-task speed limit in KiB/s for --add URLs (0 = unlimited)\n  artery.exe --sha256 <hex>        Expected SHA-256 of the --add file (job fails on mismatch)\n  artery.exe --start-at <when>     Schedule --add URLs: epoch ms or +Nm (N minutes from now)\n  artery.exe --logs [--tail N]     Print the last N lines of artery.log (default 100)\n  artery.exe --history [--limit N] Print the last N finished jobs from history.json (default 20)\n  artery.exe --doctor              Print a diagnostics report (API, pairing, jobs, log tail)\n  artery.exe --install-native-host  Register the browser native-messaging host (auto-launch)\n  artery.exe --uninstall-native-host Remove the native-messaging host manifest and registry keys\n  artery.exe --native-host         Run the browser native-messaging host on stdio (launched by the extension)\n  artery.exe --unpair              Reset the paired browser extension\n  artery.exe --help                Show this help\n\nRakuten Drive transfer links are resolved in-app: use the API (POST /v1/resolve, then\nPOST /v1/add with indices) or tools/rakuten-drive.mjs to queue files.\nBrowser handoff API: http://127.0.0.1:17890; the extension pairs automatically via\nPOST /v1/pair (state in paired.json). Logs: artery.log next to state.json.\n"
 }
 
 /// Parses the arguments after the executable name (`std.os.args()`).
@@ -67,6 +69,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
     let limit: u64 = 0
     let start_at_ms: u64 = 0
     let start_in_min: u64 = 0
+    let zip = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -98,6 +101,8 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             doctor = true
         } else if a == "--unpair" {
             unpair = true
+        } else if a == "--zip" {
+            zip = true
         } else if a == "--resolve" {
             if i + 1 < args.len() {
                 resolve_url = args[i + 1].clone()
@@ -176,7 +181,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
     } else {
         .Gui
     }
-    CliArgs { action, urls, dir, conns, resolve_url, tail, limit_kbps, sha256, limit, start_at_ms, start_in_min }
+    CliArgs { action, urls, dir, conns, resolve_url, tail, limit_kbps, sha256, limit, start_at_ms, start_in_min, zip }
 }
 
 fn pad2(v: i64) -> str {

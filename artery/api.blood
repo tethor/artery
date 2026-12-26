@@ -40,6 +40,8 @@ pub const VERSION: str = "0.3.0"
     pub indices: Vec<u64> = []
     /// Rakuten Drive transfer URLs only: catalog path (or file name) to enqueue instead of indices.
     pub path: str = ""
+    /// Rakuten Drive transfer URLs only: enqueue the whole transfer as one ZIP ("Save to Computer").
+    pub zip: bool = false,
     /// Batch add: when non-empty, every URL is queued with the same options (dir/connections/
     /// headers) and `url` is ignored. Returns `200 {"ok":true,"queued":<n>}`.
     pub urls: Vec<str> = []
@@ -131,6 +133,7 @@ pub const VERSION: str = "0.3.0"
     Add(AddPayload),
     Resolve { url: str },
     AddResolved { url: str, indices: Vec<u64>, path: str, dir: str, connections: u64 },
+    AddResolvedZip { url: str, dir: str, connections: u64 },
     Pair { payload: PairPayload, ext_id: str },
     Unpair,
     Status,
@@ -352,6 +355,7 @@ pub fn validate_add(token: str, header_token: str, origin: str, content_type: st
         connections: p.connections,
         indices: p.indices.clone(),
         path: p.path.clone(),
+        zip: p.zip,
         urls: p.urls.clone(),
         speed_limit_kbps: p.speed_limit_kbps,
         sha256: sh,
@@ -380,6 +384,7 @@ pub fn resolve_start(p: AddPayload, now_ms: u64) -> AddPayload {
         connections: p.connections,
         indices: p.indices.clone(),
         path: p.path.clone(),
+        zip: p.zip,
         urls: p.urls.clone(),
         speed_limit_kbps: p.speed_limit_kbps,
         sha256: p.sha256.clone(),
@@ -609,7 +614,13 @@ pub fn route(method: str, path: str, query: str, headers: Vec<AddHeader>, body: 
                         Action.AddBatch(p)
                     }
                 } else if artery.rakuten.parse_transfer_url(p.url).len() > 0 {
-                    Action.AddResolved { url: p.url.clone(), indices: p.indices.clone(), path: p.path.clone(), dir: p.dir.clone(), connections: p.connections }
+                    if p.zip {
+                        Action.AddResolvedZip { url: p.url.clone(), dir: p.dir.clone(), connections: p.connections }
+                    } else {
+                        Action.AddResolved { url: p.url.clone(), indices: p.indices.clone(), path: p.path.clone(), dir: p.dir.clone(), connections: p.connections }
+                    }
+                } else if p.zip {
+                    Action.Respond(error_body(400, "BAD_REQUEST", "zip is only supported for Rakuten Drive transfer links.", "Pass a https://www.rakuten-drive.com/transfer/download/<KEY> or /dl/<KEY> URL."))
                 } else {
                     Action.Add(p)
                 }
@@ -1007,6 +1018,12 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
                 Response { status: 201, body: "{\"id\":0,\"queued\":true,\"count\":${idx.len()}}" }
             }
         },
+        .AddResolvedZip { url, dir, connections } => {
+            let cmd = artery.model.Command.AddResolvedZip { url: url.clone(), dir: dir.clone(), connections }
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+            artery.log.write_event(paths.log_path, "info", "api", "add accepted", "{\"url\":\"${json_escape(short_url(url, 120u64))}\",\"source\":\"Rakuten ZIP\",\"connections\":${connections}}")
+            Response { status: 201, body: "{\"id\":0,\"queued\":true,\"zip\":true}" }
+        },
         .Pair { payload, ext_id } => {
             let now = std.time.wall_ns().to_u64() / 1_000_000u64
             let secret = gen_token()
@@ -1250,4 +1267,42 @@ pub fn handoff_to_running(api_path: str, urls: Vec<str>, dir: str, conns: u64, s
         }
     }
     if failed { .Failed } else { .Queued }
+}
+
+/// Hands a Rakuten Drive transfer URL to a running Artery instance as one bulk ZIP
+/// (`POST /v1/add {"url": ..., "zip": true}`). Prints a `queued:`/`error:` line to stderr.
+pub fn handoff_zip_to_running(api_path: str, url: str, dir: str, conns: u64) -> Handoff
+    needs { std.sys.Fs, std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let text = std.sys.Fs.read_text(api_path) catch { _ => return .NoInstance }
+    let info = std.json.decode<ApiInfo>(text) catch { _ => return .NoInstance }
+    if info.port == 0u64 || info.token.len() == 0 { return .NoInstance }
+    let base = "http://127.0.0.1:${info.port}"
+    match artery.rakuten.http_request("${base}/v1/health", [], "") {
+        .Some(r) => { if r.status != 200u16 { return .NoInstance } },
+        .None => return .NoInstance,
+    }
+    let body = std.json.encode<AddPayload>(AddPayload { url: url.clone(), dir: dir.clone(), connections: conns, zip: true })
+    let hs: Vec<artery.model.Header> = []
+    hs.push(artery.model.Header { name: "X-Artery-Token", value: info.token.clone() })
+    hs.push(artery.model.Header { name: "Content-Type", value: "application/json" })
+    match artery.rakuten.http_request("${base}/v1/add", hs, body) {
+        .Some(r) => {
+            if r.status == 201u16 || r.status == 200u16 {
+                std.sys.Stdio.eprintln("queued: $url -> zip")
+                .Queued
+            } else {
+                let msg = extract_message(r.body)
+                if msg.len() > 0 {
+                    std.sys.Stdio.eprintln("error: $url -> ${msg}")
+                } else {
+                    std.sys.Stdio.eprintln("error: $url -> HTTP ${r.status}")
+                }
+                .Failed
+            }
+        },
+        .None => {
+            std.sys.Stdio.eprintln("error: $url -> no response from the Artery API")
+            .Failed
+        },
+    }
 }

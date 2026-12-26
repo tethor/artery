@@ -183,6 +183,68 @@ pub fn build_view_url(server: str, key: str) -> str {
     "${base}v1/link/${key}/view"
 }
 
+/// URL of the bulk ("Save to Computer") endpoint that returns a signed ZIP download URL.
+pub fn build_download_web_url(server: str, key: str) -> str {
+    let s = std.text.trim_end(server)
+    let base = if s.ends_with("/") { s.clone() } else { "${s}/" }
+    "${base}v1/link/${key}/download/web"
+}
+
+/// First line of an error body, trimmed to `max` bytes, for clearer HTTP error messages.
+pub fn body_snippet(body: str, max: u64) -> str {
+    let t = std.text.trim(body)
+    if t.len() == 0 { return "" }
+    let nl = std.text.find(t, "\n") catch { _ => t.len() }
+    let cr = std.text.find(t, "\r") catch { _ => t.len() }
+    let end0 = if nl < cr { nl } else { cr }
+    let end = if end0 > max { max } else { end0 }
+    let line = std.text.trim(t[0..end])
+    line.clone()
+}
+
+/// `Rakuten Drive returned HTTP <status>: <body snippet>` (no snippet when the body is empty).
+pub fn http_error_message(status: u16, body: str) -> str {
+    let snip = body_snippet(body, 160u64)
+    if snip.len() == 0 { return "Rakuten Drive returned HTTP ${status}." }
+    "Rakuten Drive returned HTTP ${status}: ${snip}"
+}
+
+pub fn parse_download_json(body: str) -> str {
+    parse_view_json(body)
+}
+
+/// Headers for `POST .../download/web` (the web app's own headers plus `X-Frame-Options`).
+pub fn zip_headers() -> Vec<artery.model.Header> {
+    let hs = headers()
+    hs.push(artery.model.Header { name: "Content-Type", value: "application/json" })
+    hs.push(artery.model.Header { name: "X-Frame-Options", value: "sameorigin" })
+    hs
+}
+
+/// Resolves the bulk ZIP download URL (`POST .../download/web` with no `files` field, exactly what
+/// the transfer page's "Save to Computer" action sends). The returned signed URL is single-use and
+/// streams the whole transfer as one ZIP (no Range support, so jobs using it download in one stream).
+pub fn zip_for(key: str, server: str, transfer_id: str) -> Result<str, RakutenError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let body = "{\"user_id\":null,\"app_version\":\"${APP_VERSION}\",\"os_type\":\"web\",\"transfer_id\":\"${transfer_id}\"}"
+    let url = build_download_web_url(server, key)
+    let r = match http_retry(url, zip_headers(), body) {
+        .Some(v) => v,
+        .None => return Result.Err(RakutenError { message: "Could not reach Rakuten Drive (network error).", expired: false }),
+    }
+    if r.status == 404u16 || r.status == 410u16 || r.status == 401u16 || r.status == 403u16 {
+        return Result.Err(expired_error())
+    }
+    if r.status != 200u16 {
+        return Result.Err(RakutenError { message: http_error_message(r.status, r.body), expired: false })
+    }
+    let signed = parse_download_json(r.body)
+    if signed.len() == 0 {
+        return Result.Err(RakutenError { message: "Rakuten Drive did not return a ZIP download URL.", expired: false })
+    }
+    Result.Ok(signed)
+}
+
 /// Request headers the Rakuten Drive web app sends (also forwarded to Artery jobs).
 pub fn headers() -> Vec<artery.model.Header> {
     let hs: Vec<artery.model.Header> = []
@@ -370,7 +432,7 @@ pub fn fetch_catalog(url: str) -> Result<Catalog, RakutenError>
         return Result.Err(expired_error())
     }
     if qr.status != 200u16 {
-        return Result.Err(RakutenError { message: "Rakuten Drive returned HTTP ${qr.status}.", expired: false })
+        return Result.Err(RakutenError { message: http_error_message(qr.status, qr.body), expired: false })
     }
     let info = parse_query_json(qr.body)
     if info.server.len() == 0 || info.transfer_id.len() == 0 {
@@ -391,7 +453,7 @@ pub fn fetch_catalog(url: str) -> Result<Catalog, RakutenError>
             return Result.Err(expired_error())
         }
         if lr.status != 200u16 {
-            return Result.Err(RakutenError { message: "Rakuten Drive returned HTTP ${lr.status}.", expired: false })
+            return Result.Err(RakutenError { message: http_error_message(lr.status, lr.body), expired: false })
         }
         let batch = parse_list_json(lr.body)
         if batch.len() == 0 { break }
@@ -441,7 +503,7 @@ pub fn view_for(key: str, user_id: str, server: str, path: str, size: u64) -> Re
         return Result.Err(expired_error())
     }
     if r.status != 200u16 {
-        return Result.Err(RakutenError { message: "Rakuten Drive returned HTTP ${r.status}.", expired: false })
+        return Result.Err(RakutenError { message: http_error_message(r.status, r.body), expired: false })
     }
     let signed = parse_view_json(r.body)
     if signed.len() == 0 {
