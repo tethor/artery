@@ -77,7 +77,7 @@ pub fn main() -> u8 {
         let t0 = std.perf.now_ns()
         scope {
             let eng = fork {
-                artery.engine.engine_main(cmds, snap, settings.clone(), state_path.clone())
+                artery.engine.engine_main(cmds, snap, settings.clone(), state_path.clone(), "".clone())
             }
             let _ = std.tasks.sleep(std.time.millis(120)) catch { _ => () }
             send_cmd(cmds, artery.model.Command.Add { url: url.clone(), dir: out_dir.clone(), connections: conns, file_name: "" })
@@ -135,7 +135,7 @@ pub fn main() -> u8 {
                 let t1 = std.perf.now_ns()
                 scope {
                     let eng2 = fork {
-                        artery.engine.engine_main(cmds2, snap2, settings.clone(), state_path.clone())
+                        artery.engine.engine_main(cmds2, snap2, settings.clone(), state_path.clone(), "".clone())
                     }
                     let _ = std.tasks.sleep(std.time.millis(400)) catch { _ => () }
                     let s2 = get_snap(snap2)

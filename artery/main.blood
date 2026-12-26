@@ -1,4 +1,5 @@
 /// Artery entry point: boots the download engine on a worker task, then runs the desktop UI.
+/// Also hosts the diagnostics CLI (`--doctor`, `--logs`, `--unpair`, `--resolve`, `--api-only`).
 namespace artery
 
 fn default_download_dir() -> str needs { std.sys.Env } {
@@ -21,6 +22,174 @@ fn state_dir() -> str needs { std.sys.Env } {
     }
 }
 
+fn print_line(s: str) needs { std.sys.Stdio } {
+    let b: [u8] = "${s}\n"
+    let _ = std.sys.Stdio.write_out(b) catch { _ => () }
+}
+
+@derive(std.Json) struct DoctorCounts {
+    pub active: u64,
+    pub queued: u64,
+    pub completed: u64,
+    pub failed: u64,
+}
+
+@derive(std.Json) struct DoctorJob {
+    pub id: u64,
+    pub name: str,
+    pub status: str,
+    pub error: str,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+@derive(std.Json) struct DoctorStatus {
+    pub ok: bool,
+    pub counts: DoctorCounts,
+    pub jobs: Vec<DoctorJob>,
+    pub last_error: str,
+}
+
+/// `artery.exe --unpair`: resets the paired extension through the running instance when possible
+/// and always removes `paired.json` locally. Prints a one-line result.
+fn run_unpair(api_path: str, paired_path: str) -> str
+    needs { std.sys.Fs, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let via_api = false
+    let api_note = ""
+    let text = std.sys.Fs.read_text(api_path) catch { _ => "" }
+    if text.len() > 0 {
+        match try std.json.decode<artery.api.ApiInfo>(text) {
+            .Ok(info) => {
+                if info.port > 0u64 && info.token.len() > 0 {
+                    let base = "http://127.0.0.1:${info.port}"
+                    let hs: Vec<artery.model.Header> = []
+                    hs.push(artery.model.Header { name: "X-Artery-Token", value: info.token.clone() })
+                    hs.push(artery.model.Header { name: "Content-Type", value: "application/json" })
+                    match artery.rakuten.http_request("${base}/v1/unpair", hs, "{}") {
+                        .Some(r) => {
+                            if r.status == 200u16 {
+                                via_api = true
+                                api_note = "running instance notified"
+                            } else {
+                                api_note = "running instance returned HTTP ${r.status}"
+                            }
+                        },
+                        .None => { api_note = "no running instance answered" },
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    artery.pairing.clear(paired_path)
+    if via_api {
+        "Pairing reset (${api_note}). Open the Artery extension popup and click Connect.".clone()
+    } else if api_note.len() > 0 {
+        "Pairing file removed (${api_note}). Open the Artery extension popup and click Connect.".clone()
+    } else {
+        "Pairing file removed. Open the Artery extension popup and click Connect.".clone()
+    }
+}
+
+/// `artery.exe --doctor`: prints OK/FAIL lines for the API, pairing, jobs and log tail. Returns
+/// true when no FAIL was reported.
+fn run_doctor(api_path: str, paired_path: str, log_path: str, state_path: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let failed = false
+    print_line("[OK] artery ${artery.api.VERSION}")
+    print_line("[OK] state dir: ${artery.engine.parent_dir(state_path)}")
+    let info: Option<artery.api.ApiInfo> = Option<artery.api.ApiInfo>.None
+    let api_text = std.sys.Fs.read_text(api_path) catch { _ => "" }
+    if api_text.len() > 0 {
+        match try std.json.decode<artery.api.ApiInfo>(api_text) {
+            .Ok(v) => info = Option.Some(v),
+            .Err(_) => (),
+        }
+    }
+    match info {
+        .Some(i) => {
+            print_line("[OK] api.json: ${api_path} (port ${i.port})")
+            let base = "http://127.0.0.1:${i.port}"
+            match artery.rakuten.http_request("${base}/v1/health", [], "") {
+                .Some(h) => {
+                    if h.status == 200u16 {
+                        let paired_flag = if std.text.contains(h.body, "\"paired\":true") { "yes" } else { "no" }
+                        print_line("[OK] api: http://127.0.0.1:${i.port} (paired: ${paired_flag})")
+                        match artery.pairing.load(paired_path) {
+                            .Some(p) => print_line("[OK] paired extension: ${artery.pairing.label(p)}"),
+                            .None => {
+                                print_line("[FAIL] pairing: no browser extension paired — open the Artery extension popup and click Connect")
+                                failed = true
+                            },
+                        }
+                        let hs: Vec<artery.model.Header> = []
+                        hs.push(artery.model.Header { name: "X-Artery-Token", value: i.token.clone() })
+                        match artery.rakuten.http_request("${base}/v1/status", hs, "") {
+                            .Some(s) => {
+                                if s.status == 200u16 {
+                                    match try std.json.decode<DoctorStatus>(s.body) {
+                                        .Ok(st) => {
+                                            print_line("[OK] jobs: ${st.counts.completed} completed, ${st.counts.failed} failed, ${st.counts.active} active, ${st.counts.queued} queued")
+                                            for j in st.jobs {
+                                                if j.status == "Failed" || j.error.len() > 0 {
+                                                    let why = if j.error.len() > 0 { j.error.clone() } else { "failed".clone() }
+                                                    print_line("[FAIL] job ${j.id} ${j.name}: ${why}")
+                                                    failed = true
+                                                }
+                                            }
+                                            if st.last_error.len() > 0 {
+                                                print_line("[WARN] last API error: ${st.last_error}")
+                                            }
+                                        },
+                                        .Err(_) => print_line("[WARN] status: could not decode /v1/status response"),
+                                    }
+                                } else {
+                                    let msg = artery.api.extract_message(s.body)
+                                    print_line("[FAIL] status: HTTP ${s.status} ${msg} — restart Artery so api.json matches the running token")
+                                    failed = true
+                                }
+                            },
+                            .None => {
+                                print_line("[FAIL] status: no response from /v1/status")
+                                failed = true
+                            },
+                        }
+                    } else {
+                        print_line("[FAIL] api: http://127.0.0.1:${i.port} returned HTTP ${h.status} — restart Artery")
+                        failed = true
+                    }
+                },
+                .None => {
+                    print_line("[FAIL] api: not reachable on port ${i.port} — start Artery (artery.exe) or run artery.exe --api-only")
+                    failed = true
+                    match artery.pairing.load(paired_path) {
+                        .Some(p) => print_line("[OK] paired extension: ${artery.pairing.label(p)}"),
+                        .None => print_line("[FAIL] pairing: no browser extension paired — open the Artery extension popup and click Connect"),
+                    }
+                },
+            }
+        },
+        .None => {
+            print_line("[FAIL] api.json: not found at ${api_path} — start Artery (artery.exe) or run artery.exe --api-only")
+            failed = true
+            match artery.pairing.load(paired_path) {
+                .Some(p) => print_line("[OK] paired extension: ${artery.pairing.label(p)}"),
+                .None => {
+                    print_line("[FAIL] pairing: no browser extension paired — open the Artery extension popup and click Connect")
+                    failed = true
+                },
+            }
+        },
+    }
+    print_line("[OK] log: ${log_path}")
+    let lines = artery.log.tail(log_path, 15u64)
+    if lines.len() == 0 {
+        print_line("  (no log lines yet)")
+    }
+    for l in lines { print_line("  | ${l}") }
+    !failed
+}
+
 pub fn main() -> u8 {
     provide { ui.WindowHost, artery.picker.PickerSys, artery.sys.SysNative, std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks } {
         let cli = artery.cli.parse_cli_args(std.os.args())
@@ -28,6 +197,28 @@ pub fn main() -> u8 {
             let out: [u8] = artery.cli.usage_text()
             let _ = std.sys.Stdio.write_out(out) catch { _ => () }
             return 0u8
+        }
+        let dir = default_download_dir()
+        let sdir = state_dir()
+        let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
+        let _ = std.sys.Fs.make_dir_all(sdir) catch { _ => () }
+        let state_path = artery.engine.join_path(sdir, "state.json")
+        let api_path = artery.engine.join_path(sdir, "api.json")
+        let paired_path = artery.engine.join_path(sdir, "paired.json")
+        let log_path = artery.engine.join_path(sdir, "artery.log")
+        if cli.action is .Logs {
+            let n = if cli.tail > 0u64 { cli.tail } else { 100u64 }
+            let lines = artery.log.tail(log_path, n)
+            for l in lines { print_line(l) }
+            return 0u8
+        }
+        if cli.action is .Unpair {
+            print_line(run_unpair(api_path.clone(), paired_path.clone()))
+            return 0u8
+        }
+        if cli.action is .Doctor {
+            let ok = run_doctor(api_path.clone(), paired_path.clone(), log_path.clone(), state_path.clone())
+            return if ok { 0u8 } else { 1u8 }
         }
         // `--resolve <url>`: print the catalog of a Rakuten Drive transfer and exit.
         if cli.action is .Resolve {
@@ -66,12 +257,6 @@ pub fn main() -> u8 {
             }
         }
         let api_only = cli.action is .ApiOnly
-        let dir = default_download_dir()
-        let sdir = state_dir()
-        let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
-        let _ = std.sys.Fs.make_dir_all(sdir) catch { _ => () }
-        let state_path = artery.engine.join_path(sdir, "state.json")
-        let api_path = artery.engine.join_path(sdir, "api.json")
         // `--add`/positional URLs: hand them to a running instance when one is listening.
         if !api_only && cli.urls.len() > 0 {
             match artery.api.handoff_to_running(api_path.clone(), cli.urls.clone(), cli.dir.clone(), cli.conns) {
@@ -100,10 +285,11 @@ pub fn main() -> u8 {
         let code = 0u8
         scope {
             let eng = fork {
-                artery.engine.engine_main(cmds, snap, settings.clone(), state_path.clone())
+                artery.engine.engine_main(cmds, snap, settings.clone(), state_path.clone(), log_path.clone())
             }
+            let paths = artery.api.ApiPaths { api_path: api_path.clone(), paired_path: paired_path.clone(), log_path: log_path.clone(), state_path: state_path.clone() }
             let api = fork {
-                let _ = artery.api.serve(api_path.clone(), cmds, snap, stop, api_only)
+                let _ = artery.api.serve(paths, cmds, snap, stop, api_only)
             }
             // URLs from the command line are queued once the engine task is running.
             if cli.urls.len() > 0 {

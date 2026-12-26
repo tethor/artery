@@ -10,6 +10,9 @@ namespace artery.cli
     ApiOnly,
     Add,
     Resolve,
+    Logs,
+    Doctor,
+    Unpair,
     Help,
     HeadlessRender,
 }
@@ -20,10 +23,12 @@ namespace artery.cli
     pub dir: str,
     pub conns: u64,
     pub resolve_url: str,
+    /// `--tail N` for `--logs` (0 = default 100).
+    pub tail: u64,
 }
 
 pub fn usage_text() -> str {
-    "Artery 0.1.0 - multi-connection download manager\n\nUsage:\n  artery.exe                       Open the desktop UI\n  artery.exe <url> [<url>...]      Queue URLs in the running instance, or open the UI and download\n  artery.exe --add <url> ...       Same as positional URLs\n  artery.exe --resolve <url>       Print the file catalog of a Rakuten Drive transfer link\n  artery.exe --api-only            Run engine + local loopback API without a window\n  artery.exe --dir <path>          Destination directory for --add URLs\n  artery.exe --conns <1-16>        Connections per download for --add URLs\n  artery.exe --help                Show this help\n\nRakuten Drive transfer links are resolved in-app: use the API (POST /v1/resolve, then\nPOST /v1/add with indices) or tools/rakuten-drive.mjs to queue files.\nBrowser handoff API: http://127.0.0.1:17890 (port and token in api.json next to state.json)\n"
+    "Artery 0.1.0 - multi-connection download manager\n\nUsage:\n  artery.exe                       Open the desktop UI\n  artery.exe <url> [<url>...]      Queue URLs in the running instance, or open the UI and download\n  artery.exe --add <url> ...       Same as positional URLs\n  artery.exe --resolve <url>       Print the file catalog of a Rakuten Drive transfer link\n  artery.exe --api-only            Run engine + local loopback API without a window\n  artery.exe --dir <path>          Destination directory for --add URLs\n  artery.exe --conns <1-16>        Connections per download for --add URLs\n  artery.exe --logs [--tail N]     Print the last N lines of artery.log (default 100)\n  artery.exe --doctor              Print a diagnostics report (API, pairing, jobs, log tail)\n  artery.exe --unpair              Reset the paired browser extension\n  artery.exe --help                Show this help\n\nRakuten Drive transfer links are resolved in-app: use the API (POST /v1/resolve, then\nPOST /v1/add with indices) or tools/rakuten-drive.mjs to queue files.\nBrowser handoff API: http://127.0.0.1:17890; the extension pairs automatically via\nPOST /v1/pair (state in paired.json). Logs: artery.log next to state.json.\n"
 }
 
 /// Parses the arguments after the executable name (`std.os.args()`).
@@ -35,6 +40,10 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
     let render = false
     let help = false
     let resolve_url = ""
+    let logs = false
+    let doctor = false
+    let unpair = false
+    let tail: u64 = 0
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -42,6 +51,17 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             help = true
         } else if a == "--api-only" {
             api_only = true
+        } else if a == "--logs" {
+            logs = true
+        } else if a == "--tail" {
+            if i + 1 < args.len() {
+                tail = std.text.parse_u64(args[i + 1]) catch { _ => 0u64 }
+                i += 1
+            }
+        } else if a == "--doctor" {
+            doctor = true
+        } else if a == "--unpair" {
+            unpair = true
         } else if a == "--resolve" {
             if i + 1 < args.len() {
                 resolve_url = args[i + 1].clone()
@@ -77,6 +97,12 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
         .Help
     } else if resolve_url.len() > 0 {
         .Resolve
+    } else if logs {
+        .Logs
+    } else if doctor {
+        .Doctor
+    } else if unpair {
+        .Unpair
     } else if api_only {
         .ApiOnly
     } else if urls.len() > 0 {
@@ -86,5 +112,5 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
     } else {
         .Gui
     }
-    CliArgs { action, urls, dir, conns, resolve_url }
+    CliArgs { action, urls, dir, conns, resolve_url, tail }
 }

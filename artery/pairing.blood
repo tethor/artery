@@ -1,0 +1,110 @@
+/// Persistent browser-extension pairing (`paired.json` next to `state.json`). The API token stays
+/// per-run; the pairing only remembers which extension id is allowed to auto-pair, so a reloaded
+/// extension (or a restarted Artery) reconnects without copying anything from `api.json`.
+namespace artery.pairing
+
+@derive(std.Json, Eq, Show) pub struct Pairing {
+    pub extension_id: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub secret: str = ""
+    pub paired_at_ms: u64 = 0
+}
+
+@derive(Eq, Show) pub enum PairResult {
+    Approved { pairing: Pairing, kind: str },
+    AlreadyPaired,
+}
+
+fn is_chrome_id(id: str) -> bool {
+    if id.len() != 32u64 { return false }
+    let b: [u8] = id
+    for i in 0..id.len() {
+        if b[i] < 97u8 || b[i] > 112u8 { return false }
+    }
+    true
+}
+
+fn is_moz_id(id: str) -> bool {
+    if id.len() != 36u64 { return false }
+    let b: [u8] = id
+    for i in 0..id.len() {
+        let c = b[i]
+        let hex = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        let dash = c == 45u8
+        if !(hex || dash) { return false }
+    }
+    true
+}
+
+/// Canonical extension id from an `Origin` header (extension schemes only: `chrome-extension://`
+/// with a 32-char `[a-p]` id, or `moz-extension://` with a UUID) or, when `Origin` is absent, from
+/// `X-Artery-Extension-Id` (a 32-char Chrome id). Web origins (`http(s)://`, `null`, ...) and
+/// malformed ids return `None`.
+pub fn extension_id_from(origin: str, ext_header: str) -> Option<str> {
+    let o = std.text.trim(origin)
+    if o.len() > 0 {
+        let cpre = "chrome-extension://"
+        let mpre = "moz-extension://"
+        if o.starts_with(cpre) {
+            let id = o[cpre.len()..o.len()]
+            if is_chrome_id(id) { return Option.Some("chrome-extension://${id}") }
+            return Option.None
+        }
+        if o.starts_with(mpre) {
+            let id = o[mpre.len()..o.len()]
+            if is_moz_id(id) { return Option.Some("moz-extension://${id}") }
+            return Option.None
+        }
+        return Option.None
+    }
+    let h = std.text.trim(ext_header)
+    if is_chrome_id(h) { return Option.Some("chrome-extension://${h}") }
+    Option.None
+}
+
+/// Decides whether a pairing request is approved. The first extension wins; the same extension id
+/// re-pairs after an app restart (keeps its `secret` and `paired_at_ms`); a different id is
+/// rejected until pairing is reset (`artery.exe --unpair` or `POST /v1/unpair`).
+pub fn pair_decision(existing: Option<Pairing>, ext_id: str, name: str, version: str, now_ms: u64, new_secret: str) -> PairResult {
+    match existing {
+        .None => PairResult.Approved {
+            pairing: Pairing { extension_id: ext_id.clone(), name: name.clone(), version: version.clone(), secret: new_secret.clone(), paired_at_ms: now_ms },
+            kind: "new",
+        },
+        .Some(p) => {
+            if p.extension_id == ext_id {
+                PairResult.Approved {
+                    pairing: Pairing { extension_id: p.extension_id.clone(), name: name.clone(), version: version.clone(), secret: p.secret.clone(), paired_at_ms: p.paired_at_ms },
+                    kind: "known",
+                }
+            } else {
+                PairResult.AlreadyPaired
+            }
+        },
+    }
+}
+
+pub fn load(paired_path: str) -> Option<Pairing> needs { std.sys.Fs } {
+    if paired_path.len() == 0 { return Option.None }
+    let text = std.sys.Fs.read_text(paired_path) catch { _ => return Option.None }
+    let p = std.json.decode<Pairing>(text) catch { _ => return Option.None }
+    if p.extension_id.len() == 0 { return Option.None }
+    Option.Some(p)
+}
+
+pub fn save(paired_path: str, p: Pairing) needs { std.sys.Fs } {
+    if paired_path.len() == 0 { return }
+    let text = std.json.encode<Pairing>(p)
+    let _ = std.sys.Fs.write_atomic(paired_path, text) catch { _ => () }
+}
+
+pub fn clear(paired_path: str) needs { std.sys.Fs } {
+    if paired_path.len() == 0 { return }
+    let _ = std.sys.Fs.remove(paired_path) catch { _ => () }
+}
+
+/// Short label for the snapshot: `"<name> (<id>)"`, or the id alone when unnamed.
+pub fn label(p: Pairing) -> str {
+    if p.name.len() > 0 { "${p.name} (${p.extension_id})" } else { p.extension_id.clone() }
+}

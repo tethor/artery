@@ -4,13 +4,19 @@
 /// `api.json` next to `state.json` with the bound port and a per-run token. Requests must
 /// present `X-Artery-Token: <token>`; an `Origin` header, when present, must be a browser
 /// extension origin (`chrome-extension://` or `moz-extension://`) so web pages cannot enqueue
-/// downloads. The request/response handling is pure and unit-tested; only `serve` touches I/O.
+/// downloads. `POST /v1/pair` lets an extension pair once (persisted in `paired.json`) and
+/// receive the current token, so no manual copying from `api.json` is needed.
+///
+/// Every error uses the same envelope:
+/// `{"ok":false,"error":{"code":"...","message":"...","hint":"..."}}`.
+/// The request/response handling is pure and unit-tested; only `serve` touches I/O.
 namespace artery.api
 
 pub const API_PORT_START: u16 = 17890
 pub const API_PORT_END: u16 = 17899
 pub const MAX_BODY_BYTES: u64 = 65_536
 const MAX_HEAD_BYTES: u64 = 16_384
+pub const VERSION: str = "0.1.0"
 
 /// One custom header entry as sent by the browser extension / helper scripts.
 @derive(std.Json, Eq, Show) pub struct AddHeader {
@@ -41,10 +47,25 @@ const MAX_HEAD_BYTES: u64 = 16_384
     pub url: str = ""
 }
 
+/// JSON body of `POST /v1/pair`.
+@derive(std.Json, Eq, Show) pub struct PairPayload {
+    pub name: str = ""
+    pub version: str = ""
+    pub extension_id: str = ""
+}
+
 /// Contents of `api.json` (the running instance's port and bearer token).
 @derive(std.Json, Eq, Show) pub struct ApiInfo {
     pub port: u64
     pub token: str
+}
+
+/// Files owned by the running instance, all next to `state.json`.
+@derive(Eq, Show) pub struct ApiPaths {
+    pub api_path: str
+    pub paired_path: str
+    pub log_path: str
+    pub state_path: str
 }
 
 @derive(std.Eq, Show) pub enum ApiError {
@@ -53,6 +74,21 @@ const MAX_HEAD_BYTES: u64 = 16_384
     PayloadTooLarge,
     UnsupportedMediaType,
     BadRequest(str),
+    NotFound,
+    MethodNotAllowed,
+    AlreadyPaired,
+    Internal,
+}
+
+@derive(std.Json, Eq, Show) pub struct ApiErrorBody {
+    pub code: str,
+    pub message: str,
+    pub hint: str,
+}
+
+@derive(std.Json, Eq, Show) pub struct ErrorEnvelope {
+    pub ok: bool,
+    pub error: ApiErrorBody,
 }
 
 @derive(std.Eq, Show) pub struct Response {
@@ -61,18 +97,23 @@ const MAX_HEAD_BYTES: u64 = 16_384
 }
 
 /// Result of routing one request: either a direct HTTP response or a validated action that the
-/// transport layer performs (enqueue a direct job, enqueue Rakuten catalog entries, or resolve a
-/// transfer link).
+/// transport layer performs (enqueue a job, pair/unpair, read status/jobs/logs, resolve a link).
 @derive(std.Eq, Show) pub enum Action {
     Respond(Response),
     Add(AddPayload),
     Resolve { url: str },
     AddResolved { url: str, indices: Vec<u64>, path: str, dir: str, connections: u64 },
+    Pair { payload: PairPayload, ext_id: str },
+    Unpair,
+    Status,
+    Jobs,
+    Logs { tail: u64 },
 }
 
 @derive(Eq) pub struct RequestHead {
     pub method: str,
     pub path: str,
+    pub query: str,
     pub headers: Vec<AddHeader>,
 }
 
@@ -99,11 +140,18 @@ fn lower_trim(s: str) -> str {
     let t = std.text.trim(s)
     let out = ""
     let bytes: [u8] = t
-    for i in 0..t.len() {
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
         let b = bytes[i]
-        let c = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-        std.text.push_byte(mut out, c)
+        if b >= 65u8 && b <= 90u8 {
+            if i > run_start { std.text.push(mut out, t[run_start..i]) }
+            std.text.push_byte(mut out, b + 32u8)
+            run_start = i + 1u64
+        }
+        i += 1u64
     }
+    if run_start < t.len() { std.text.push(mut out, t[run_start..t.len()]) }
     out
 }
 
@@ -138,8 +186,8 @@ pub fn parse_headers_block(block: str) -> Vec<AddHeader> {
     out
 }
 
-/// Parses `METHOD TARGET HTTP/1.x` plus the following headers. The query string is stripped
-/// from the path.
+/// Parses `METHOD TARGET HTTP/1.x` plus the following headers. The path and query string are
+/// split (`TARGET` = `path[?query]`).
 pub fn parse_request_head(text: str) -> Option<RequestHead> {
     let first_end = std.text.find(text, "\r\n") catch { _ => std.text.find(text, "\n") catch { _ => text.len() } }
     if first_end == 0u64 { return Option.None }
@@ -152,13 +200,14 @@ pub fn parse_request_head(text: str) -> Option<RequestHead> {
     let target = rest[0..sp2]
     let q = std.text.find(target, "?") catch { _ => target.len() }
     let path = target[0..q].clone()
+    let query = if q < target.len() { target[q + 1u64..target.len()].clone() } else { "" }
     let block_start = if first_end + 2u64 <= text.len() && text.len() > first_end {
         if text.byte(first_end) == 13u8 { first_end + 2u64 } else { first_end + 1u64 }
     } else {
         text.len()
     }
     let headers = if block_start < text.len() { parse_headers_block(text[block_start..text.len()]) } else { [] }
-    Option.Some(RequestHead { method, path, headers })
+    Option.Some(RequestHead { method, path, query, headers })
 }
 
 /// Index just past the `\r\n\r\n` header terminator, or `0` when it has not arrived yet.
@@ -174,10 +223,22 @@ pub fn find_head_end(bytes: [u8]) -> u64 {
     0u64
 }
 
+/// `?tail=N` for `GET /v1/logs`: default 100, capped at 500, `0` treated as default.
+pub fn parse_tail(query: str) -> u64 {
+    let pos = std.text.find(query, "tail=") catch { _ => return 100u64 }
+    let rest = query[pos + 5u64..query.len()]
+    let amp = std.text.find(rest, "&") catch { _ => rest.len() }
+    let raw = rest[0..amp]
+    let n = std.text.parse_u64(raw) catch { _ => 0u64 }
+    if n == 0u64 { return 100u64 }
+    if n > 500u64 { return 500u64 }
+    n
+}
+
 // ───────────────────────────── request validation ─────────────────────────────
 
-/// Token, Origin allowlist, body-size and Content-Type checks shared by `POST /v1/add` and
-/// `POST /v1/resolve`.
+/// Token, Origin allowlist, body-size and Content-Type checks shared by the token-protected
+/// endpoints.
 pub fn validate_envelope(token: str, header_token: str, origin: str, content_type: str, body_len: u64) -> Result<(), ApiError> {
     if token.len() == 0 || header_token != token { return Result.Err(.Unauthorized) }
     if origin.len() > 0 {
@@ -255,29 +316,71 @@ pub fn build_command(p: AddPayload) -> artery.model.Command {
     }
 }
 
+/// Builds the uniform error envelope `{"ok":false,"error":{"code","message","hint"}}`.
+pub fn error_body(status: u16, code: str, message: str, hint: str) -> Response {
+    let env = ErrorEnvelope { ok: false, error: ApiErrorBody { code: code.clone(), message: message.clone(), hint: hint.clone() } }
+    Response { status, body: std.json.encode<ErrorEnvelope>(env) }
+}
+
 pub fn error_response(e: ApiError) -> Response {
     match e {
-        .Unauthorized => Response { status: 401, body: "{\"ok\":false,\"error\":\"unauthorized\"}" },
-        .Forbidden => Response { status: 403, body: "{\"ok\":false,\"error\":\"forbidden origin\"}" },
-        .PayloadTooLarge => Response { status: 413, body: "{\"ok\":false,\"error\":\"payload too large\"}" },
-        .UnsupportedMediaType => Response { status: 415, body: "{\"ok\":false,\"error\":\"unsupported media type\"}" },
-        .BadRequest(_) => Response { status: 400, body: "{\"ok\":false,\"error\":\"bad request\"}" },
+        .Unauthorized => error_body(401, "UNAUTHORIZED", "Not paired. Open the Artery extension popup and click Connect.", "Is Artery running? Pair with POST /v1/pair or copy the token from api.json."),
+        .Forbidden => error_body(403, "FORBIDDEN_ORIGIN", "Requests with an Origin header must come from a browser extension.", "Open the Artery extension popup and click Connect."),
+        .PayloadTooLarge => error_body(413, "PAYLOAD_TOO_LARGE", "Request body exceeds 64 KiB.", "Send only the JSON fields described in the README."),
+        .UnsupportedMediaType => error_body(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json.", "Send Content-Type: application/json."),
+        .BadRequest(msg) => error_body(400, "BAD_REQUEST", msg, "Check the JSON body and required fields."),
+        .NotFound => error_body(404, "NOT_FOUND", "Unknown endpoint.", "See GET /v1/status or the README for endpoints."),
+        .MethodNotAllowed => error_body(405, "METHOD_NOT_ALLOWED", "Method not allowed for this endpoint.", "Use the HTTP method documented for this endpoint."),
+        .AlreadyPaired => error_body(403, "ALREADY_PAIRED", "Another browser extension is already paired with Artery.", "Reset pairing from Artery Settings, or run `artery.exe --unpair`."),
+        .Internal => error_body(500, "INTERNAL", "Internal error.", "Run `artery.exe --doctor` and check the log."),
     }
 }
 
-/// Routes one HTTP request. Pure: the transport loop performs the returned action. `active` and
-/// `queued` are the engine's current download counts, reported by `GET /v1/health`.
-pub fn route(method: str, path: str, headers: Vec<AddHeader>, body: str, token: str, active: u64, queued: u64) -> Action {
+/// Routes one HTTP request. Pure: the transport loop performs the returned action.
+/// `port`, `paired`, `active` and `queued` are reported by `GET /v1/health`.
+pub fn route(method: str, path: str, query: str, headers: Vec<AddHeader>, body: str, token: str, port: u64, paired: bool, active: u64, queued: u64) -> Action {
     if path == "/v1/health" {
-        if method != "GET" {
-            return Action.Respond(Response { status: 405, body: "{\"ok\":false,\"error\":\"method not allowed\"}" })
+        if method != "GET" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let pstr = if paired { "true" } else { "false" }
+        return Action.Respond(Response { status: 200, body: "{\"ok\":true,\"name\":\"artery\",\"version\":\"${VERSION}\",\"port\":${port},\"paired\":${pstr},\"active\":${active},\"queued\":${queued}}" })
+    }
+    if path == "/v1/pair" {
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let origin = header_get(headers, "Origin")
+        let ext_header = header_get(headers, "X-Artery-Extension-Id")
+        let ext_id = match artery.pairing.extension_id_from(origin, ext_header) {
+            .Some(id) => id,
+            .None => return Action.Respond(error_body(403, "FORBIDDEN_ORIGIN", "Pairing requires a browser extension origin.", "Open the Artery extension popup and click Connect.")),
         }
-        return Action.Respond(Response { status: 200, body: "{\"ok\":true,\"name\":\"artery\",\"version\":\"0.1.0\",\"active\":$active,\"queued\":$queued}" })
+        let p = match try std.json.decode<PairPayload>(body) {
+            .Ok(v) => v,
+            .Err(_) => return Action.Respond(error_response(.BadRequest("invalid json"))),
+        }
+        return Action.Pair { payload: p, ext_id }
+    }
+    if path == "/v1/unpair" {
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        match validate_envelope(token, htoken, origin, "", 0u64) {
+            .Ok(_) => return Action.Unpair,
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+    }
+    if path == "/v1/status" || path == "/v1/jobs" || path == "/v1/logs" {
+        if method != "GET" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        match validate_envelope(token, htoken, origin, "", 0u64) {
+            .Ok(_) => (),
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+        if path == "/v1/status" { return Action.Status }
+        if path == "/v1/jobs" { return Action.Jobs }
+        return Action.Logs { tail: parse_tail(query) }
     }
     if path == "/v1/add" {
-        if method != "POST" {
-            return Action.Respond(Response { status: 405, body: "{\"ok\":false,\"error\":\"method not allowed\"}" })
-        }
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
         let htoken = header_get(headers, "X-Artery-Token")
         let origin = header_get(headers, "Origin")
         let ct = header_get(headers, "Content-Type")
@@ -292,9 +395,7 @@ pub fn route(method: str, path: str, headers: Vec<AddHeader>, body: str, token: 
             .Err(e) => Action.Respond(error_response(e)),
         }
     } else if path == "/v1/resolve" {
-        if method != "POST" {
-            return Action.Respond(Response { status: 405, body: "{\"ok\":false,\"error\":\"method not allowed\"}" })
-        }
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
         let htoken = header_get(headers, "X-Artery-Token")
         let origin = header_get(headers, "Origin")
         let ct = header_get(headers, "Content-Type")
@@ -304,50 +405,21 @@ pub fn route(method: str, path: str, headers: Vec<AddHeader>, body: str, token: 
         }
         let p = match try std.json.decode<ResolvePayload>(body) {
             .Ok(v) => v,
-            .Err(_) => return Action.Respond(Response { status: 400, body: "{\"ok\":false,\"error\":\"bad request\"}" }),
+            .Err(_) => return Action.Respond(error_response(.BadRequest("invalid json"))),
         }
         if artery.rakuten.parse_transfer_url(p.url).len() == 0 {
-            return Action.Respond(Response { status: 400, body: "{\"ok\":false,\"error\":\"not a rakuten drive transfer url\"}" })
+            return Action.Respond(error_body(400, "BAD_REQUEST", "Not a Rakuten Drive transfer URL.", "Use https://www.rakuten-drive.com/transfer/download/<KEY> or /dl/<KEY>."))
         }
         return Action.Resolve { url: std.text.trim(p.url).clone() }
     } else {
-        Action.Respond(Response { status: 404, body: "{\"ok\":false,\"error\":\"not found\"}" })
+        Action.Respond(error_response(.NotFound))
     }
 }
 
-fn hex_nibble(v: u8) -> u8 {
-    if v < 10u8 { 48u8 + v } else { 87u8 + v }
-}
+// ───────────────────────────── JSON builders ─────────────────────────────
 
-fn json_escape(s: str) -> str {
-    let out = ""
-    let bytes: [u8] = s
-    let run_start: u64 = 0
-    let i: u64 = 0
-    while i < s.len() {
-        let b = bytes[i]
-        if b == 34u8 || b == 92u8 || b < 32u8 {
-            if i > run_start { std.text.push(mut out, s[run_start..i]) }
-            if b == 34u8 {
-                std.text.push(mut out, "\\\"")
-            } else if b == 92u8 {
-                std.text.push(mut out, "\\\\")
-            } else {
-                std.text.push(mut out, "\\u00")
-                std.text.push_byte(mut out, hex_nibble(b >> 4u8))
-                std.text.push_byte(mut out, hex_nibble(b & 15u8))
-            }
-            run_start = i + 1u64
-        }
-        i += 1u64
-    }
-    if run_start < s.len() { std.text.push(mut out, s[run_start..s.len()]) }
-    out
-}
-
-/// JSON error body with an escaped message.
-pub fn error_json_text(message: str) -> str {
-    "{\"ok\":false,\"error\":\"${json_escape(message)}\"}"
+pub fn json_escape(s: str) -> str {
+    artery.log.json_escape(s)
 }
 
 /// Response body of `POST /v1/resolve`: catalog totals and the `{path,size}` file list.
@@ -362,6 +434,105 @@ pub fn resolve_json(cat: artery.rakuten.Catalog) -> str {
     }
     std.text.push(mut out, "]}")
     out
+}
+
+/// Truncated URL for status/jobs output: scheme://host/path without query/fragment.
+pub fn short_url(url: str, max: u64) -> str {
+    let u = std.text.trim(url)
+    let q = std.text.find(u, "?") catch { _ => u.len() }
+    let h = std.text.find(u, "#") catch { _ => u.len() }
+    let end = if q < h { q } else { h }
+    let clean = u[0..end]
+    if clean.len() <= max { return clean.clone() }
+    "${clean[0..max]}..."
+}
+
+pub fn status_name(st: artery.model.Status) -> str {
+    match st {
+        .Queued => "Queued",
+        .Connecting => "Connecting",
+        .Downloading => "Downloading",
+        .Paused => "Paused",
+        .Completed => "Completed",
+        .Failed => "Failed",
+        .Cancelled => "Cancelled",
+    }
+}
+
+fn string_array_json(items: Vec<str>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, "\"${json_escape(items[i])}\"")
+        i += 1u64
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+/// One job in the `/v1/status` and `/v1/jobs` shape (header names only, never values).
+pub fn job_json(j: artery.model.DownloadView) -> str {
+    "{\"id\":${j.id},\"name\":\"${json_escape(j.file_name)}\",\"url\":\"${json_escape(short_url(j.url, 120u64))}\",\"status\":\"${status_name(j.status)}\",\"downloaded\":${j.downloaded},\"total\":${j.total},\"error\":\"${json_escape(j.error)}\",\"source\":\"${json_escape(j.source_kind)}\",\"headers\":${string_array_json(j.header_names.clone())}}"
+}
+
+pub fn jobs_array_json(dls: Vec<artery.model.DownloadView>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < dls.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, job_json(dls[i].clone()))
+        i += 1u64
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+pub fn paired_json(p: Option<artery.pairing.Pairing>) -> str {
+    match p {
+        .None => "null",
+        .Some(v) => "{\"extension_id\":\"${json_escape(v.extension_id)}\",\"name\":\"${json_escape(v.name)}\",\"version\":\"${json_escape(v.version)}\",\"paired_at_ms\":${v.paired_at_ms}}",
+    }
+}
+
+pub struct StatusData {
+    pub active: u64,
+    pub queued: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub downloads: Vec<artery.model.DownloadView>,
+    pub last_error: str,
+}
+
+/// Full `GET /v1/status` body. Pure: the transport gathers the snapshot, pairing and log lines.
+pub fn status_json(port: u64, paths: ApiPaths, data: StatusData, paired: Option<artery.pairing.Pairing>, log_lines: Vec<str>) -> str {
+    "{\"ok\":true,\"name\":\"artery\",\"version\":\"${VERSION}\",\"port\":${port},\"api_json\":\"${json_escape(paths.api_path)}\",\"state_path\":\"${json_escape(paths.state_path)}\",\"log_path\":\"${json_escape(paths.log_path)}\",\"paired\":${paired_json(paired)},\"counts\":{\"active\":${data.active},\"queued\":${data.queued},\"completed\":${data.completed},\"failed\":${data.failed}},\"jobs\":${jobs_array_json(data.downloads)},\"last_error\":\"${json_escape(data.last_error)}\",\"log_tail\":${string_array_json(log_lines)}}"
+}
+
+/// Short, secret-free label for the request log: `extension`, `web`, `none` or `other`.
+pub fn origin_kind(origin: str) -> str {
+    if origin.len() == 0 { return "none" }
+    if origin.starts_with("chrome-extension://") || origin.starts_with("moz-extension://") { return "extension" }
+    if origin.starts_with("http://") || origin.starts_with("https://") { return "web" }
+    "other"
+}
+
+/// Extracts `"code"` from an error envelope body (for logs/snapshot), `""` when absent.
+pub fn extract_code(body: str) -> str {
+    let key = "\"code\":\""
+    let pos = std.text.find(body, key) catch { _ => return "" }
+    let rest = body[pos + key.len()..body.len()]
+    let end = std.text.find(rest, "\"") catch { _ => return "" }
+    rest[0..end].clone()
+}
+
+/// Extracts `"message"` from an error envelope body, for CLI diagnostics.
+pub fn extract_message(body: str) -> str {
+    let key = "\"message\":\""
+    let pos = std.text.find(body, key) catch { _ => return "" }
+    let rest = body[pos + key.len()..body.len()]
+    let end = std.text.find(rest, "\"") catch { _ => return "" }
+    rest[0..end].clone()
 }
 
 // ───────────────────────────── token & transport ─────────────────────────────
@@ -437,6 +608,7 @@ fn status_text(code: u16) -> str {
     if code == 405u16 { return "Method Not Allowed" }
     if code == 413u16 { return "Payload Too Large" }
     if code == 415u16 { return "Unsupported Media Type" }
+    if code == 500u16 { return "Internal Server Error" }
     if code == 502u16 { return "Bad Gateway" }
     "Error"
 }
@@ -446,8 +618,52 @@ fn status_text(code: u16) -> str {
     pub queued: u64,
 }
 
-fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>)
-    needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup } {
+fn set_snapshot_api_error(snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, msg: str) {
+    std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> () { s.last_api_error = msg.clone() })
+}
+
+fn set_snapshot_paired(snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, label: str) {
+    std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> () { s.paired_extension = label.clone() })
+}
+
+/// Logs one API request and mirrors errors into `Snapshot.last_api_error` (short, no secrets).
+fn finish_request(snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, log_path: str, method: str, path: str, origin: str, resp: Response, started_ns: u64) -> Response needs { std.sys.Fs, std.sys.Clock } {
+    let dur = if std.perf.now_ns() >= started_ns { (std.perf.now_ns() - started_ns) / 1_000_000u64 } else { 0u64 }
+    let status = resp.status
+    let code = if status >= 400u16 { extract_code(resp.body) } else { "" }
+    let level = if status >= 500u16 { "error" } else if status >= 400u16 { "warn" } else { "info" }
+    let detail = "{\"method\":\"${json_escape(method)}\",\"path\":\"${json_escape(path)}\",\"status\":${status},\"duration_ms\":${dur},\"origin\":\"${origin_kind(origin)}\",\"code\":\"${json_escape(code)}\"}"
+    artery.log.write_event(log_path, level, "api", "request", detail)
+    if status >= 400u16 {
+        set_snapshot_api_error(snap, "HTTP ${status} ${code}")
+    } else if path == "/v1/add" || path == "/v1/pair" {
+        set_snapshot_api_error(snap, "")
+    }
+    resp.clone()
+}
+
+fn add_header_names(p: AddPayload) -> Vec<str> {
+    let names: Vec<str> = []
+    if p.referrer.len() > 0 { names.push("Referer") }
+    if p.user_agent.len() > 0 { names.push("User-Agent") }
+    if p.cookies.len() > 0 { names.push("Cookie") }
+    for h in p.headers { names.push(h.name.clone()) }
+    names
+}
+
+fn add_log_detail(p: AddPayload) -> str {
+    let u = std.text.trim(p.url)
+    let q = std.text.find(u, "?") catch { _ => u.len() }
+    let h = std.text.find(u, "#") catch { _ => u.len() }
+    let end = if q < h { q } else { h }
+    let clean = u[0..end]
+    let max: u64 = 120u64
+    let short = if clean.len() <= max { clean.clone() } else { "${clean[0..max]}..." }
+    "{\"url\":\"${json_escape(short)}\",\"headers\":${string_array_json(add_header_names(p))}}"
+}
+
+fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>)
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Poll, http.Tls, http.HostLookup } {
     let _ = std.sys.Net.set_nonblocking(conn, true) catch { _ => () }
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let deadline = std.perf.now_ns() + 5_000_000_000u64
@@ -470,11 +686,14 @@ fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex
         .Some(h) => h,
         .None => return,
     }
+    let started = std.perf.now_ns()
+    let origin = header_get(head.headers, "Origin")
     let cl_text = header_get(head.headers, "Content-Length")
     let cl: u64 = if cl_text.len() > 0 { std.text.parse_u64(cl_text) catch { _ => 0u64 } } else { 0u64 }
     if cl > MAX_BODY_BYTES {
         let _ = std.sys.Net.set_nonblocking(conn, false) catch { _ => () }
-        send_response(conn, Response { status: 413, body: "{\"ok\":false,\"error\":\"payload too large\"}" })
+        let resp = finish_request(snap, paths.log_path, head.method, head.path, origin, error_response(.PayloadTooLarge), started)
+        send_response(conn, resp)
         return
     }
     let want = head_end + cl
@@ -491,21 +710,27 @@ fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex
     let counts = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> HealthCounts {
         HealthCounts { active: s.active_count, queued: s.queued_count }
     })
-    let action = route(head.method, head.path, head.headers, body_text, token, counts.active, counts.queued)
+    let paired_now = artery.pairing.load(paths.paired_path)
+    let paired_flag = paired_now is Option.Some(_)
+    let action = route(head.method, head.path, head.query, head.headers, body_text, token, port, paired_flag, counts.active, counts.queued)
     let _ = std.sys.Net.set_nonblocking(conn, false) catch { _ => () }
-    match action {
-        .Respond(r) => send_response(conn, r),
+    let resp = match action {
+        .Respond(r) => r,
         .Add(p) => {
-            let cmd = build_command(p)
+            let cmd = build_command(p.clone())
             std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
-            send_response(conn, Response { status: 201, body: "{\"id\":0,\"queued\":true}" })
+            artery.log.write_event(paths.log_path, "info", "api", "add accepted", add_log_detail(p))
+            Response { status: 201, body: "{\"id\":0,\"queued\":true}" }
         },
         .Resolve { url } => {
             match artery.rakuten.fetch_catalog(url) {
-                .Ok(cat) => send_response(conn, Response { status: 200, body: resolve_json(cat) }),
+                .Ok(cat) => Response { status: 200, body: resolve_json(cat) },
                 .Err(e) => {
-                    let code = if e.expired { 404u16 } else { 502u16 }
-                    send_response(conn, Response { status: code, body: error_json_text(e.message) })
+                    if e.expired {
+                        error_body(404, "NOT_FOUND", e.message, "Check the transfer link or ask the sender for a new one.")
+                    } else {
+                        error_body(502, "INTERNAL", e.message, "Check your network connection and try again.")
+                    }
                 },
             }
         },
@@ -531,19 +756,67 @@ fn conn_handle(conn: std.os.Fd, token: str, cmds: std.sync.Shared<std.sync.Mutex
             }
             if idx.len() == 0 && err.len() == 0 { err = "specify indices (or path)" }
             if err.len() > 0 {
-                send_response(conn, Response { status: 400, body: error_json_text(err) })
+                error_body(400, "BAD_REQUEST", err, "Pass indices:[...] (0-based) or path from POST /v1/resolve.")
             } else {
                 let cmd = artery.model.Command.AddResolved { url: url.clone(), indices: idx.clone(), dir: dir.clone(), connections }
                 std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
-                send_response(conn, Response { status: 201, body: "{\"id\":0,\"queued\":true,\"count\":${idx.len()}}" })
+                artery.log.write_event(paths.log_path, "info", "api", "add accepted", "{\"url\":\"${json_escape(short_url(url, 120u64))}\",\"source\":\"Rakuten\",\"indices\":${idx.len()},\"connections\":${connections}}")
+                Response { status: 201, body: "{\"id\":0,\"queued\":true,\"count\":${idx.len()}}" }
             }
         },
+        .Pair { payload, ext_id } => {
+            let now = std.time.wall_ns().to_u64() / 1_000_000u64
+            let secret = gen_token()
+            match artery.pairing.pair_decision(paired_now, ext_id.clone(), payload.name.clone(), payload.version.clone(), now, secret) {
+                .Approved { pairing, kind } => {
+                    artery.pairing.save(paths.paired_path, pairing.clone())
+                    set_snapshot_paired(snap, artery.pairing.label(pairing.clone()))
+                    artery.log.write_event(paths.log_path, "info", "pair", "approved", "{\"kind\":\"${kind}\",\"extension_id\":\"${json_escape(ext_id)}\",\"name\":\"${json_escape(payload.name)}\",\"version\":\"${json_escape(payload.version)}\"}")
+                    Response { status: 200, body: "{\"ok\":true,\"token\":\"${token}\",\"port\":${port},\"version\":\"${VERSION}\",\"paired\":\"${kind}\"}" }
+                },
+                .AlreadyPaired => {
+                    artery.log.write_event(paths.log_path, "warn", "pair", "rejected", "{\"reason\":\"ALREADY_PAIRED\",\"extension_id\":\"${json_escape(ext_id)}\",\"name\":\"${json_escape(payload.name)}\"}")
+                    error_response(.AlreadyPaired)
+                },
+            }
+        },
+        .Unpair => {
+            artery.pairing.clear(paths.paired_path)
+            set_snapshot_paired(snap, "")
+            artery.log.write_event(paths.log_path, "info", "pair", "unpaired", "{}")
+            Response { status: 200, body: "{\"ok\":true}" }
+        },
+        .Status => {
+            let data = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> StatusData {
+                StatusData {
+                    active: s.active_count,
+                    queued: s.queued_count,
+                    completed: s.completed_count,
+                    failed: s.failed_count,
+                    downloads: s.downloads.clone(),
+                    last_error: s.last_api_error.clone(),
+                }
+            })
+            let lines = artery.log.tail(paths.log_path, 30u64)
+            Response { status: 200, body: status_json(port, paths.clone(), data, paired_now, lines) }
+        },
+        .Jobs => {
+            let dls = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> Vec<artery.model.DownloadView> { s.downloads.clone() })
+            Response { status: 200, body: "{\"ok\":true,\"jobs\":${jobs_array_json(dls)}}" }
+        },
+        .Logs { tail } => {
+            let lines = artery.log.tail(paths.log_path, tail)
+            Response { status: 200, body: "{\"ok\":true,\"lines\":${string_array_json(lines)}}" }
+        },
     }
+    let final_resp = finish_request(snap, paths.log_path, head.method, head.path, origin, resp, started)
+    send_response(conn, final_resp)
 }
 
 /// Runs the loopback API until `stop` becomes true. Writes `api.json` before accepting
-/// connections and removes it on a clean exit. Returns the bound port (`0` if none was free).
-pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, announce: bool) -> u16
+/// connections, keeps `Snapshot.api_port`/`api_online` in sync, and removes `api.json` on a clean
+/// exit. Returns the bound port (`0` if none was free).
+pub fn serve(paths: ApiPaths, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, announce: bool) -> u16
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Stdio, std.sys.Poll, http.Tls, http.HostLookup } {
     let listener = match open_listener() {
         .Some(fd) => fd,
@@ -553,10 +826,23 @@ pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.mode
     let token = gen_token()
     let info = ApiInfo { port: port.to_u64(), token: token.clone() }
     let encoded = std.json.encode<ApiInfo>(info)
-    let _ = std.sys.Fs.write_atomic(api_path, encoded) catch { _ => () }
+    let _ = std.sys.Fs.write_atomic(paths.api_path, encoded) catch { _ => () }
+    let paired_start = artery.pairing.load(paths.paired_path)
+    let paired_label = match paired_start {
+        .Some(p) => artery.pairing.label(p),
+        .None => "",
+    }
+    let paired_str = if paired_label.len() > 0 { "true" } else { "false" }
+    std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> () {
+        s.api_port = port.to_u64()
+        s.api_online = true
+        s.paired_extension = paired_label.clone()
+    })
+    artery.log.write_event(paths.log_path, "info", "api", "listening", "{\"port\":${port},\"api_json\":\"${json_escape(paths.api_path)}\",\"paired\":${paired_str}}")
     if announce {
         std.sys.Stdio.eprintln("API listening on http://127.0.0.1:$port token=$token")
-        std.sys.Stdio.eprintln("api.json: $api_path")
+        std.sys.Stdio.eprintln("api.json: ${paths.api_path}")
+        std.sys.Stdio.eprintln("log: ${paths.log_path}")
     }
     let _ = std.sys.Net.set_nonblocking(listener, true) catch { _ => () }
     let running = true
@@ -565,7 +851,7 @@ pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.mode
         if halt { break }
         match try std.sys.Net.accept(listener) {
             .Ok(conn) => {
-                conn_handle(conn, token.clone(), cmds, snap)
+                conn_handle(conn, token.clone(), port.to_u64(), paths.clone(), cmds, snap)
                 std.sys.Net.close_quiet(move conn)
             },
             .Err(_) => {
@@ -574,8 +860,17 @@ pub fn serve(api_path: str, cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.mode
         }
     }
     std.sys.Net.close_quiet(move listener)
-    let _ = std.sys.Fs.remove(api_path) catch { _ => () }
+    let _ = std.sys.Fs.remove(paths.api_path) catch { _ => () }
+    std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> () {
+        s.api_online = false
+        s.api_port = 0u64
+    })
+    artery.log.write_event(paths.log_path, "info", "api", "shutdown", "{\"port\":${port}}")
     port
+}
+
+fn paired_flag(paired_path: str) -> bool needs { std.sys.Fs } {
+    artery.pairing.load(paired_path) is Option.Some(_)
 }
 
 // ───────────────────────────── CLI handoff client ─────────────────────────────
@@ -610,7 +905,12 @@ pub fn handoff_to_running(api_path: str, urls: Vec<str>, dir: str, conns: u64) -
                 if r.status == 201u16 || r.status == 200u16 {
                     std.sys.Stdio.eprintln("queued: $u -> job 0")
                 } else {
-                    std.sys.Stdio.eprintln("error: $u -> HTTP ${r.status}")
+                    let msg = extract_message(r.body)
+                    if msg.len() > 0 {
+                        std.sys.Stdio.eprintln("error: $u -> ${msg}")
+                    } else {
+                        std.sys.Stdio.eprintln("error: $u -> HTTP ${r.status}")
+                    }
                     failed = true
                 }
             },
