@@ -107,7 +107,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 80 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 85 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 29 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -269,6 +269,23 @@ alignment or overflow before claiming the UI is done.
   `Job.checksum_actual` → `DownloadView.checksum` → `/v1/jobs` `checksum`. `artery.sys.SysNative`
   is `shareable` so workers may call `free_space`/`hash_file`. `/v1/status` includes `free_space`.
   CLI: `--limit-kbps N`, `--sha256 <hex>`.
+- **Settings: categories, reveal, locale/accent** (`model.blood` + `engine.blood` + `api.blood`):
+  `Settings` gains defaulted `categories: Vec<CategoryRule>` (`{name, extensions, dir}`),
+  `open_folder_when_done: bool`, `locale: str = "en"`, `accent: u64 = 0` — old `state.json` decodes
+  with defaults and UI `Settings` literals that omit them get defaults, so `ui_screen`'s
+  `ApplySettings`/`ToggleTheme` literals copy the four fields from `s.snap.settings` to avoid
+  wiping persisted values. Pure helpers in `engine.blood`: `extension_of_name` (lowercase ext of a
+  URL path or file name, query/fragment stripped, 1..=16 ASCII alnum), `split_extensions`,
+  `sanitize_categories` (trims, drops rules with empty dir/extensions; applied in `UpdateSettings`
+  and `load_state`), `pick_category(settings, url, file_name) -> Option<CategoryRule>` (first
+  match in order, URL ext then file-name ext), `category_dir` (absolute rule dir as-is, relative
+  joined with `join_path(settings.dir, dir)`, `""` no match), `should_reveal(settings, status)`
+  (`open_folder_when_done && Completed`) and private `job_dir(settings, explicit, url, file_name)`
+  (explicit dir wins → category → `settings.dir`) used by `enqueue_job` and the legacy `.Add`
+  handler. Completion calls `artery.sys.reveal_file(path)` outside the core mutex (run_job and
+  run_hls_job) and logs `reveal requested`. `UpdateSettings` normalizes locale (empty → `"en"`),
+  clamps accent ≤ 1000 and sanitizes categories; `load_state` does the same for persisted state.
+  `StatusData.settings` → `GET /v1/status` includes the encoded `settings` object.
 - **Adaptive chunk engine** (`engine.blood`): resumable downloads plan chunks with `plan_chunks`
   (`chunk_size_for` = clamp(total/(conns*8), 256 KiB, 8 MiB), at least `conns` chunks);
   `plan_segments` uses it for the fresh multi-segment case and still reuses old `Seg`s on resume

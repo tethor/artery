@@ -1425,6 +1425,10 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 speed_limit_kbps: speed_from_index(s.set_speed)
                 clipboard_watch: s.set_clipboard
                 shutdown_when_done: s.set_shutdown
+                categories: s.snap.settings.categories.clone()
+                open_folder_when_done: s.snap.settings.open_folder_when_done
+                locale: s.snap.settings.locale.clone()
+                accent: s.snap.settings.accent
             }
             s.pending.push(artery.model.Command.UpdateSettings(settings))
             s.dark = s.set_dark
@@ -1445,6 +1449,10 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 speed_limit_kbps: s.snap.settings.speed_limit_kbps
                 clipboard_watch: s.snap.settings.clipboard_watch
                 shutdown_when_done: s.snap.settings.shutdown_when_done
+                categories: s.snap.settings.categories.clone()
+                open_folder_when_done: s.snap.settings.open_folder_when_done
+                locale: s.snap.settings.locale.clone()
+                accent: s.snap.settings.accent
             }
             s.pending.push(artery.model.Command.UpdateSettings(settings))
         }

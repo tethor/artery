@@ -43,6 +43,19 @@ retained UI toolkit (`pkg/ui`).
   error, timestamps, checksum, source and host. Read it with `GET /v1/history?limit=N` or
   `artery.exe --history [--limit N]` (UTC time, status, size, name, path/error); clear it with
   `POST /v1/history/clear` (the UI Clear-completed action does not touch history).
+- **Categories (auto folders by type)** — `Settings.categories` is a list of `{name, extensions,
+  dir}` rules. When a job is added **without an explicit destination** (`dir` empty — the UI "use
+  default folder" path, `POST /v1/add` without `dir`, or the CLI without `--dir`), the first rule
+  whose comma-separated `extensions` list matches the URL path extension or the explicit file name
+  extension (case-insensitive, e.g. `"zip,rar,7z,tar,gz"`) picks the job's folder: an absolute
+  `dir` is used as-is, a relative one is joined under `settings.dir`. An explicit `dir` always
+  wins; rules with an empty `dir` or no extensions are ignored. The rules live in `state.json`
+  (and are exposed by `GET /v1/status` under `settings`); the UI editor comes in a later wave.
+- **Post-download reveal** — `Settings.open_folder_when_done` (default `false`): when a job reaches
+  `Completed` (plain downloads and HLS), the engine reveals the finished file in the OS file
+  manager (`artery.sys.reveal_file`; Windows-focused, best-effort) and logs a `reveal requested`
+  event. `Settings.locale` (default `"en"`) and `Settings.accent` (default `0`) are persisted by the
+  engine for the UI i18n/accent waves.
 - **Expert controls in the UI** — Settings exposes max concurrent downloads (1/2/3/4/6/8), the
   global speed limit (Unlimited / 1 / 5 / 10 MB/s, with a hint that per-task limits are set per
   download), clipboard watch, shut down when done and one-click `artery://` protocol registration,
@@ -144,11 +157,42 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
    theme, notifications, **Watch clipboard for links** (copying a new link opens New download
    prefilled), **Shut down PC when queue finishes** (only when the queue drains with at least one
    completed job and no failed jobs) and **Register artery:// links** (adds the `artery://` protocol
-   handler for the current executable; Windows-focused). The **Browser & diagnostics** card shows
+   handler for the current executable; Windows-focused). `open_folder_when_done` reveals finished
+   files in the file manager, and `locale`/`accent` are persisted for the UI i18n/theme waves. The
+   **Browser & diagnostics** card shows
    whether the browser extension is paired, whether the local API is listening (and on which port)
    and the last API error.
 6. Close the window and reopen it: active downloads come back as **Paused** with their progress and
    resume where they stopped.
+
+### Categories (auto folders by type)
+
+Auto-folder rules live in `Settings.categories` in `state.json`
+(`%LOCALAPPDATA%\Artery\state.json`). Each rule has `name`, `extensions` (comma-separated,
+lowercase, without dots) and `dir` (a folder name relative to `settings.dir`, or an absolute path):
+
+```json
+{
+  "settings": {
+    "dir": "D:\\Downloads",
+    "categories": [
+      {"name": "Archives", "extensions": "zip,rar,7z,tar,gz", "dir": "Archives"},
+      {"name": "Videos", "extensions": "mp4,mkv,avi,mov", "dir": "Media\\Videos"},
+      {"name": "ISOs", "extensions": "iso,img", "dir": "E:\\ISOs"}
+    ]
+  },
+  "jobs": [],
+  "next_id": 1
+}
+```
+
+With these rules, adding `https://example.com/a.ZIP` without a destination saves it to
+`D:\Downloads\Archives\a.zip`, `clip.mkv` to `D:\Downloads\Media\Videos\clip.mkv`, `disk.iso`
+to `E:\ISOs\disk.iso`, and an unmatched `notes.txt` to `D:\Downloads`. Explicit destinations
+(New download "Folder", `POST /v1/add` with `dir`, `artery.exe --dir`) always win. Rules are
+matched in order against the URL path extension first, then the explicit file name; the first
+matching rule applies. `GET /v1/status` returns the current `settings` (including `categories`,
+`open_folder_when_done`, `locale` and `accent`) so tools can inspect them.
 
 Shortcuts: **Ctrl+N** new download · **Ctrl+F** search · **Space** pause/resume selected ·
 **Delete** remove selected (asks before deleting partial files) · **Esc** close dialog / clear

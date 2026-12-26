@@ -19,6 +19,15 @@ namespace artery.model
     Hls { playlist_url: str },
 }
 
+/// Auto-folder rule: URLs or file names ending in one of `extensions` (comma-separated lowercase
+/// list without dots, e.g. `"zip,rar,7z"`) are saved in `dir` (relative to `settings.dir`, or an
+/// absolute path).
+@derive(std.Json, Eq, Show) pub struct CategoryRule {
+    pub name: str = "",
+    pub extensions: str = "",
+    pub dir: str = "",
+}
+
 @derive(std.Json) pub struct Settings {
     pub max_active: u64 = 3
     pub connections: u64 = 8
@@ -33,6 +42,14 @@ namespace artery.model
     pub clipboard_watch: bool = false
     /// Quit once the queue drains (UI hook; not wired yet).
     pub shutdown_when_done: bool = false
+    /// Auto-folder rules applied when a job is added without an explicit `dir` (first match wins).
+    pub categories: Vec<CategoryRule> = []
+    /// Reveal the finished file in the OS file manager when a job completes.
+    pub open_folder_when_done: bool = false
+    /// UI locale code (persisted by the engine; consumed by the UI i18n layer).
+    pub locale: str = "en"
+    /// UI accent scheme index (persisted by the engine; consumed by the UI theme layer).
+    pub accent: u64 = 0
 }
 
 pub struct SegmentView {

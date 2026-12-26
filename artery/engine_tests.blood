@@ -849,7 +849,9 @@ test "api status_json includes paths, paired, counts, jobs and log tail" {
     let paths = artery.api.ApiPaths { api_path: "/s/api.json", paired_path: "/s/paired.json", log_path: "/s/artery.log", state_path: "/s/state.json" }
     let dls: Vec<artery.model.DownloadView> = []
     dls.push(artery.model.DownloadView { id: 7u64, url: "https://example.com/a.bin?token=secret", file_name: "a.bin", host: "example.com", path: "/dl/a.bin", total: 100u64, downloaded: 50u64, speed_bps: 10u64, eta_s: 5u64, status: .Downloading, error: "", connections: 4u64, segments: [], added_ms: 1u64, completed_ms: 0u64, resumable: true, source_kind: "Rakuten", header_names: ["Cookie", "Referer"] })
-    let data = artery.api.StatusData { active: 1u64, queued: 2u64, completed: 3u64, failed: 4u64, downloads: dls, last_error: "HTTP 401 UNAUTHORIZED" }
+    let rules: Vec<artery.model.CategoryRule> = []
+    rules.push(artery.model.CategoryRule { name: "Archives", extensions: "zip,rar", dir: "Archives" })
+    let data = artery.api.StatusData { active: 1u64, queued: 2u64, completed: 3u64, failed: 4u64, downloads: dls, last_error: "HTTP 401 UNAUTHORIZED", settings: artery.model.Settings { dir: "/dl", categories: rules, open_folder_when_done: true, locale: "es", accent: 2u64 } }
     let paired = artery.pairing.Pairing { extension_id: "chrome-extension://abc", name: "Artery Download Helper", version: "0.3.0", secret: "do-not-leak", paired_at_ms: 99u64 }
     let lines: Vec<str> = ["{\"ts\":1}", "{\"ts\":2}"]
     let body = artery.api.status_json(17890u64, paths, data, Option.Some(paired), lines, 123456789u64)
@@ -866,6 +868,11 @@ test "api status_json includes paths, paired, counts, jobs and log tail" {
     assert !std.text.contains(body, "token=secret")
     assert !std.text.contains(body, "do-not-leak")
     assert std.text.contains(body, "\"log_tail\":[\"{\\\"ts\\\":1}\",\"{\\\"ts\\\":2}\"]")
+    assert std.text.contains(body, "\"settings\":{")
+    assert std.text.contains(body, "\"open_folder_when_done\":true")
+    assert std.text.contains(body, "\"locale\":\"es\"")
+    assert std.text.contains(body, "\"accent\":2")
+    assert std.text.contains(body, "\"categories\":[{\"name\":\"Archives\",\"extensions\":\"zip,rar\",\"dir\":\"Archives\"}]")
     let body2 = artery.api.status_json(17890u64, paths, data, Option.None, [], 0u64)
     assert std.text.contains(body2, "\"paired\":null")
 }
@@ -1745,4 +1752,106 @@ test "coalesce_segs merges adjacent fully-done chunks only" {
     let merged = artery.engine.coalesce_segs(all)
     assert merged.len() == 1u64
     assert merged[0u64].start == 0u64 && merged[0u64].end == 29u64 && merged[0u64].done == 30u64
+}
+
+test "settings defaults and old state.json compatibility" {
+    let d = artery.model.Settings {}
+    assert d.categories.len() == 0u64
+    assert !d.open_folder_when_done
+    assert d.locale == "en"
+    assert d.accent == 0u64
+    // An old state.json settings object (without the new fields) still decodes with defaults.
+    let old = "{\"max_active\":3,\"connections\":8,\"dir\":\"/dl\",\"dark\":true,\"notify\":true,\"max_concurrent\":3,\"speed_limit_kbps\":0,\"clipboard_watch\":false,\"shutdown_when_done\":false}"
+    let dec = std.json.decode<artery.model.Settings>(old) catch { _ => artery.model.Settings {} }
+    assert dec.dir == "/dl"
+    assert dec.connections == 8u64
+    assert dec.categories.len() == 0u64
+    assert !dec.open_folder_when_done
+    assert dec.locale == "en"
+    assert dec.accent == 0u64
+    // New fields round-trip through JSON.
+    let rules: Vec<artery.model.CategoryRule> = []
+    rules.push(artery.model.CategoryRule { name: "Videos", extensions: "mp4,mkv", dir: "Videos" })
+    let full = artery.model.Settings { dir: "/dl", categories: rules, open_folder_when_done: true, locale: "es", accent: 3u64 }
+    let enc = std.json.encode<artery.model.Settings>(full.clone())
+    let dec2 = std.json.decode<artery.model.Settings>(enc) catch { _ => artery.model.Settings {} }
+    assert dec2.categories.len() == 1u64
+    assert dec2.categories[0u64].name == "Videos"
+    assert dec2.categories[0u64].extensions == "mp4,mkv"
+    assert dec2.open_folder_when_done
+    assert dec2.locale == "es"
+    assert dec2.accent == 3u64
+}
+
+test "extension_of_name and split_extensions" {
+    assert artery.engine.extension_of_name("https://example.com/a.ZIP?token=1") == "zip"
+    assert artery.engine.extension_of_name("https://example.com/dir.v2/file.tar.gz#frag") == "gz"
+    assert artery.engine.extension_of_name("C:\\dl\\movie.MKV") == "mkv"
+    assert artery.engine.extension_of_name("report.pdf") == "pdf"
+    assert artery.engine.extension_of_name("README") == ""
+    assert artery.engine.extension_of_name("archive.") == ""
+    assert artery.engine.extension_of_name("") == ""
+    assert artery.engine.extension_of_name("file.we!rd") == ""
+    assert artery.engine.extension_of_name("file.abcdefghijklmnopq") == ""
+    let exts = artery.engine.split_extensions(" ZIP, rar ,.7z , ,tar")
+    assert exts.len() == 4u64
+    assert exts[0u64] == "zip"
+    assert exts[1u64] == "rar"
+    assert exts[2u64] == "7z"
+    assert exts[3u64] == "tar"
+    assert artery.engine.split_extensions("").len() == 0u64
+}
+
+test "categories: pick_category and category_dir" {
+    let rules: Vec<artery.model.CategoryRule> = []
+    rules.push(artery.model.CategoryRule { name: "Archives", extensions: "zip,rar,7z,tar,gz", dir: "Archives" })
+    rules.push(artery.model.CategoryRule { name: "Videos", extensions: "mp4,mkv", dir: "Media/Videos" })
+    rules.push(artery.model.CategoryRule { name: "Abs", extensions: "iso", dir: "D:\\ISOs" })
+    rules.push(artery.model.CategoryRule { name: "Dup", extensions: "zip", dir: "Second" })
+    rules.push(artery.model.CategoryRule { name: "Broken", extensions: "bin", dir: "" })
+    let st = artery.model.Settings { dir: "/downloads", categories: rules.clone() }
+    // URL extension match (case-insensitive, query ignored).
+    assert artery.engine.category_dir(st.clone(), "https://example.com/a.ZIP?x=1", "") == artery.engine.join_path("/downloads", "Archives")
+    // First matching rule wins (Dup also lists zip).
+    match artery.engine.pick_category(st.clone(), "https://example.com/a.zip", "") {
+        .Some(r) => assert r.name == "Archives",
+        .None => assert false,
+    }
+    // Multi-ext rule, relative nested dir.
+    assert artery.engine.category_dir(st.clone(), "https://example.com/clip.mkv", "") == artery.engine.join_path("/downloads", "Media/Videos")
+    // Explicit file_name extension matches even when the URL has none.
+    assert artery.engine.category_dir(st.clone(), "https://example.com/download?id=5", "photo.tar") == artery.engine.join_path("/downloads", "Archives")
+    // Absolute rule dir is used as-is.
+    assert artery.engine.category_dir(st.clone(), "https://example.com/disk.iso", "") == "D:\\ISOs"
+    // No extension / no match / rule with empty dir -> "".
+    assert artery.engine.category_dir(st.clone(), "https://example.com/README", "") == ""
+    assert artery.engine.category_dir(st.clone(), "https://example.com/a.bin", "") == ""
+    assert artery.engine.pick_category(st.clone(), "https://example.com/a.bin", "") is .None
+    // A rule with an empty dir is ignored.
+    assert artery.engine.category_dir(st.clone(), "https://example.com/a.bin", "") == ""
+    // No rules at all.
+    let empty = artery.model.Settings { dir: "/downloads" }
+    assert artery.engine.category_dir(empty, "https://example.com/a.zip", "") == ""
+}
+
+test "sanitize_categories trims and drops invalid rules" {
+    let rules: Vec<artery.model.CategoryRule> = []
+    rules.push(artery.model.CategoryRule { name: "  Docs ", extensions: " PDF , .docx ", dir: "  Docs " })
+    rules.push(artery.model.CategoryRule { name: "NoDir", extensions: "zip", dir: "   " })
+    rules.push(artery.model.CategoryRule { name: "NoExt", extensions: " , ", dir: "Other" })
+    let clean = artery.engine.sanitize_categories(rules)
+    assert clean.len() == 1u64
+    assert clean[0u64].name == "Docs"
+    assert clean[0u64].extensions == "pdf,docx"
+    assert clean[0u64].dir == "Docs"
+}
+
+test "should_reveal only for Completed when open_folder_when_done is set" {
+    let on = artery.model.Settings { open_folder_when_done: true }
+    let off = artery.model.Settings { open_folder_when_done: false }
+    assert artery.engine.should_reveal(on.clone(), .Completed)
+    assert !artery.engine.should_reveal(on.clone(), .Failed)
+    assert !artery.engine.should_reveal(on.clone(), .Cancelled)
+    assert !artery.engine.should_reveal(on.clone(), .Downloading)
+    assert !artery.engine.should_reveal(off.clone(), .Completed)
 }
