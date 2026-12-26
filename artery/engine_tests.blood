@@ -114,8 +114,34 @@ test "plan_segments resumes from previous progress and caps overlong done values
     assert reset[0u64].done == 0u64
 }
 
+test "is_html_content_type matches HTML media types case-insensitively" {
+    assert artery.engine.is_html_content_type("text/html; charset=utf-8")
+    assert artery.engine.is_html_content_type("TEXT/HTML")
+    assert artery.engine.is_html_content_type("  application/xhtml+xml; charset=utf-8")
+    assert artery.engine.is_html_content_type("text/html")
+    assert !artery.engine.is_html_content_type("image/jpeg")
+    assert !artery.engine.is_html_content_type("application/json; charset=utf-8")
+    assert !artery.engine.is_html_content_type("text/plain; charset=utf-8")
+    assert !artery.engine.is_html_content_type("")
+}
+
+test "is_html_landing rejects landing pages but allows real files" {
+    let rakuten = "https://www.rakuten-drive.com/transfer/download/6W58LJM528XN"
+    assert artery.engine.is_html_landing("text/html; charset=utf-8", "", rakuten)
+    assert artery.engine.is_html_landing("TEXT/HTML", "", "https://example.com/share/abc123")
+    assert !artery.engine.is_html_landing("text/html; charset=utf-8", "attachment; filename=\"page.html\"", rakuten)
+    assert !artery.engine.is_html_landing("text/html", "ATTACHMENT; filename=report.html", "https://example.com/share/abc123")
+    assert !artery.engine.is_html_landing("text/html; charset=utf-8", "", "https://example.com/files/index.html")
+    assert !artery.engine.is_html_landing("text/html; charset=utf-8", "", "https://example.com/files/page.HTM?download=1#top")
+    assert !artery.engine.is_html_landing("image/jpeg", "", rakuten)
+    assert !artery.engine.is_html_landing("application/json", "", rakuten)
+    assert !artery.engine.is_html_landing("", "", rakuten)
+}
+
 test "engine public entry points are reachable" {
     // Compile-time wiring check for the symbols the app depends on.
     let _f: fn(str) -> str = artery.engine.host_of
     let _g: fn(str, str) -> str = artery.engine.join_path
+    let _h: fn(str) -> bool = artery.engine.is_html_content_type
+    let _i: fn(str, str, str) -> bool = artery.engine.is_html_landing
 }

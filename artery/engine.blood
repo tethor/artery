@@ -117,6 +117,51 @@ fn header_text_s(h: http.HttpStream, name: str) -> str {
     }
 }
 
+fn ascii_lower(s: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    for i in 0..s.len() {
+        let b = bytes[i]
+        let c = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, c)
+    }
+    out
+}
+
+/// True when `ct` is an HTML media type (`text/html` or `application/xhtml+xml`), ignoring
+/// leading/trailing whitespace, parameters and ASCII case.
+pub fn is_html_content_type(ct: str) -> bool {
+    let t = std.text.trim(ct)
+    let semi = std.text.find(t, ";") catch { _ => t.len() }
+    let mt = ascii_lower(t[0..semi])
+    mt.starts_with("text/html") || mt.starts_with("application/xhtml+xml")
+}
+
+fn url_path_lower(url: str) -> str {
+    let frag = std.text.find(url, "#") catch { _ => url.len() }
+    let no_frag = url[0..frag]
+    let qm = std.text.find(no_frag, "?") catch { _ => no_frag.len() }
+    let no_query = no_frag[0..qm]
+    let scheme = std.text.find(no_query, "://") catch { _ => no_query.len() }
+    let path_start = if scheme < no_query.len() { scheme + 3 } else { 0 }
+    let rest = no_query[path_start..no_query.len()]
+    let slash = std.text.find(rest, "/") catch { _ => return "" }
+    ascii_lower(rest[slash..rest.len()])
+}
+
+/// True when a response is an HTML page that is probably a web landing page rather than a
+/// downloadable file: HTML content type, no `Content-Disposition: attachment`, and a URL path
+/// that does not explicitly name an `.html`/`.htm` file.
+pub fn is_html_landing(content_type: str, content_disposition: str, url: str) -> bool {
+    if !is_html_content_type(content_type) { return false }
+    let cd = ascii_lower(content_disposition)
+    let att = std.text.find(cd, "attachment") catch { _ => cd.len() }
+    if att < cd.len() { return false }
+    let path = url_path_lower(url)
+    if path.ends_with(".html") || path.ends_with(".htm") { return false }
+    true
+}
+
 pub fn file_name_from_disposition(cd: str) -> str {
     if cd.len() == 0 { return "" }
     let lower = std.text.replace(cd, "FILENAME=", "filename=")
@@ -229,8 +274,13 @@ pub fn probe(url: str) -> Probe needs { http.Tls, std.sys.Net, std.sys.Poll, std
             depth += 1
             continue
         }
-        let etag = header_text_s(s, "etag")
+        let ct = header_text_s(s, "content-type")
         let cd = header_text_s(s, "content-disposition")
+        if is_html_landing(ct, cd, cur) {
+            http.HttpStream.close(move s)
+            fail DlError { message: "This link is a web page, not a direct file. Open it in a browser to get the file.", retryable: false }
+        }
+        let etag = header_text_s(s, "etag")
         let name_cd = file_name_from_disposition(cd)
         let name = if name_cd.len() > 0 { name_cd } else { file_name_from_url(cur) }
         if st == 206 {
@@ -441,6 +491,15 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
             }
             if use_range && st == 200 { return SegResult { ok: false, cancelled: false, message: "server ignored range request (HTTP 200)" } }
             return SegResult { ok: false, cancelled: false, message: "HTTP $st" }
+        }
+        if !use_range && st == 200 {
+            let ct = header_text_s(s, "content-type")
+            let cd = header_text_s(s, "content-disposition")
+            if is_html_landing(ct, cd, url) {
+                http.HttpStream.close(move s)
+                if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+                return SegResult { ok: false, cancelled: false, message: "This link is a web page, not a direct file. Open it in a browser to get the file." }
+            }
         }
         let io_err = false
         let io_msg = ""
