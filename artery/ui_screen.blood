@@ -12,6 +12,10 @@ pub enum DialogKind { None, NewDownload, Settings, ConfirmRemove }
 @derive(Eq, Show, Copy)
 pub enum BrowseTarget { NewDir, SetDir }
 
+/// Result of the last `artery://` protocol registration attempt shown in Settings.
+@derive(Eq, Show, Copy)
+pub enum ProtocolState { Idle, Registered, Failed }
+
 pub struct Toast {
     pub id: u64
     pub title: str
@@ -38,14 +42,23 @@ pub enum Msg {
     NewName(ui.FieldChange)
     NewDir(ui.FieldChange)
     BrowseNewDir
+    PasteUrl
+    NewRef(ui.FieldChange)
+    NewUa(ui.FieldChange)
+    NewCookie(ui.FieldChange)
+    ToggleAdvanced
     NewConns(u64)
     SubmitNew
     SetMax(u64)
+    SetSpeed(u64)
     SetConns(u64)
     SetDir(ui.FieldChange)
     BrowseSetDir
     SetTheme(bool)
     SetNotify(bool)
+    SetClipboard(bool)
+    SetShutdown(bool)
+    RegisterProtocol
     ApplySettings
     ToggleTheme(bool)
     Pause(u64)
@@ -54,10 +67,14 @@ pub enum Msg {
     Remove(u64)
     ConfirmRemove
     Retry(u64)
+    RetryFailed
+    ClearCompleted
     Reveal(u64)
     RevealFolder
+    OpenFile(u64)
     DismissToast(u64)
     Tick
+    ClipboardPoll
     Escape
     ToggleSelected
     RemoveSelected
@@ -69,6 +86,10 @@ pub struct UiState {
     pub snap: artery.model.Snapshot
     pub pending: Vec<artery.model.Command>
     pub reveal_request: Option<str>
+    pub open_request: Option<str>
+    pub paste_request: bool
+    pub protocol_request: bool
+    pub protocol_state: ProtocolState
     pub dark: bool
     pub filter: ViewFilter
     pub search: ui.TextField
@@ -78,17 +99,30 @@ pub struct UiState {
     pub new_url: ui.TextField
     pub new_name: ui.TextField
     pub new_dir: ui.TextField
+    pub new_advanced: bool
+    pub new_ref: ui.TextField
+    pub new_ua: ui.TextField
+    pub new_cookie: ui.TextField
     pub browse_request: Option<BrowseTarget>
     pub new_conns: u64
     pub set_max: u64
+    pub set_speed: u64
     pub set_conns: u64
     pub set_dir: ui.TextField
     pub set_dark: bool
     pub set_notify: bool
+    pub set_clipboard: bool
+    pub set_shutdown: bool
     pub toasts: Vec<Toast>
     pub next_toast: u64
     pub now_ms: u64
     pub tick_pending: bool
+    pub last_clipboard_url: str
+    pub clipboard_pending: bool
+    pub clipboard_tick_pending: bool
+    pub prev_pending: u64
+    pub shutdown_requested: bool
+    pub shutdown_request: bool
     pub hist: Vec<u64>
     pub hist_id: u64
     pub prev: Vec<PrevStatus>
@@ -96,8 +130,10 @@ pub struct UiState {
 
 pub const APP_VERSION: str = "0.1.0"
 pub const TOAST_TTL_MS: u64 = 6000u64
-const MAX_ACTIVE_OPTS: [u64; 4] = [1u64, 2u64, 3u64, 5u64]
+pub const CONCURRENT_OPTS: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 6u64, 8u64]
+const SPEED_OPTS: [u64; 4] = [0u64, 1024u64, 5120u64, 10240u64]
 const CONN_OPTS: [u64; 4] = [1u64, 4u64, 8u64, 16u64]
+const CLIPBOARD_POLL_MS: u64 = 800u64
 
 fn conn_index(c: u64) -> u64 {
     if c <= 1u64 { return 0u64 }
@@ -110,15 +146,41 @@ fn conn_from_index(i: u64) -> u64 {
     if i < 4u64 { CONN_OPTS[i] } else { 8u64 }
 }
 
-fn max_index(m: u64) -> u64 {
+fn concurrent_index(m: u64) -> u64 {
     if m <= 1u64 { return 0u64 }
     if m <= 2u64 { return 1u64 }
     if m <= 3u64 { return 2u64 }
+    if m <= 4u64 { return 3u64 }
+    if m <= 6u64 { return 4u64 }
+    5u64
+}
+
+fn concurrent_from_index(i: u64) -> u64 {
+    if i < 6u64 { CONCURRENT_OPTS[i] } else { 3u64 }
+}
+
+/// Effective concurrency limit: `max_concurrent` when set, else legacy `max_active`.
+pub fn eff_max_concurrent(settings: artery.model.Settings) -> u64 {
+    if settings.max_concurrent >= 1u64 { return settings.max_concurrent }
+    if settings.max_active >= 1u64 { return settings.max_active }
     3u64
 }
 
-fn max_from_index(i: u64) -> u64 {
-    if i < 4u64 { MAX_ACTIVE_OPTS[i] } else { 3u64 }
+fn speed_index(kbps: u64) -> u64 {
+    let best: u64 = 0u64
+    let best_d: u64 = if kbps > SPEED_OPTS[0] { kbps - SPEED_OPTS[0] } else { SPEED_OPTS[0] - kbps }
+    for i in 1..4u64 {
+        let d = if kbps > SPEED_OPTS[i] { kbps - SPEED_OPTS[i] } else { SPEED_OPTS[i] - kbps }
+        if d < best_d {
+            best = i
+            best_d = d
+        }
+    }
+    best
+}
+
+fn speed_from_index(i: u64) -> u64 {
+    if i < 4u64 { SPEED_OPTS[i] } else { 0u64 }
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +249,27 @@ fn dlg_new_root() -> ui.Id {
 }
 
 pub fn id_new_url() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_url").child("url")
+    dlg_new_root().child("center").child("panel").child("f_url").child("url_row").child("url_in").child("url")
+}
+
+pub fn id_new_paste() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("f_url").child("url_row").child("paste")
+}
+
+pub fn id_new_advanced() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("f_adv").child("adv_toggle")
+}
+
+pub fn id_new_ref() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("f_adv").child("f_ref").child("ref")
+}
+
+pub fn id_new_ua() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("f_adv").child("f_ua").child("ua")
+}
+
+pub fn id_new_cookie() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("f_adv").child("f_cookie").child("cookie")
 }
 
 pub fn id_new_name() -> ui.Id {
@@ -226,6 +308,22 @@ pub fn id_set_conns(label: str) -> ui.Id {
     dlg_set_root().child("center").child("panel").child("row_conn").child("connseg").child("items").child(label)
 }
 
+pub fn id_set_speed(label: str) -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("row_speed").child("speedseg").child("items").child(label)
+}
+
+pub fn id_set_clipboard() -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("row_clipboard").child("clipboard")
+}
+
+pub fn id_set_shutdown() -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("row_shutdown").child("shutdown")
+}
+
+pub fn id_set_protocol() -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("row_proto").child("pr").child("register")
+}
+
 pub fn id_set_dir() -> ui.Id {
     dlg_set_root().child("center").child("panel").child("f_dir").child("dir_row").child("dir_in").child("dir")
 }
@@ -260,6 +358,14 @@ pub fn id_confirm_cancel() -> ui.Id {
 
 pub fn id_confirm_remove() -> ui.Id {
     dlg_confirm_root().child("center").child("panel").child("foot").child("remove")
+}
+
+pub fn id_clear_completed() -> ui.Id {
+    ui.key("app").child("shell").child("body").child("main").child("content").child("list_card").child("list_head").child("clear_completed")
+}
+
+pub fn id_retry_failed() -> ui.Id {
+    ui.key("app").child("shell").child("body").child("main").child("content").child("list_card").child("list_head").child("retry_failed")
 }
 
 // ---------------------------------------------------------------------------
@@ -410,15 +516,43 @@ fn sel_still_visible(mut s: UiState) {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
+/// Jobs that still have work or could resume: Queued, Connecting, Downloading or Paused.
+pub fn pending_count(snap: artery.model.Snapshot) -> u64 {
+    let n: u64 = 0
+    for i in 0..snap.downloads.len() {
+        let st = snap.downloads[i].status
+        if st is .Queued || st is .Connecting || st is .Downloading || st is .Paused { n += 1u64 }
+    }
+    n
+}
+
+/// True once a queue that had pending jobs drains to nothing, with at least one Completed job
+/// and no Failed jobs remaining, when the user opted into `shutdown_when_done`. Cancelled jobs
+/// are terminal and do not block shutdown; Paused jobs count as pending.
+pub fn should_shutdown(settings: artery.model.Settings, prev_pending: u64, next_pending: u64, completed: u64, failed: u64, already_requested: bool) -> bool {
+    if already_requested || !settings.shutdown_when_done { return false }
+    if prev_pending == 0u64 || next_pending > 0u64 { return false }
+    completed > 0u64 && failed == 0u64
+}
+
 pub fn initial(move snap: artery.model.Snapshot) -> UiState {
     let dark = snap.settings.dark
     let notify = snap.settings.notify
+    let max_c = eff_max_concurrent(snap.settings)
+    let speed = speed_index(snap.settings.speed_limit_kbps)
+    let clip = snap.settings.clipboard_watch
+    let shut = snap.settings.shutdown_when_done
+    let prev_pending = pending_count(snap)
     let sel: Option<u64> = if snap.downloads.len() > 0u64 { .Some(snap.downloads[0u64].id) } else { .None }
     let hist_id: u64 = if sel is .Some(id) { id } else { 0u64 }
     UiState {
         snap: move snap
         pending: []
         reveal_request: .None
+        open_request: .None
+        paste_request: false
+        protocol_request: false
+        protocol_state: .Idle
         dark
         filter: .All
         search: ui.TextField {}
@@ -428,17 +562,30 @@ pub fn initial(move snap: artery.model.Snapshot) -> UiState {
         new_url: ui.TextField {}
         new_name: ui.TextField {}
         new_dir: ui.TextField {}
+        new_advanced: false
+        new_ref: ui.TextField {}
+        new_ua: ui.TextField {}
+        new_cookie: ui.TextField {}
         browse_request: .None
         new_conns: 2u64
-        set_max: 2u64
+        set_max: concurrent_index(max_c)
+        set_speed: speed
         set_conns: 2u64
         set_dir: ui.TextField {}
         set_dark: dark
         set_notify: notify
+        set_clipboard: clip
+        set_shutdown: shut
         toasts: []
         next_toast: 0u64
         now_ms: 0u64
         tick_pending: false
+        last_clipboard_url: ""
+        clipboard_pending: false
+        clipboard_tick_pending: false
+        prev_pending
+        shutdown_requested: false
+        shutdown_request: false
         hist: []
         hist_id
         prev: []
@@ -482,6 +629,12 @@ pub fn on_snapshot(mut s: UiState) {
     }
     s.prev = move next_prev
     prune_toasts(mut s)
+    let next_pending = pending_count(s.snap)
+    if should_shutdown(s.snap.settings, s.prev_pending, next_pending, s.snap.completed_count, s.snap.failed_count, s.shutdown_requested) {
+        s.shutdown_requested = true
+        s.shutdown_request = true
+    }
+    s.prev_pending = next_pending
     // Selected download speed history (60-sample ring).
     if s.sel is .Some(id) {
         if s.hist_id != id {
@@ -522,6 +675,43 @@ pub fn take_commands(mut s: UiState) -> Vec<artery.model.Command> {
     out
 }
 
+/// Extracts a URL from clipboard text unless it is empty or equals the last seen URL.
+pub fn clipboard_pick(prev_url: str, text: str) -> str {
+    let u = artery.sys.first_url(text)
+    if u.len == 0u64 || u == prev_url { return "" }
+    u
+}
+
+fn url_known(s: UiState, url: str) -> bool {
+    for i in 0..s.snap.downloads.len() {
+        if s.snap.downloads[i].url == url { return true }
+    }
+    false
+}
+
+/// Applies clipboard text: a new, unknown http(s) URL opens the New Download dialog prefilled
+/// (when no other dialog is open) and shows an in-app toast. Returns true when UI state changed.
+pub fn on_clipboard(mut s: UiState, text: str) -> bool {
+    let url = clipboard_pick(s.last_clipboard_url, text)
+    if url.len == 0u64 { return false }
+    s.last_clipboard_url = url.clone()
+    if url_known(s, url) { return false }
+    if s.dialog != .None && s.dialog != .NewDownload { return false }
+    s.dialog = .NewDownload
+    s.new_url.set(url.clone())
+    s.new_name.set("")
+    s.new_dir.set(s.snap.settings.dir.clone())
+    s.new_conns = conn_index(s.snap.settings.connections)
+    s.new_advanced = false
+    s.new_ref.set("")
+    s.new_ua.set("")
+    s.new_cookie.set("")
+    if s.snap.settings.notify {
+        add_toast(mut s, "Link copied from clipboard", url, .Info)
+    }
+    true
+}
+
 /// Completes an in-flight folder picker request: fills the target dialog field with `picked`
 /// (when a non-empty path was chosen) and clears the request. Called by `artery.ui` after the
 /// native folder chooser returns.
@@ -536,6 +726,49 @@ pub fn apply_browse(mut s: UiState, picked: Option<str>) {
         }
     }
     s.browse_request = .None
+}
+
+/// Fills the New Download URL field with a URL read from the clipboard ("Paste" button).
+pub fn apply_pasted_url(mut s: UiState, url: str) {
+    if url.len > 0u64 { s.new_url.set(url) }
+}
+
+/// Records the outcome of `artery.sys.register_protocol` for the Settings dialog.
+pub fn apply_protocol(mut s: UiState, ok: bool) {
+    s.protocol_request = false
+    s.protocol_state = if ok { .Registered } else { .Failed }
+}
+
+fn headers_of(s: UiState) -> Vec<artery.model.Header> {
+    let hs: Vec<artery.model.Header> = []
+    let r = trim(s.new_ref.value)
+    if r.len > 0u64 { hs.push(artery.model.Header { name: "Referer".clone(), value: r }) }
+    let ua = trim(s.new_ua.value)
+    if ua.len > 0u64 { hs.push(artery.model.Header { name: "User-Agent".clone(), value: ua }) }
+    let ck = trim(s.new_cookie.value)
+    if ck.len > 0u64 { hs.push(artery.model.Header { name: "Cookie".clone(), value: ck }) }
+    hs
+}
+
+/// Pure submit helper: builds `Command.AddRequest` when any advanced header is set, otherwise
+/// `Command.Add`; returns `.None` for an invalid URL.
+pub fn build_add(s: UiState) -> Option<artery.model.Command> {
+    if !url_valid(s.new_url.value) { return .None }
+    let url = trim(s.new_url.value)
+    let name = trim(s.new_name.value)
+    let dir = trim(s.new_dir.value)
+    let final_dir = if dir.len > 0u64 { dir } else { s.snap.settings.dir.clone() }
+    let conns = conn_from_index(s.new_conns)
+    let hs = headers_of(s)
+    if hs.len() > 0u64 {
+        return .Some(artery.model.Command.AddRequest { url, dir: final_dir, connections: conns, file_name: name, headers: hs })
+    }
+    .Some(artery.model.Command.Add { url, dir: final_dir, connections: conns, file_name: name })
+}
+
+fn schedule_clipboard_tick(mut s: UiState, mut cmds: ui.Cmds<Msg>) {
+    s.clipboard_tick_pending = true
+    cmds.after(std.time.millis(CLIPBOARD_POLL_MS.to_i64()), Msg.ClipboardPoll)
 }
 
 fn needs_remove_confirm(d: artery.model.DownloadView) -> bool {
@@ -601,16 +834,25 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.new_url.set("")
             s.new_name.set("")
             s.new_dir.set(s.snap.settings.dir.clone())
+            s.new_advanced = false
+            s.new_ref.set("")
+            s.new_ua.set("")
+            s.new_cookie.set("")
             s.new_conns = conn_index(s.snap.settings.connections)
             cmds.focus(id_new_url())
         }
         .OpenSettings => {
             s.dialog = .Settings
-            s.set_max = max_index(s.snap.settings.max_active)
+            s.set_max = concurrent_index(eff_max_concurrent(s.snap.settings))
+            s.set_speed = speed_index(s.snap.settings.speed_limit_kbps)
             s.set_conns = conn_index(s.snap.settings.connections)
             s.set_dir.set(s.snap.settings.dir.clone())
             s.set_dark = s.dark
             s.set_notify = s.snap.settings.notify
+            s.set_clipboard = s.snap.settings.clipboard_watch
+            s.set_shutdown = s.snap.settings.shutdown_when_done
+            s.protocol_state = .Idle
+            s.protocol_request = false
         }
         .CloseDialog => {
             s.dialog = .None
@@ -627,27 +869,34 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let _ = s.new_dir.apply_change(change)
         }
         .BrowseNewDir => s.browse_request = .Some(.NewDir)
+        .PasteUrl => s.paste_request = true
+        .NewRef(change) => {
+            let _ = s.new_ref.apply_change(change)
+        }
+        .NewUa(change) => {
+            let _ = s.new_ua.apply_change(change)
+        }
+        .NewCookie(change) => {
+            let _ = s.new_cookie.apply_change(change)
+        }
+        .ToggleAdvanced => s.new_advanced = !s.new_advanced
         .NewConns(i) => s.new_conns = i
         .SubmitNew => {
-            if url_valid(s.new_url.value) {
-                let url = trim(s.new_url.value)
-                let name = trim(s.new_name.value)
-                let dir = trim(s.new_dir.value)
-                let final_dir = if dir.len > 0u64 { dir } else { s.snap.settings.dir.clone() }
-                let detail = if name.len > 0u64 { name.clone() } else { url.clone() }
-                s.pending.push(artery.model.Command.Add {
-                    url: url
-                    dir: final_dir
-                    connections: conn_from_index(s.new_conns)
-                    file_name: name
-                })
+            let detail_src = if trim(s.new_name.value).len > 0u64 { trim(s.new_name.value) } else { trim(s.new_url.value) }
+            if build_add(s) is .Some(cmd) {
+                s.pending.push(cmd)
                 s.dialog = .None
                 s.browse_request = .None
-                add_toast(mut s, "Added to queue", detail, .Ok)
+                s.new_advanced = false
+                s.new_ref.set("")
+                s.new_ua.set("")
+                s.new_cookie.set("")
+                add_toast(mut s, "Added to queue", detail_src, .Ok)
                 schedule_tick(mut s, mut cmds)
             }
         }
         .SetMax(i) => s.set_max = i
+        .SetSpeed(i) => s.set_speed = i
         .SetConns(i) => s.set_conns = i
         .SetDir(change) => {
             let _ = s.set_dir.apply_change(change)
@@ -655,10 +904,13 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .BrowseSetDir => s.browse_request = .Some(.SetDir)
         .SetTheme(light) => s.set_dark = !light
         .SetNotify(on) => s.set_notify = on
+        .SetClipboard(on) => s.set_clipboard = on
+        .SetShutdown(on) => s.set_shutdown = on
+        .RegisterProtocol => s.protocol_request = true
         .ApplySettings => {
             let dir = trim(s.set_dir.value)
             let final_dir = if dir.len > 0u64 { dir } else { s.snap.settings.dir.clone() }
-            let max_c = max_from_index(s.set_max)
+            let max_c = concurrent_from_index(s.set_max)
             let settings = artery.model.Settings {
                 max_active: max_c
                 connections: conn_from_index(s.set_conns)
@@ -666,9 +918,9 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 dark: s.set_dark
                 notify: s.set_notify
                 max_concurrent: max_c
-                speed_limit_kbps: s.snap.settings.speed_limit_kbps
-                clipboard_watch: s.snap.settings.clipboard_watch
-                shutdown_when_done: s.snap.settings.shutdown_when_done
+                speed_limit_kbps: speed_from_index(s.set_speed)
+                clipboard_watch: s.set_clipboard
+                shutdown_when_done: s.set_shutdown
             }
             s.pending.push(artery.model.Command.UpdateSettings(settings))
             s.dark = s.set_dark
@@ -706,6 +958,27 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.confirm_remove_id = 0u64
         }
         .Retry(id) => s.pending.push(artery.model.Command.Retry(id))
+        .RetryFailed => {
+            for i in 0..s.snap.downloads.len() {
+                let d = s.snap.downloads[i]
+                if d.status is .Failed { s.pending.push(artery.model.Command.Retry(d.id)) }
+            }
+        }
+        .ClearCompleted => {
+            for i in 0..s.snap.downloads.len() {
+                let d = s.snap.downloads[i]
+                if d.status is .Completed {
+                    s.pending.push(artery.model.Command.Remove(d.id))
+                    if s.sel == .Some(d.id) { s.sel = .None }
+                }
+            }
+        }
+        .OpenFile(id) => {
+            if find_index(s, id) is .Some(ix) {
+                let path = s.snap.downloads[ix].path.clone()
+                if path.len > 0u64 { s.open_request = .Some(path) }
+            }
+        }
         .Reveal(id) => {
             if find_index(s, id) is .Some(ix) {
                 let path = s.snap.downloads[ix].path.clone()
@@ -732,6 +1005,13 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.tick_pending = false
             let now = std.perf.now_ns() / 1_000_000u64
             tick(mut s, now, mut cmds)
+        }
+        .ClipboardPoll => {
+            s.clipboard_tick_pending = false
+            if s.snap.settings.clipboard_watch {
+                s.clipboard_pending = true
+                schedule_clipboard_tick(mut s, mut cmds)
+            }
         }
         .Escape => {
             if s.dialog != .None {
@@ -1030,7 +1310,7 @@ fn draw_kpis(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
     let sess_sub: str = if snap.failed_count > 0u64 { "${snap.completed_count} done · ${snap.failed_count} failed" } else if snap.completed_count == 1u64 { "1 file completed" } else { "${snap.completed_count} files completed" }
     v.row("kpis", ui.Box { w: .Fill, h: .Fixed { pt: 110.0 }, gap: 12.0 }) { mut v =>
         kpi_card(mut v, "kpi_speed", "TOTAL SPEED", spd_num, spd_unit, spd_sub, p, .Some(snap.speed_history.clone()))
-        kpi_card(mut v, "kpi_active", "ACTIVE", "${snap.active_count}", "/ ${snap.settings.max_active}", act_sub, p, .None)
+        kpi_card(mut v, "kpi_active", "ACTIVE", "${snap.active_count}", "/ ${eff_max_concurrent(snap.settings)}", act_sub, p, .None)
         kpi_card(mut v, "kpi_session", "SESSION DATA", sess_num, sess_unit, sess_sub, p, .None)
         kpi_card(mut v, "kpi_peak", "PEAK SPEED", peak_num, peak_unit, "This session", p, .None)
     }
@@ -1090,6 +1370,19 @@ fn draw_list(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
         clip_children: true
     })
     v.col("list_card", ui.Box { style: card_st, w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+        let completed_n = count_filter(s, .Completed)
+        let failed_n = count_filter(s, .Failed)
+        if completed_n > 0u64 || failed_n > 0u64 {
+            v.row("list_head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0 } }, |mut v| {
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                if failed_n > 0u64 {
+                    artery.ui_theme.button(mut v, "retry_failed", "Retry all failed", .Ghost, .Sm, p, false, Msg.RetryFailed)
+                }
+                if completed_n > 0u64 {
+                    artery.ui_theme.button(mut v, "clear_completed", "Clear completed", .Ghost, .Sm, p, false, Msg.ClearCompleted)
+                }
+            })
+        }
         if visible_count(s) == 0u64 {
             draw_empty(s, p, mut v)
         } else {
@@ -1444,7 +1737,7 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
             pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 14.0 }
         }) { mut v =>
             if completed {
-                artery.ui_theme.button_wide(mut v, "primary", "Reveal in folder", .Folder, .Primary, .Md, p, false, Msg.Reveal(d.id))
+                artery.ui_theme.button_wide(mut v, "primary", "Open file", .File, .Primary, .Md, p, false, Msg.OpenFile(d.id))
             } else if failed {
                 artery.ui_theme.button_wide(mut v, "primary", "Retry download", .Refresh, .Primary, .Md, p, false, Msg.Retry(d.id))
             } else if st is .Paused {
@@ -1459,6 +1752,7 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
                     artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Sm, p, false, Msg.Cancel(d.id))
                 }
                 if completed {
+                    artery.ui_theme.button(mut v, "reveal", "Show in folder", .Secondary, .Sm, p, false, Msg.Reveal(d.id))
                     v.spacer("sg", .Fill, .Fixed { pt: 1.0 })
                 } else {
                     artery.ui_theme.button(mut v, "reveal", "Reveal", .Secondary, .Sm, p, false, Msg.Reveal(d.id))
@@ -1511,7 +1805,12 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                 // URL
                 v.col("f_url", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     field_label(mut v, "URL", p)
-                    artery.ui_theme.input(mut v, "url", "https://example.com/file.zip", s.new_url, p, url_invalid(s.new_url.value), |move c| Msg.NewUrl(move c))
+                    v.row("url_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.col("url_in", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            artery.ui_theme.input(mut v, "url", "https://example.com/file.zip", s.new_url, p, url_invalid(s.new_url.value), |move c| Msg.NewUrl(move c))
+                        })
+                        artery.ui_theme.button_icon(mut v, "paste", "Paste", .Clipboard, .Secondary, .Md, p, false, Msg.PasteUrl)
+                    })
                     v.row("hint", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 5.0, align: .Center }, |mut v| {
                         if url_invalid(s.new_url.value) {
                             artery.ui_theme.icon(mut v, "ic", .Alert, 12.5, p.danger_text)
@@ -1547,6 +1846,39 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                     })
                     artery.ui_theme.segmented(mut v, "conns", ["1", "4", "8", "16"], s.new_conns, 196.0, 32.0, p, |i| Msg.NewConns(i))
                 })
+                // Advanced request headers (collapsible)
+                v.col("f_adv", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                    let aid = v.scope_id().child("adv_toggle")
+                    let ast = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(p.surface)
+                        pressed_bg: .Some(p.surface2)
+                        radius: 7.0
+                        focus_for: aid
+                        pad: ui.Insets.xy(4.0, 4.0)
+                    })
+                    v.row("adv_toggle", ui.Box { style: ast, w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.describe(if s.new_advanced { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Advanced")
+                        v.on_click(Msg.ToggleAdvanced)
+                        artery.ui_theme.icon(mut v, "chev", if s.new_advanced { .ChevronDown } else { .ChevronRight }, 13.0, p.muted)
+                        artery.ui_theme.text(mut v, "t", "Advanced", 12.4, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "h", "Referer, User-Agent, Cookie", 11.4, ui.FACE_REGULAR, p.subtle)
+                    })
+                    if s.new_advanced {
+                        v.col("f_ref", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                            field_label(mut v, "Referer", p)
+                            artery.ui_theme.input(mut v, "ref", "https://example.com/page", s.new_ref, p, false, |move c| Msg.NewRef(move c))
+                        })
+                        v.col("f_ua", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                            field_label(mut v, "User-Agent", p)
+                            artery.ui_theme.input(mut v, "ua", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", s.new_ua, p, false, |move c| Msg.NewUa(move c))
+                        })
+                        v.col("f_cookie", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                            field_label(mut v, "Cookie", p)
+                            artery.ui_theme.input(mut v, "cookie", "name=value; other=value", s.new_cookie, p, false, |move c| Msg.NewCookie(move c))
+                        })
+                    }
+                })
                 artery.ui_theme.hline(mut v, "div", p.border)
                 v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
                     artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, false, Msg.CloseDialog)
@@ -1577,7 +1909,7 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                 shadow_dy: 16.0
                 shadow_alpha: if p.dark { 0.55 } else { 0.22 }
             })
-            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 500.0 }, h: .Hug, pad: ui.Insets.all(24.0), gap: 14.0 }) { mut v =>
+            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 500.0 }, h: .Hug, pad: ui.Insets.all(24.0), gap: 12.0 }) { mut v =>
                 v.describe_dialog()
                 v.on_click(Msg.Noop)
                 v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseDialog)
@@ -1590,10 +1922,17 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                 })
                 v.row("row_max", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                     v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                        artery.ui_theme.text(mut v, "t", "Max active downloads", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "t", "Max concurrent downloads", 12.6, ui.FACE_MEDIUM, p.text)
                         artery.ui_theme.text(mut v, "d", "Transfers allowed to run at once", 11.5, ui.FACE_REGULAR, p.muted)
                     })
-                    artery.ui_theme.segmented(mut v, "maxseg", ["1", "2", "3", "5"], s.set_max, 196.0, 32.0, p, |i| Msg.SetMax(i))
+                    artery.ui_theme.segmented(mut v, "maxseg", ["1", "2", "3", "4", "6", "8"], s.set_max, 232.0, 32.0, p, |i| Msg.SetMax(i))
+                })
+                v.row("row_speed", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Speed limit", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Cap total download bandwidth", 11.5, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.segmented(mut v, "speedseg", ["Unlimited", "1 MB/s", "5 MB/s", "10 MB/s"], s.set_speed, 280.0, 32.0, p, |i| Msg.SetSpeed(i))
                 })
                 v.row("row_conn", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                     v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
@@ -1618,12 +1957,40 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                     })
                     artery.ui_theme.segmented(mut v, "themeseg", ["Dark", "Light"], if s.set_dark { 0u64 } else { 1u64 }, 196.0, 32.0, p, |i| Msg.SetTheme(i == 1u64))
                 })
+                v.row("row_clipboard", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Watch clipboard for links", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Offer to add a download when you copy a link", 11.5, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.switch(mut v, "clipboard", s.set_clipboard, p, Msg.SetClipboard(!s.set_clipboard))
+                })
+                v.row("row_shutdown", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Shut down PC when queue finishes", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Only when every download has finished", 11.5, ui.FACE_REGULAR, p.muted)
+                    })
+                    artery.ui_theme.switch(mut v, "shutdown", s.set_shutdown, p, Msg.SetShutdown(!s.set_shutdown))
+                })
                 v.row("row_notify", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                     v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
                         artery.ui_theme.text(mut v, "t", "In-app notifications", 12.6, ui.FACE_MEDIUM, p.text)
                         artery.ui_theme.text(mut v, "d", "Show a toast when a download finishes or fails", 11.5, ui.FACE_REGULAR, p.muted)
                     })
                     artery.ui_theme.switch(mut v, "notify", s.set_notify, p, Msg.SetNotify(!s.set_notify))
+                })
+                v.row("row_proto", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text(mut v, "t", "Protocol handler", 12.6, ui.FACE_MEDIUM, p.text)
+                        artery.ui_theme.text(mut v, "d", "Open artery:// links in Artery", 11.5, ui.FACE_REGULAR, p.muted)
+                    })
+                    v.row("pr", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        if s.protocol_state is .Registered {
+                            artery.ui_theme.text(mut v, "st", "Registered", 11.4, ui.FACE_MEDIUM, p.ok_text)
+                        } else if s.protocol_state is .Failed {
+                            artery.ui_theme.text(mut v, "st", "Failed", 11.4, ui.FACE_MEDIUM, p.danger_text)
+                        }
+                        artery.ui_theme.button_icon(mut v, "register", "Register artery:// links", .Bolt, .Secondary, .Sm, p, false, Msg.RegisterProtocol)
+                    })
                 })
                 artery.ui_theme.hline(mut v, "div", p.border)
                 v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
@@ -1766,6 +2133,11 @@ fn draw_status(s: UiState, mut v: ui.View<Msg>) {
             artery.ui_theme.text_tab(mut v, "conns", conns_txt, 11.3, ui.FACE_REGULAR, p.subtle)
             artery.ui_theme.text(mut v, "sep2", "·", 11.3, ui.FACE_REGULAR, p.faint)
             artery.ui_theme.text_tab(mut v, "spd", artery.ui_theme.fmt_speed(s.snap.total_speed_bps), 11.3, ui.FACE_REGULAR, p.subtle)
+            let limit = artery.ui_theme.fmt_kbps(s.snap.settings.speed_limit_kbps)
+            if limit.len > 0u64 {
+                artery.ui_theme.text(mut v, "sep_lim", "·", 11.3, ui.FACE_REGULAR, p.faint)
+                artery.ui_theme.text_tab(mut v, "limit", "limit ${limit}", 11.3, ui.FACE_REGULAR, p.warn_text)
+            }
             v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
             artery.ui_theme.text_tab(mut v, "count", "${s.snap.downloads.len()} downloads", 11.3, ui.FACE_REGULAR, p.subtle)
             artery.ui_theme.text(mut v, "sep3", "·", 11.3, ui.FACE_REGULAR, p.faint)

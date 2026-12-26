@@ -19,6 +19,12 @@ retained UI toolkit (`pkg/ui`).
 - **Global speed limit** — `speed_limit_kbps` (0 = unlimited) caps aggregate throughput across all
   segment workers with a shared rate window, so a 10 MiB file at `2000` KB/s completes in ~5 s
   regardless of connection count.
+- **Expert controls in the UI** — Settings exposes max concurrent downloads (1/2/3/4/6/8), the
+  global speed limit (Unlimited / 1 / 5 / 10 MB/s), clipboard watch, shut down when done and
+  one-click `artery://` protocol registration. New download has a collapsible **Advanced** section
+  (Referer / User-Agent / Cookie headers, sent as `Command.AddRequest`) and a **Paste** button; the
+  list toolbar offers **Clear completed** and **Retry all failed**, and completed jobs can be opened
+  or shown in their folder.
 - **Safe filenames & duplicate detection** — existing files and other jobs' reserved paths are never
   overwritten (`file.zip`, `file (1).zip`, `file (2).zip`, keeping the extension); re-adding a URL
   that is already queued, downloading or paused in the same folder is ignored.
@@ -71,18 +77,27 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
 ## Usage
 
 1. Run `artery.exe` (portable, no installer).
-2. Press **Ctrl+N** (or **New download**), paste a URL, pick connections (1 / 4 / 8 / 16, default 8)
-   and Start. Up to 3 downloads run at once; the rest queue.
+2. Press **Ctrl+N** (or **New download**), paste a URL (or click **Paste** to pull the first link from
+   the clipboard), pick connections (1 / 4 / 8 / 16, default 8) and Start. Up to 3 downloads run at
+   once by default; the rest queue. Expand **Advanced** to send custom `Referer`, `User-Agent` or
+   `Cookie` headers with the request.
 3. Files go to `%USERPROFILE%\Downloads\Artery`. Use the **Browse** button next to *Destination
    folder* (New download) or *Download folder* (Settings) to pick a folder with the native folder
    chooser instead of typing it. Queue state lives in `%LOCALAPPDATA%\Artery\state.json`.
 4. Click a row to open the inspector: per-connection segment bars, transfer speed chart, metadata,
-   Pause / Resume / Cancel / Retry / Reveal / Remove.
-5. Close the window and reopen it: active downloads come back as **Paused** with their progress and
+   Pause / Resume / Cancel / Retry / Open file / Show in folder / Remove. The list toolbar can
+   **Retry all failed** jobs and **Clear completed** rows (finished files stay on disk).
+5. Open **Settings** to change max concurrent downloads, the global speed limit (shown as
+   `limit N MB/s` in the status bar), theme, notifications, **Watch clipboard for links** (copying a
+   new link opens New download prefilled), **Shut down PC when queue finishes** (only when the queue
+   drains with at least one completed job and no failed jobs) and **Register artery:// links** (adds
+   the `artery://` protocol handler for the current executable; Windows-focused).
+6. Close the window and reopen it: active downloads come back as **Paused** with their progress and
    resume where they stopped.
 
 Shortcuts: **Ctrl+N** new download · **Ctrl+F** search · **Space** pause/resume selected ·
-**Delete** remove selected · **Esc** close dialog / clear selection / clear search.
+**Delete** remove selected (asks before deleting partial files) · **Esc** close dialog / clear
+selection / clear search.
 
 Statuses: `Queued` → `Connecting` → `Downloading` → `Completed` / `Failed` / `Paused` / `Cancelled`
 (failed, paused and cancelled jobs can be resumed or retried; partial files are kept for resume).
@@ -370,11 +385,13 @@ Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry po
 
 - **Platforms**: Windows x64 is the tested, packaged target. Linux builds and passes tests in CI but
   has no release package and its Wayland/X11 GUI run is not verified; macOS is unverified.
-- No HTTP/2 multiplexing (one TCP+TLS connection per segment, as IDM does), no proxy/auth UI, and
-  custom request headers are only settable through the local API (no headers editor in the UI yet).
-- `max_concurrent` and `speed_limit_kbps` live in `Settings` (persisted in `state.json`); the
-  Settings dialog does not expose them yet. `clipboard_watch` and `shutdown_when_done` are reserved
-  settings fields (not wired to the UI yet).
+- No HTTP/2 multiplexing (one TCP+TLS connection per segment, as IDM does) and no proxy/auth UI.
+  Custom request headers in the UI are limited to `Referer`, `User-Agent` and `Cookie` (the local
+  API accepts arbitrary headers).
+- Clipboard watch polls the OS clipboard only while the app is running (about every 800 ms) and
+  reacts to the first `http(s)://` URL in the text; `artery://` protocol registration is
+  Windows-focused (other platforms report `Failed` in Settings). Shut down when done uses the OS
+  power-off command and is skipped when any job failed.
 - Resume assumes the remote file did not change (`ETag`/`Last-Modified` are not sent as `If-Range`;
   a changed size triggers a clean restart).
 - No checksum verification in the app (the bench harness computes BLAKE3; the UI does not).

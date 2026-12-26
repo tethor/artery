@@ -1,34 +1,7 @@
 /// Desktop runner wiring: pumps `ui.app.Runner` turns, bridges the engine's shared snapshot
-/// and command queue into the pure `artery.ui_screen` state machine, and handles OS reveals.
+/// and command queue into the pure `artery.ui_screen` state machine, and performs host effects
+/// (folder picker, reveal/open, clipboard, protocol registration, shutdown).
 namespace artery.ui
-
-/// Reveals a file or folder in the platform file manager (args passed directly, no shell string).
-/// Windows: `explorer.exe /select,<path>`; macOS: `open -R <path>`; Linux: `xdg-open <parent dir>`.
-fn reveal(path: str) needs { std.sys.Process } {
-    let is_win = std.os.target() is .Windows
-    let is_mac = std.os.target() is .MacOs
-    let cmd = if is_win {
-        std.sys.command("explorer.exe")
-    } else if is_mac {
-        std.sys.command("open")
-    } else {
-        std.sys.command("xdg-open")
-    }
-    if is_win {
-        if path.len() > 0 { std.sys.arg(mut cmd, "/select,$path") }
-    } else if is_mac {
-        std.sys.arg(mut cmd, "-R")
-        if path.len() > 0 { std.sys.arg(mut cmd, path) }
-    } else {
-        let dir = if path.len() > 0 { artery.engine.parent_dir(path) } else { "".clone() }
-        if dir.len() > 0 {
-            std.sys.arg(mut cmd, dir)
-        } else if path.len() > 0 {
-            std.sys.arg(mut cmd, path)
-        }
-    }
-    match try std.sys.Process.run_status(cmd) { .Ok(_) => (), .Err(_) => () }
-}
 
 fn push_cmds(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, move pending: Vec<artery.model.Command>) {
     if pending.len() == 0 { return }
@@ -42,7 +15,7 @@ fn pull_snapshot(snap_s: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>)
 }
 
 pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap_s: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, move initial: artery.model.Snapshot) -> u8
-    needs { ui.WindowHost, std.sys.Process, artery.picker.PickerSys } {
+    needs { ui.WindowHost, artery.picker.PickerSys, artery.sys.SysNative, std.sys.Process, std.sys.Env } {
     let r = ui.app.Runner.open<ui.app.Main, artery.ui_screen.Msg>()
     defer r.close()
     r.set_idle_wait_ms(50u64)
@@ -60,8 +33,37 @@ pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, s
         }
         if state.reveal_request is .Some(p) {
             let path = p.clone()
-            reveal(path)
+            let _ = artery.sys.reveal_file(path)
             state.reveal_request = .None
+        }
+        if state.open_request is .Some(p) {
+            let path = p.clone()
+            let _ = artery.sys.open_file(path)
+            state.open_request = .None
+        }
+        if state.paste_request {
+            state.paste_request = false
+            let url = artery.sys.first_url(artery.sys.clipboard_text())
+            artery.ui_screen.apply_pasted_url(mut state, url)
+            r.invalidate(ui.app.MAIN)
+        }
+        if state.protocol_request {
+            state.protocol_request = false
+            let args = std.os.args()
+            let exe = if args.len() > 0u64 { args[0u64].clone() } else { "".clone() }
+            let ok = artery.sys.register_protocol(exe)
+            artery.ui_screen.apply_protocol(mut state, ok)
+            r.invalidate(ui.app.MAIN)
+        }
+        if state.clipboard_pending {
+            state.clipboard_pending = false
+            let text = artery.sys.clipboard_text()
+            let changed = artery.ui_screen.on_clipboard(mut state, text)
+            if changed { r.invalidate(ui.app.MAIN) }
+        }
+        if state.shutdown_request {
+            state.shutdown_request = false
+            let _ = artery.sys.shutdown_pc()
         }
         let fresh = pull_snapshot(snap_s)
         if fresh.version != state.snap.version {
@@ -73,6 +75,12 @@ pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, s
         // `Msg.Tick` re-arms itself while any toast remains and clears `tick_pending` otherwise.
         if state.toasts.len() > 0u64 && !state.tick_pending {
             let _ = r.send(mut state, ui.app.MAIN, artery.ui_screen.Msg.Tick, |mut st, move m, mut cmds| {
+                artery.ui_screen.update(mut st, move m, mut cmds)
+            })
+        }
+        // Same arming pattern for clipboard polling: only runs while the setting is enabled.
+        if state.snap.settings.clipboard_watch && !state.clipboard_tick_pending {
+            let _ = r.send(mut state, ui.app.MAIN, artery.ui_screen.Msg.ClipboardPoll, |mut st, move m, mut cmds| {
                 artery.ui_screen.update(mut st, move m, mut cmds)
             })
         }

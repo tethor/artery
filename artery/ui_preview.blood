@@ -90,6 +90,10 @@ fn rich_snapshot(dark: bool) -> artery.model.Snapshot {
         dir: DEMO_DIR
         dark: dark
         notify: true
+        max_concurrent: 3u64
+        speed_limit_kbps: 5120u64
+        clipboard_watch: false
+        shutdown_when_done: false
     }
     let downloads: Vec<artery.model.DownloadView> = [
         dl(
@@ -295,10 +299,13 @@ pub fn main() -> u8 {
         let s = artery.ui_preview.rich_state(true)
         s.dialog = .Settings
         s.set_max = 2u64
+        s.set_speed = 2u64
         s.set_conns = 2u64
         s.set_dir.set(artery.ui_preview.DEMO_DIR)
         s.set_dark = true
         s.set_notify = true
+        s.set_clipboard = true
+        s.set_shutdown = false
         ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
     }
 }
