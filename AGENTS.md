@@ -98,7 +98,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 55 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 60 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 24 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
