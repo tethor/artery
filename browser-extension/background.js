@@ -53,6 +53,22 @@ async function setOk(port, version) {
   });
 }
 
+function basename(name) {
+  const parts = String(name || "").split(/[\\/]/);
+  return parts[parts.length - 1] || "";
+}
+
+// Suggested filename for link handoffs: only when the URL path basename looks like a file name.
+function filenameFromUrl(url) {
+  try {
+    const u = new URL(url);
+    const base = decodeURIComponent(u.pathname.split("/").pop() || "");
+    return /\.[A-Za-z0-9]{1,8}$/.test(base) ? base : "";
+  } catch (e) {
+    return "";
+  }
+}
+
 function showBadge(ok) {
   try {
     chrome.action.setBadgeBackgroundColor({ color: ok ? "#1f9d55" : "#c53030" });
@@ -215,6 +231,17 @@ function basenameOf(p) {
   return parts[parts.length - 1] || "";
 }
 
+// Suggested filename for link handoffs: only when the URL path basename looks like a file name.
+function filenameFromUrl(url) {
+  try {
+    const u = new URL(url);
+    const base = decodeURIComponent(u.pathname.split("/").pop() || "");
+    return /\.[A-Za-z0-9]{1,8}$/.test(base) ? base : "";
+  } catch (e) {
+    return "";
+  }
+}
+
 async function handoff(url, opts = {}) {
   if (!isHttpUrl(url)) {
     await setError("Not an http(s) URL", "Only http:// and https:// links can be sent to Artery.");
@@ -226,9 +253,18 @@ async function handoff(url, opts = {}) {
   } catch (e) {
     cookies = [];
   }
+  let referrer = isHttpUrl(opts.referrer) ? opts.referrer : "";
+  if (!referrer) {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (tabs && tabs[0] && isHttpUrl(tabs[0].url)) referrer = tabs[0].url;
+    } catch (e) {
+      // Best-effort referrer fallback.
+    }
+  }
   const payload = {
     url,
-    referrer: isHttpUrl(opts.referrer) ? opts.referrer : "",
+    referrer,
     user_agent: navigator.userAgent,
     cookies: buildCookieHeader(cookies),
   };
@@ -260,7 +296,7 @@ async function handoffBatch(urls, referrer) {
   let failed = 0;
   let lastError = "";
   for (const url of urls) {
-    const r = await handoff(url, { referrer });
+    const r = await handoff(url, { referrer, filename: filenameFromUrl(url) });
     if (r.ok) queued += 1;
     else {
       failed += 1;
@@ -287,7 +323,7 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === CONTEXT_MENU_ID && info.linkUrl) {
-    await handoff(info.linkUrl, { referrer: tab && tab.url ? tab.url : "" });
+    await handoff(info.linkUrl, { referrer: tab && tab.url ? tab.url : "", filename: filenameFromUrl(info.linkUrl) });
     return;
   }
   if (info.menuItemId === CONTEXT_MENU_PAGE_ID && tab && tab.id) {
@@ -302,28 +338,65 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 // Download interception (enabled by default): cancel the browser's own download and hand the URL
-// to Artery with the session cookies, referrer and browser User-Agent attached.
-const recentlyHandled = new Set();
-
-chrome.downloads.onCreated.addListener(async (item) => {
-  if (!item || !isHttpUrl(item.url)) return;
-  const cfg = await getConfig();
-  if (!cfg.interceptDownloads) return;
-  if (item.byExtensionId === chrome.runtime.id) return;
-  const target = item.finalUrl || item.url;
-  if (recentlyHandled.has(target)) {
-    recentlyHandled.delete(target);
-    return;
+// to Artery with the session cookies, referrer, suggested filename and browser User-Agent
+// attached. Each download id is handled once: `onDeterminingFilename` has the resolved filename,
+// `onCreated` is the fallback when that event does not fire for a download.
+let interceptEnabled = true;
+chrome.storage.local
+  .get({ interceptDownloads: true })
+  .then((cfg) => { interceptEnabled = !!cfg.interceptDownloads; })
+  .catch(() => {});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.interceptDownloads) {
+    interceptEnabled = !!changes.interceptDownloads.newValue;
   }
-  recentlyHandled.add(target);
-  setTimeout(() => recentlyHandled.delete(target), 15000);
+});
+
+const handledIds = new Set();
+
+function markHandled(id) {
+  handledIds.add(id);
+  setTimeout(() => handledIds.delete(id), 30000);
+}
+
+async function takeOverDownload(item, filename) {
   try {
     await chrome.downloads.cancel(item.id);
     await chrome.downloads.erase({ id: item.id });
   } catch (e) {
     // The download may already have finished or been erased.
   }
-  await handoff(target, { referrer: item.referrer || "", filename: item.filename || "" });
+  const target = item.finalUrl || item.url;
+  const ref = item.referrer || item.finalUrl || "";
+  await handoff(target, { referrer: isHttpUrl(ref) ? ref : "", filename: basenameOf(filename) });
+}
+
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  suggest();
+  if (!interceptEnabled || !item || !isHttpUrl(item.url)) return;
+  if (item.byExtensionId === chrome.runtime.id) return;
+  if (handledIds.has(item.id)) return;
+  markHandled(item.id);
+  takeOverDownload(item, item.filename || "");
+});
+
+chrome.downloads.onCreated.addListener((item) => {
+  if (!interceptEnabled || !item || !isHttpUrl(item.url)) return;
+  if (item.byExtensionId === chrome.runtime.id) return;
+  if (handledIds.has(item.id)) return;
+  // Give `onDeterminingFilename` a moment to fire with the resolved filename first.
+  setTimeout(async () => {
+    if (!interceptEnabled || handledIds.has(item.id)) return;
+    markHandled(item.id);
+    let filename = item.filename || "";
+    try {
+      const found = await chrome.downloads.search({ id: item.id });
+      if (found && found[0] && found[0].filename) filename = found[0].filename;
+    } catch (e) {
+      // Fall back to the item's own fields.
+    }
+    await takeOverDownload(item, filename);
+  }, 250);
 });
 
 async function statusSnapshot() {
@@ -348,6 +421,14 @@ async function statusSnapshot() {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || !msg.type) return false;
+  if (msg.type === "artery-handoff" && isHttpUrl(msg.url)) {
+    (async () => {
+      const referrer = isHttpUrl(msg.referrer) ? msg.referrer : "";
+      const result = await handoff(msg.url, { referrer, filename: filenameFromUrl(msg.url) });
+      sendResponse(result);
+    })();
+    return true;
+  }
   if (msg.type === "artery-status") {
     statusSnapshot().then(sendResponse);
     return true;

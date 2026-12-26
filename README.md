@@ -31,9 +31,11 @@ retained UI toolkit (`pkg/ui`).
 - **CLI & single instance** — `artery.exe <url>` / `--add <url> [--dir <folder>] [--conns N]` hands
   URLs to a running instance over the loopback API, or opens the UI and queues them when no instance
   is running; `--help` prints usage.
-- **Robustness** — redirect following (signed CDN URLs), `Content-Disposition` / percent-decoded
-  filenames with sanitization and collision suffixes, retries with backoff on `429`/`5xx`/early EOF,
-  cooperative pause/cancel, single-stream fallback for servers without range support.
+- **Robustness** — redirect following (signed CDN URLs; cookies kept on same-site hops), RFC 6266/5987
+  `Content-Disposition` (`filename*`) and percent-decoded filenames with sanitization and collision
+  suffixes, single-request streaming for single-use signed URLs and chunked responses without
+  `Content-Length`, retries with backoff on `429`/`5xx`/early EOF, cooperative pause/cancel,
+  single-stream fallback for servers without range support.
 - **Browser integration** — local loopback API, MV3 extension (automatic pairing, download
   interception on by default, link-grabber popup, context menus) and the Rakuten Drive helper; see
   [Browser integration](#browser-integration-download-with-artery).

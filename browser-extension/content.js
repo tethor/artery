@@ -1,6 +1,36 @@
 // Content script: collects downloadable links on the current page for the Artery popup and the
 // "Download all links on page" context menu. Runs in the isolated world; answers messages only.
 (() => {
+  // Keep the main-world hook (hook.js) in sync with the interception setting, and relay the
+  // single-use download URLs it catches before the browser's own request consumes them.
+  function broadcastConfig(cfg) {
+    try {
+      window.postMessage({ __arteryConfig: true, interceptDownloads: !!(cfg && cfg.interceptDownloads) }, "*");
+    } catch (e) {
+      // Messaging is best-effort.
+    }
+  }
+  try {
+    chrome.storage.local.get({ interceptDownloads: true }).then(broadcastConfig).catch(() => {});
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes.interceptDownloads) {
+        broadcastConfig({ interceptDownloads: changes.interceptDownloads.newValue });
+      }
+    });
+  } catch (e) {
+    // Storage may be unavailable on restricted pages.
+  }
+  window.addEventListener("message", (ev) => {
+    if (ev.source !== window || !ev.data || !ev.data.__arteryHandoff) return;
+    const url = String(ev.data.url || "");
+    if (!/^https?:\/\//i.test(url)) return;
+    try {
+      chrome.runtime.sendMessage({ type: "artery-handoff", url, referrer: location.href }).catch(() => {});
+    } catch (e) {
+      // Extension context may have been invalidated.
+    }
+  });
+
   const EXT_RE =
     /\.(m3u8|mpd|zip|rar|7z|tar|gz|tgz|bz2|xz|pdf|exe|msi|dmg|pkg|iso|img|apk|deb|rpm|mp4|mkv|avi|mov|webm|mp3|flac|wav|m4a|ogg|jpg|jpeg|png|gif|webp|bmp|svg|doc|docx|xls|xlsx|ppt|pptx|csv|epub|bin|dat|torrent)(\?|#|$)/i;
 

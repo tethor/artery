@@ -41,7 +41,7 @@ native/              C/ObjC FFI sources: folder picker (picker_win.c, picker_mac
 assets/              App icon: icon.svg (source), icon.png (512), icon-256.png (256), icon.ico (256 PNG)
   bench.blood        Engine CLI: benchmark + pause/resume/restart verification (prints BLAKE3)
   smoke.blood        Headless end-to-end: UI state machine -> Command.Add -> engine -> toasts
-browser-extension/   MV3 browser extension (background.js, options.html/js, README): handoff + interception
+browser-extension/   MV3 browser extension (background.js, hook.js, content.js, options.html/js, README): handoff + interception
 tools/               Helper scripts: rakuten-drive.mjs (Node 18+, no deps) resolves transfer links to /v1/add
 package.blood        Blood package manifest (deps: ui, ui.app, http, http.tls)
 package.lock         Verified dependency lock (commit changes when deps change)
@@ -188,7 +188,13 @@ alignment or overflow before claiming the UI is done.
   `last_api_error` mirror API state for the UI (all defaulted).
 - **Custom headers**: `Command.Add` keeps its old shape (no headers); `Command.AddRequest` carries
   `Vec<Header>`. `Range` and `Accept-Encoding: identity` are always applied after custom headers,
-  and `redirect_headers` strips `Cookie`/`Authorization` when a redirect changes host.
+  and `redirect_headers` strips `Cookie`/`Authorization` only when a redirect crosses sites
+  (same registrable domain, e.g. `a.sendycloud.com` -> `b.sendycloud.com`, keeps them).
+- **Filenames & non-resumable responses**: `effective_file_name(explicit, disposition, url)` resolves
+  the saved name (explicit name -> RFC 6266/5987 `Content-Disposition` with `filename*` -> URL
+  basename with an extension -> `download.bin`). `probe` keeps the open response stream for a
+  non-resumable `200` (single-use signed URLs, chunked responses without `Content-Length`) and
+  `run_job` streams it directly instead of requesting the URL a second time.
 - **Scheduler & speed limit**: the engine loop starts queued jobs with `next_to_start(queued_ids,
   running, settings.max_concurrent)` (FIFO, `max_concurrent` authoritative; `max_active` is kept in
   sync for older state files). `max_concurrent` and `speed_limit_kbps` are `Settings` fields (UI

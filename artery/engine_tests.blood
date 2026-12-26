@@ -1022,3 +1022,85 @@ test "api cancel route validates token and job id" {
         _ => assert false,
     }
 }
+
+test "content-disposition parses RFC 6266 quoted and RFC 5987 filename* values" {
+    assert artery.engine.file_name_from_disposition("attachment; filename*=UTF-8''Rakuten%20Drive%282026-12-25%29.zip") == "Rakuten Drive(2026-12-25).zip"
+    assert artery.engine.file_name_from_disposition("attachment; filename*=utf-8'en'Caf%C3%A9%20Menu.zip") == "Café Menu.zip"
+    assert artery.engine.file_name_from_disposition("attachment; filename*=UTF-8''024A9921.JPG") == "024A9921.JPG"
+    assert artery.engine.file_name_from_disposition("attachment;filename*=UTF-8''report%20final.pdf") == "report final.pdf"
+    assert artery.engine.file_name_from_disposition("attachment; filename=\"fallback.zip\"; filename*=UTF-8''real%20name.zip") == "real name.zip"
+    assert artery.engine.file_name_from_disposition("attachment; filename*=UTF-8''real%20name.zip; filename=\"fallback.zip\"") == "real name.zip"
+    assert artery.engine.file_name_from_disposition("attachment; filename=\"a;b.txt\"") == "a;b.txt"
+    assert artery.engine.file_name_from_disposition("attachment; filename=\"say \\\"hi\\\".txt\"") == "say _hi_.txt"
+    assert artery.engine.file_name_from_disposition("attachment; filename=plain.tar.gz") == "plain.tar.gz"
+    assert artery.engine.file_name_from_disposition("attachment; filename=\"\"") == ""
+    assert artery.engine.file_name_from_disposition("attachment") == ""
+    assert artery.engine.file_name_from_disposition("") == ""
+}
+
+test "effective_file_name prefers explicit, then disposition, then file-like URL basename" {
+    assert artery.engine.effective_file_name("", "attachment; filename=\"report.pdf\"", "https://x/v1/download/abc") == "report.pdf"
+    assert artery.engine.effective_file_name("", "attachment; filename*=UTF-8''Rakuten%20Drive%282026-12-25%29.zip", "https://x/v1/download/abc") == "Rakuten Drive(2026-12-25).zip"
+    assert artery.engine.effective_file_name("", "", "https://x/files/song.mp3") == "song.mp3"
+    assert artery.engine.effective_file_name("", "", "https://x/v1/download/0123456789abcdef") == "download.bin"
+    assert artery.engine.effective_file_name("", "", "https://x/") == "download.bin"
+    assert artery.engine.effective_file_name("custom.zip", "attachment; filename=\"server.zip\"", "https://x/a.bin") == "custom.zip"
+    assert artery.engine.effective_file_name("custom", "attachment; filename=\"server.zip\"", "https://x/a.bin") == "custom.zip"
+    assert artery.engine.effective_file_name("custom", "attachment; filename=\"server\"", "https://x/a.bin") == "custom.bin"
+    assert artery.engine.effective_file_name("custom", "", "https://x/a.bin") == "custom.bin"
+    assert artery.engine.effective_file_name("", "attachment; filename=\"server\"", "https://x/a.bin") == "server"
+    assert artery.engine.effective_file_name("bad/name.zip", "", "") == "bad_name.zip"
+    assert artery.engine.effective_file_name("   ", "", "") == "download.bin"
+}
+
+test "URL basename helpers detect extensions" {
+    assert artery.engine.has_extension("file.zip")
+    assert artery.engine.has_extension("a.tar.gz")
+    assert !artery.engine.has_extension("file")
+    assert !artery.engine.has_extension(".env")
+    assert !artery.engine.has_extension("file.")
+    assert !artery.engine.has_extension("")
+    assert artery.engine.extension_of("a.tar.gz") == ".gz"
+    assert artery.engine.extension_of("file") == ""
+    assert artery.engine.url_file_name("https://x/a/b/c.txt?x=1") == "c.txt"
+    assert artery.engine.url_file_name("https://x/v1/download/token") == "token"
+    assert artery.engine.url_file_name("https://x/") == ""
+    assert artery.engine.url_file_name("https://x/a/My%20File.zip#frag") == "My File.zip"
+}
+
+test "site_of groups subdomains and keeps redirect credentials on the same site" {
+    assert artery.engine.site_of("a.sendycloud.com") == "sendycloud.com"
+    assert artery.engine.site_of("cdn-1.sendycloud.com") == "sendycloud.com"
+    assert artery.engine.site_of("WWW.Rakuten-Drive.COM") == "rakuten-drive.com"
+    assert artery.engine.site_of("shop.example.co.uk") == "example.co.uk"
+    assert artery.engine.site_of("a.example") == "a.example"
+    assert artery.engine.site_of("127.0.0.1") == "127.0.0.1"
+    assert artery.engine.site_of("localhost") == "localhost"
+
+    let hs: Vec<artery.model.Header> = []
+    hs.push(artery.model.Header { name: "Referer", value: "https://a.example/page" })
+    hs.push(artery.model.Header { name: "Cookie", value: "sid=1" })
+    hs.push(artery.model.Header { name: "Authorization", value: "Bearer x" })
+    let same_site = artery.engine.redirect_headers(hs.clone(), "a.sendycloud.com", "cdn-1.sendycloud.com")
+    assert artery.engine.header_value(same_site, "Cookie") == "sid=1"
+    assert artery.engine.header_value(same_site, "Authorization") == "Bearer x"
+    let cross = artery.engine.redirect_headers(hs.clone(), "www.rakuten-drive.com", "forest-sr01.sendycloud.com")
+    assert artery.engine.header_value(cross, "Cookie") == ""
+    assert artery.engine.header_value(cross, "Authorization") == ""
+    assert artery.engine.header_value(cross, "Referer") == "https://a.example/page"
+    let cross_ip = artery.engine.redirect_headers(hs.clone(), "127.0.0.1", "localhost")
+    assert artery.engine.header_value(cross_ip, "Cookie") == ""
+}
+
+test "HTTP error messages include status and a sanitized body snippet" {
+    assert artery.engine.http_error_message(400u16, "{\"error\":\"download link expired\"}") == "HTTP 400: {\"error\":\"download link expired\"}"
+    assert artery.engine.http_error_message(404u16, "  \n\t ") == "HTTP 404"
+    assert artery.engine.http_error_message(500u16, "") == "HTTP 500"
+    assert artery.engine.sanitize_error_snippet("a\n\n b\tc") == "a b c"
+    assert artery.engine.sanitize_error_snippet("") == ""
+    assert artery.engine.sanitize_error_snippet("bad\x00byte") == "bad byte"
+    let long = ""
+    let i: u64 = 0
+    while i < 200u64 { std.text.push(mut long, "x"); i += 1u64 }
+    assert artery.engine.sanitize_error_snippet(long).len() == 160u64
+}
