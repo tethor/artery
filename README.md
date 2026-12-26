@@ -44,14 +44,19 @@ retained UI toolkit (`pkg/ui`).
   `artery.exe --history [--limit N]` (UTC time, status, size, name, path/error); clear it with
   `POST /v1/history/clear` (the UI Clear-completed action does not touch history).
 - **Expert controls in the UI** — Settings exposes max concurrent downloads (1/2/3/4/6/8), the
-  global speed limit (Unlimited / 1 / 5 / 10 MB/s), clipboard watch, shut down when done and
-  one-click `artery://` protocol registration, plus a **Browser & diagnostics** card (paired
-  extension, local API port/state, last API error). New download has a collapsible **Advanced**
-  section (Referer / User-Agent / Cookie headers, sent as `Command.AddRequest`), a **Paste** button,
-  multi-URL paste (one command per link, deduplicated, up to 100) and an in-app **Rakuten Drive
-  LinkPicker**; the list toolbar offers **Pause all**, **Resume all**, **Retry all failed** and
-  **Clear completed**. The inspector shows a source chip (`Rakuten Drive` / `HLS`), the custom
-  header names sent with the request and a visible error box for failed transfers.
+  global speed limit (Unlimited / 1 / 5 / 10 MB/s, with a hint that per-task limits are set per
+  download), clipboard watch, shut down when done and one-click `artery://` protocol registration,
+  plus a **Browser & diagnostics** card (paired extension, local API port/state, last API error).
+  New download shows the destination volume's free space, an HLS hint for `.m3u8` links, a **Paste**
+  button, multi-URL paste (one command per link, deduplicated, up to 100) and an in-app **Rakuten
+  Drive LinkPicker**. Its collapsible **Advanced** section groups custom `Referer` / `User-Agent` /
+  `Cookie` headers, an optional **SHA-256** expectation (64 hex characters, verified after the
+  download) and a per-task **Speed limit** (Default / 1 / 5 / 10 MB/s); when any of those are set
+  the UI sends `Command.AddChecked`. The list toolbar offers **Pause all**, **Resume all**,
+  **Retry all failed** and **Clear completed**. The inspector shows a source chip (`Rakuten Drive` /
+  `HLS`), the custom header names sent with the request, a visible error box for failed transfers,
+  the computed **SHA-256** for completed jobs and a per-task **Limit** control (Off / 1 / 5 / 10
+  MB/s, disabled for finished jobs) that emits `Command.SetSpeedLimit`.
 - **Safe filenames & duplicate detection** — existing files and other jobs' reserved paths are never
   overwritten (`file.zip`, `file (1).zip`, `file (2).zip`, keeping the extension); re-adding a URL
   that is already queued, downloading or paused in the same folder is ignored.
@@ -116,24 +121,32 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
 2. Press **Ctrl+N** (or **New download**), paste one or more URLs (newline/space separated — each
    becomes its own download; or click **Paste** to pull the first link from the clipboard), pick
    connections (1 / 4 / 8 / 16, default 8) and Start. Up to 3 downloads run at once by default; the
-   rest queue. Expand **Advanced** to send custom `Referer`, `User-Agent` or `Cookie` headers with
-   the request. A Rakuten Drive transfer link resolves in place and opens the **LinkPicker** (search,
+   rest queue. The destination row shows how much space is free on that volume, and `.m3u8` links
+   get a small "HLS stream — recorded segment by segment (VOD or live)" hint. Expand **Advanced** to
+   send custom `Referer`, `User-Agent` or `Cookie` headers, require a **SHA-256** (64 hex chars —
+   an invalid digest shows a red hint and disables Start) or cap this download with a per-task
+   **Speed limit** (Default = global cap, 1 / 5 / 10 MB/s); the dialog body scrolls while Advanced
+   is open. A Rakuten Drive transfer link resolves in place and opens the **LinkPicker** (search,
    Select all / None, per-file checkboxes, selected size, Add N files) before anything is queued.
 3. Files go to `%USERPROFILE%\Downloads\Artery`. Use the **Browse** button next to *Destination
    folder* (New download) or *Download folder* (Settings) to pick a folder with the native folder
    chooser instead of typing it. Queue state lives in `%LOCALAPPDATA%\Artery\state.json`.
 4. Click a row to open the inspector: per-connection segment bars, transfer speed chart, metadata
-   (source chip for Rakuten Drive / HLS, custom header names, and a visible error box when a
-   transfer failed), Pause / Resume / Cancel / Retry / Open file / Show in folder / Remove. The list
-   toolbar can **Pause all** active/queued jobs, **Resume all** paused/failed/cancelled jobs,
-   **Retry all failed** and **Clear completed** rows (finished files stay on disk).
+   (source chip for Rakuten Drive / HLS, custom header names, the computed **SHA-256** once a
+   completed job has one, and a visible error box when a transfer failed), Pause / Resume / Cancel /
+   Retry / Open file / Show in folder / Remove. A compact **Limit** segmented control (Off / 1 / 5 /
+   10 MB/s) sets or clears the job's per-task speed limit on the fly; it is disabled for completed,
+   failed and cancelled jobs. The list toolbar can **Pause all** active/queued jobs, **Resume all**
+   paused/failed/cancelled jobs, **Retry all failed** and **Clear completed** rows (finished files
+   stay on disk).
 5. Open **Settings** to change max concurrent downloads, the global speed limit (shown as
-   `limit N MB/s` in the status bar), theme, notifications, **Watch clipboard for links** (copying a
-   new link opens New download prefilled), **Shut down PC when queue finishes** (only when the queue
-   drains with at least one completed job and no failed jobs) and **Register artery:// links** (adds
-   the `artery://` protocol handler for the current executable; Windows-focused). The **Browser &
-   diagnostics** card shows whether the browser extension is paired, whether the local API is
-   listening (and on which port) and the last API error.
+   `limit N MB/s` in the status bar; the hint notes that per-task limits are set per download),
+   theme, notifications, **Watch clipboard for links** (copying a new link opens New download
+   prefilled), **Shut down PC when queue finishes** (only when the queue drains with at least one
+   completed job and no failed jobs) and **Register artery:// links** (adds the `artery://` protocol
+   handler for the current executable; Windows-focused). The **Browser & diagnostics** card shows
+   whether the browser extension is paired, whether the local API is listening (and on which port)
+   and the last API error.
 6. Close the window and reopen it: active downloads come back as **Paused** with their progress and
    resume where they stopped.
 
@@ -702,10 +715,13 @@ Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry po
 - Resume validates the stored `ETag`/`Last-Modified` and total against the new probe and sends
   `If-Range` on ranged requests; a changed remote restarts from zero (servers that send no
   validators at all can only be checked by size).
-- SHA-256 verification only covers plain HTTP(S) downloads (HLS jobs skip it), and the UI does not
-  expose the `sha256`/`speed_limit_kbps` add options yet (use the CLI or the local API).
+- SHA-256 verification only covers plain HTTP(S) downloads (HLS jobs skip it). The New download
+  dialog sends `sha256` / `speed_limit_kbps` for direct and multi-URL links; Rakuten LinkPicker
+  selections (`AddResolved`) do not carry them (use the local API or set a per-task limit from the
+  inspector afterwards).
 - The per-task speed limit is a cooperative token-bucket-style window (1 s window); expect brief
-  bursts at the start of a window rather than strict shaping.
+  bursts at the start of a window rather than strict shaping. The UI offers the 0 / 1 / 5 / 10 MB/s
+  presets; arbitrary values are available through the CLI (`--limit-kbps`) and `POST /v1/speed`.
 
 ## License
 

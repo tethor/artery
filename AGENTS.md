@@ -67,11 +67,20 @@ user confirms the selection. `artery/ui_preview.blood` exposes a `picker` previe
 (`artery.ui_preview.picker.main`, `preview_picker.png`).
 
 `main.blood` provides `artery.sys.SysNative` alongside `PickerSys`; `ui.blood` performs all native
-effects (reveal/open, clipboard read for Paste and clipboard watch, protocol registration, shutdown)
-and feeds results back through pure hooks: `apply_browse`, `apply_pasted_url`, `on_clipboard`,
-`apply_protocol`, plus one-shot request flags (`reveal_request`, `open_request`, `paste_request`,
-`protocol_request`, `shutdown_request`) and timer messages (`Msg.Tick`, `Msg.ClipboardPoll`) armed
-from the runner loop.
+effects (reveal/open, clipboard read for Paste and clipboard watch, protocol registration, shutdown,
+destination free space) and feeds results back through pure hooks: `apply_browse`,
+`apply_pasted_url`, `on_clipboard`, `apply_protocol`, `apply_free_space`, plus one-shot request
+flags (`free_request`, `reveal_request`, `open_request`, `paste_request`, `protocol_request`,
+`shutdown_request`) and timer messages (`Msg.Tick`, `Msg.ClipboardPoll`) armed from the runner loop.
+The New download dialog requests `free_request` on open and whenever the folder changes; `ui.blood`
+calls `artery.sys.free_space(path)` and returns the bytes (0 hides the hint).
+
+Checksum, per-task limits and HLS hints stay in `ui_screen`: `is_hls_url`, `parse_sha256` /
+`sha256_valid` / `sha256_invalid`, `free_space_label`, `detail_limit_choice`. `add_cmd_for` emits
+`Command.AddChecked` when `sha256` or `speed_limit_kbps` is set (headers still included), otherwise
+`AddRequest` / `Add`; the detail inspector's Limit segmented control emits `Command.SetSpeedLimit`
+for active/paused/queued jobs and is disabled for terminal jobs; completed jobs with
+`DownloadView.checksum` show a SHA-256 row. `ui_theme.segmented` takes a `disabled` flag.
 
 Rules of the architecture:
 
@@ -99,7 +108,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
 blood test artery/engine_tests.blood        # 77 pure tests, < 10 s
-blood test artery/ui_tests.blood            # 24 headless UI interaction tests, < 10 s
+blood test artery/ui_tests.blood            # 29 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
 ```
