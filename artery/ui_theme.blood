@@ -721,19 +721,25 @@ pub fn progress<Msg>(mut v: ui.View<Msg>, key: str, value: f32, width: ui.Sizing
 // ---------------------------------------------------------------------------
 
 fn segment_item<Msg>(mut v: ui.View<Msg>, label: str, width: f32, selected: bool, p: Palette, move msg: Msg) {
-    let id = v.scope_id().child(label)
+    // The whole equal-width cell is the click target, and its label is a hug-width text child
+    // centered by the row so every segment reads centered in its slot (buttons left-align text).
+    let ink = if selected { p.text } else { p.muted }
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(11.8, ui.FACE_MEDIUM, .Center)
-        focus_for: id
         radius: 6.0
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(p.surface)
         pressed_bg: .Some(p.surface2)
-        color: .Some(if selected { p.text } else { p.muted })
-        pad: ui.Insets.zero()
+        color: .Some(ink)
     })
-    v.button_box(label, label, .Fixed { pt: width }, .Fill, st, move msg)
-    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    v.row(label, ui.Box { style: st, w: .Fixed { pt: width }, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+        v.on_click(move msg)
+        let tst = v.style(ui.Style {
+            font: ui.Font.sized(11.8, ui.FACE_MEDIUM)
+            color: .Some(ink)
+        })
+        v.text_box("label", label, .Hug, .Hug, tst)
+    })
 }
 
 pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32, height: f32, p: Palette, pick: |u64| -> Msg) {

@@ -21,6 +21,7 @@ Package {
             c_sources: ["native/picker_win.c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
             libs: ["shell32", "ole32", "user32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
         macos: Link {
             c_sources: ["native/picker_mac.m"]
