@@ -30,7 +30,7 @@ Blood v0.0.23 language gotchas we hit, and the definition of done.
 | Entry | Purpose |
 | --- | --- |
 | `artery.main` | The app (engine + desktop UI) |
-| `artery.bench.main` | Engine CLI: `bench.exe <url> [conns] [dir] [plain\|pause\|restart] [pause_ms]` |
+| `artery.bench.main` | Engine CLI: `bench.exe <url> [conns] [dir] [plain\|pause\|restart] [pause_ms] [speed_kbps]` |
 | `artery.smoke.main` | Headless end-to-end: UI state machine → `Command.Add` → engine → completed row + toast |
 | `artery.ui_preview.main` (+ `.empty`, `.dialog`, `.dialog_empty`, `.settings`, `.light`, `.detail`, `.toast`) | UI previews with rich demo data (headless PNG renders) |
 
@@ -72,6 +72,7 @@ blood build artery.bench.main -o bench.exe
 .\bench.exe https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.11.tar.xz 16
 .\bench.exe <url> 8 .bench-out pause 2500     # pause/resume; prints BLAKE3
 .\bench.exe <url> 8 .bench-out restart 2500   # pause -> engine restart -> resume
+.\bench.exe <url> 8 .bench-out plain 1500 2000  # global speed limit: 2000 KB/s
 blood build artery.smoke.main -o smoke.exe
 .\smoke.exe https://proof.ovh.net/files/10Mb.dat 4
 ```
@@ -110,8 +111,9 @@ function return `0`/`-1` (failure) safely. Verify with `blood test artery/sys_te
 | Area | Files | Ideas |
 | --- | --- | --- |
 | Engine | `artery/engine.blood` | `If-Range` / ETag validation on resume, per-job speed history, configurable retry policy, HTTP/1.1 keep-alive reuse across segments, proxy support, checksum verification (BLAKE3) after completion |
+| Queue & throughput | `artery/engine.blood`, `artery/cli.blood`, `artery/model.blood` | queue priorities and reordering, per-job speed limits, CLI pause/resume/status commands, wiring `clipboard_watch` and `shutdown_when_done` into the UI |
 | Engine tests | `artery/engine_tests.blood` | pure tests for retry classification, range parsing edge cases (`Content-Range: bytes */N`, `416`), state migration |
-| Browser integration | `artery/api.blood`, `browser-extension/`, `tools/` | extension popup with a page link grabber, media/archive link collection, site-specific helpers built on the loopback API |
+| Browser integration | `artery/api.blood`, `browser-extension/`, `tools/` | site-specific helpers on the loopback API, clipboard URL watching, native-messaging fallback, more transfer-site helpers like `tools/rakuten-drive.mjs` |
 | UI | `artery/ui_screen.blood`, `artery/ui_theme.blood` | column sorting, multi-select, per-row hover tooltips, keyboard navigation in the list, bulk pause/resume |
 | Persistence | `artery/engine.blood` (`PersistState`) | schema version field + migrations, crash-safe journaling, export/import of the queue |
 | Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** Linux builds + tests are green in CI — remaining: `tar.gz` release artifact and a real Wayland/X11 + Vulkan GUI run; macOS is unverified (Metal host build, release artifact, `open -R` check) |

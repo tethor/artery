@@ -1,0 +1,80 @@
+/// Command-line parsing for the Artery executable. Pure: no I/O, no environment access.
+///
+/// Grammar:
+///   artery.exe [--help] [--api-only] [--headless-render <png>] [--frames N]
+///              [--add <url>]... [<url>]... [--dir <path>] [--conns N]
+namespace artery.cli
+
+@derive(std.Eq, Show) pub enum CliAction {
+    Gui,
+    ApiOnly,
+    Add,
+    Help,
+    HeadlessRender,
+}
+
+@derive(std.Eq, Show) pub struct CliArgs {
+    pub action: CliAction,
+    pub urls: Vec<str>,
+    pub dir: str,
+    pub conns: u64,
+}
+
+pub fn usage_text() -> str {
+    "Artery 0.1.0 - multi-connection download manager\n\nUsage:\n  artery.exe                       Open the desktop UI\n  artery.exe <url> [<url>...]      Queue URLs in the running instance, or open the UI and download\n  artery.exe --add <url> ...       Same as positional URLs\n  artery.exe --api-only            Run engine + local loopback API without a window\n  artery.exe --dir <path>          Destination directory for --add URLs\n  artery.exe --conns <1-16>        Connections per download for --add URLs\n  artery.exe --help                Show this help\n\nBrowser handoff API: http://127.0.0.1:17890 (port and token in api.json next to state.json)\n"
+}
+
+/// Parses the arguments after the executable name (`std.os.args()`).
+pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
+    let urls: Vec<str> = []
+    let dir = ""
+    let conns: u64 = 0
+    let api_only = false
+    let render = false
+    let help = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            help = true
+        } else if a == "--api-only" {
+            api_only = true
+        } else if a == "--add" {
+            if i + 1 < args.len() {
+                urls.push(args[i + 1].clone())
+                i += 1
+            }
+        } else if a == "--dir" {
+            if i + 1 < args.len() {
+                dir = args[i + 1].clone()
+                i += 1
+            }
+        } else if a == "--conns" {
+            if i + 1 < args.len() {
+                conns = std.text.parse_u64(args[i + 1]) catch { _ => 0u64 }
+                i += 1
+            }
+        } else if a == "--headless-render" {
+            render = true
+            if i + 1 < args.len() { i += 1 }
+        } else if a == "--frames" {
+            if i + 1 < args.len() { i += 1 }
+        } else if a.starts_with("http://") || a.starts_with("https://") {
+            urls.push(a.clone())
+        }
+        i += 1
+    }
+    if conns > 16u64 { conns = 16u64 }
+    let action: artery.cli.CliAction = if help {
+        .Help
+    } else if api_only {
+        .ApiOnly
+    } else if urls.len() > 0 {
+        .Add
+    } else if render {
+        .HeadlessRender
+    } else {
+        .Gui
+    }
+    CliArgs { action, urls, dir, conns }
+}

@@ -7,6 +7,8 @@
 
 const DEFAULT_PORT = 17890;
 const CONTEXT_MENU_ID = "artery-download-link";
+const CONTEXT_MENU_PAGE_ID = "artery-download-page-links";
+const PAGE_LINK_CAP = 50;
 
 async function getConfig() {
   const cfg = await chrome.storage.local.get({
@@ -89,6 +91,30 @@ async function handoff(url, opts = {}) {
   }
 }
 
+async function collectFromTab(tabId) {
+  try {
+    let resp = await chrome.tabs.sendMessage(tabId, { type: "artery-collect-links" });
+    if (!resp || !resp.ok) {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+      resp = await chrome.tabs.sendMessage(tabId, { type: "artery-collect-links" });
+    }
+    return (resp && resp.links) || [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function handoffBatch(urls, referrer) {
+  let queued = 0;
+  let failed = 0;
+  for (const url of urls) {
+    const r = await handoff(url, { referrer });
+    if (r.ok) queued += 1;
+    else failed += 1;
+  }
+  return { queued, failed };
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -96,12 +122,28 @@ chrome.runtime.onInstalled.addListener(() => {
       title: "Download with Artery",
       contexts: ["link"],
     });
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_PAGE_ID,
+      title: "Download all links on page with Artery",
+      contexts: ["page"],
+    });
   });
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId !== CONTEXT_MENU_ID || !info.linkUrl) return;
-  handoff(info.linkUrl, { referrer: tab && tab.url ? tab.url : "" });
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === CONTEXT_MENU_ID && info.linkUrl) {
+    await handoff(info.linkUrl, { referrer: tab && tab.url ? tab.url : "" });
+    return;
+  }
+  if (info.menuItemId === CONTEXT_MENU_PAGE_ID && tab && tab.id) {
+    const found = await collectFromTab(tab.id);
+    const urls = found.slice(0, PAGE_LINK_CAP).map((l) => l.url);
+    if (urls.length === 0) {
+      showBadge(false);
+      return;
+    }
+    await handoffBatch(urls, tab.url || "");
+  }
 });
 
 // Optional interception: cancel the browser's own download and hand the URL to Artery with the
@@ -125,12 +167,21 @@ chrome.downloads.onCreated.addListener(async (item) => {
   } catch (e) {
     // The download may already have finished or been erased.
   }
-  await handoff(item.url, { referrer: item.referrer || "", filename: item.filename ? "" : "" });
+  await handoff(item.url, { referrer: item.referrer || "" });
 });
 
 // Messages from the options page (connection test runs in the background so it is not blocked
 // by the options page's own origin rules).
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg && msg.type === "artery-add-batch") {
+    (async () => {
+      const urls = Array.isArray(msg.urls) ? msg.urls.filter(isHttpUrl) : [];
+      const result = await handoffBatch(urls, isHttpUrl(msg.referrer) ? msg.referrer : "");
+      showBadge(result.failed === 0 && result.queued > 0);
+      sendResponse(result);
+    })();
+    return true;
+  }
   if (msg && msg.type === "artery-health") {
     (async () => {
       try {

@@ -12,10 +12,11 @@ Artery is a native, multi-connection download manager (IDM-class) written 100% i
 
 ```
 artery/
-  model.blood        Shared contract: Status, Settings, Header, DownloadView, SegmentView, Snapshot, Command
-  engine.blood       Download engine: probe, segment planner, workers, retries, persistence, metrics
-  api.blood          Local loopback HTTP API (127.0.0.1:17890..17899, api.json token, /v1/health, /v1/add)
-  engine_tests.blood Pure unit tests for engine helpers and API validation (no network, no fs)
+  model.blood        Shared contract: Status, Settings (max_concurrent, speed_limit_kbps, ...), Header, DownloadView, SegmentView, Snapshot, Command
+  engine.blood       Download engine: probe, segment planner, FIFO scheduler, global speed limit, filename dedupe, duplicate URLs, workers, retries, persistence, metrics
+  api.blood          Local loopback HTTP API (127.0.0.1:17890..17899, api.json token, /v1/health, /v1/add) + CLI handoff client
+  cli.blood          Pure CLI parser: Gui | ApiOnly | Add | Help | HeadlessRender, --add/--dir/--conns
+  engine_tests.blood Pure unit tests for engine helpers, CLI parsing and API validation (no network, no fs)
   ui_theme.blood     Design tokens (dark/light palettes), canvas icons, styled primitives, formatters
   ui_screen.blood    Pure UI state machine: UiState, Msg, draw, update, on_snapshot, take_commands
   ui_tests.blood     Headless interaction tests (ui.Scene + FakeShell)
@@ -71,7 +72,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 18 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 23 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 11 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -84,6 +85,7 @@ blood build artery.bench.main -o bench.exe
 .\bench.exe https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.11.tar.xz 16
 .\bench.exe <url> 8 .bench-out pause 2500     # pause/resume; prints BLAKE3
 .\bench.exe <url> 8 .bench-out restart 2500   # pause -> engine restart -> resume
+.\bench.exe <url> 8 .bench-out plain 1500 2000  # global speed limit: 2000 KB/s
 blood build artery.smoke.main -o smoke.exe
 .\smoke.exe https://proof.ovh.net/files/10Mb.dat 4
 ```
@@ -155,6 +157,21 @@ alignment or overflow before claiming the UI is done.
 - **Custom headers**: `Command.Add` keeps its old shape (no headers); `Command.AddRequest` carries
   `Vec<Header>`. `Range` and `Accept-Encoding: identity` are always applied after custom headers,
   and `redirect_headers` strips `Cookie`/`Authorization` when a redirect changes host.
+- **Scheduler & speed limit**: the engine loop starts queued jobs with `next_to_start(queued_ids,
+  running, settings.max_concurrent)` (FIFO, `max_concurrent` authoritative; `max_active` is kept in
+  sync for older state files). `max_concurrent` and `speed_limit_kbps` are `Settings` fields (UI
+  Settings dialog does not edit them yet); `speed_limit_kbps` is enforced by
+  `throttle_delay_ns` over a shared rate window in `Core` (`rate_start_ns`/`rate_bytes`), slept
+  outside the core mutex.
+- **Filename safety & duplicates**: `dedupe_name(name, taken)` is pure and tested; `run_job` picks
+  the destination via `choose_path` (other jobs' reserved paths + existing files on disk) and
+  re-checks/reserves under the core lock before publishing the plan. `find_duplicate(jobs, url,
+  dir)` (same URL + normalized dir in Queued/Connecting/Downloading/Paused) makes `.Add` and
+  `.AddRequest` ignore re-adds.
+- **CLI**: `artery/cli.blood` is pure (`parse_cli_args`, `usage_text`); `artery/main.blood` handles
+  `--help`, `--api-only`, `--add`/positional URLs (`handoff_to_running` POSTs to a live instance, or
+  the UI starts and queues them), `--dir`, `--conns`, and passes `--headless-render`/`--frames`
+  through to the native UI host. Keep `--help` output in `usage_text`.
 - **UI changes**: update the affected preview in `ui_preview.blood`, re-render the PNGs referenced by
   the README (`preview*.png`), and keep both dark and light themes working.
 - **Engine changes**: keep `plan_segments` pure and tested; keep retries bounded; never hold the core

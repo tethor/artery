@@ -610,12 +610,17 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ApplySettings => {
             let dir = trim(s.set_dir.value)
             let final_dir = if dir.len > 0u64 { dir } else { s.snap.settings.dir.clone() }
+            let max_c = max_from_index(s.set_max)
             let settings = artery.model.Settings {
-                max_active: max_from_index(s.set_max)
+                max_active: max_c
                 connections: conn_from_index(s.set_conns)
                 dir: final_dir
                 dark: s.set_dark
                 notify: s.set_notify
+                max_concurrent: max_c
+                speed_limit_kbps: s.snap.settings.speed_limit_kbps
+                clipboard_watch: s.snap.settings.clipboard_watch
+                shutdown_when_done: s.snap.settings.shutdown_when_done
             }
             s.pending.push(artery.model.Command.UpdateSettings(settings))
             s.dark = s.set_dark
@@ -632,6 +637,10 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 dir: s.snap.settings.dir.clone()
                 dark: s.dark
                 notify: s.snap.settings.notify
+                max_concurrent: s.snap.settings.max_concurrent
+                speed_limit_kbps: s.snap.settings.speed_limit_kbps
+                clipboard_watch: s.snap.settings.clipboard_watch
+                shutdown_when_done: s.snap.settings.shutdown_when_done
             }
             s.pending.push(artery.model.Command.UpdateSettings(settings))
         }

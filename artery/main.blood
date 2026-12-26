@@ -23,17 +23,27 @@ fn state_dir() -> str needs { std.sys.Env } {
 
 pub fn main() -> u8 {
     provide { ui.WindowHost, artery.picker.PickerSys, std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks } {
-        let args = std.os.args()
-        let api_only = false
-        for a in args {
-            if a == "--api-only" { api_only = true }
+        let cli = artery.cli.parse_cli_args(std.os.args())
+        if cli.action is .Help {
+            let out: [u8] = artery.cli.usage_text()
+            let _ = std.sys.Stdio.write_out(out) catch { _ => () }
+            return 0u8
         }
+        let api_only = cli.action is .ApiOnly
         let dir = default_download_dir()
         let sdir = state_dir()
         let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
         let _ = std.sys.Fs.make_dir_all(sdir) catch { _ => () }
         let state_path = artery.engine.join_path(sdir, "state.json")
         let api_path = artery.engine.join_path(sdir, "api.json")
+        // `--add`/positional URLs: hand them to a running instance when one is listening.
+        if !api_only && cli.urls.len() > 0 {
+            match artery.api.handoff_to_running(api_path.clone(), cli.urls.clone(), cli.dir.clone(), cli.conns) {
+                .Queued => return 0u8,
+                .Failed => return 1u8,
+                .NoInstance => (),
+            }
+        }
         let settings = artery.model.Settings { max_active: 3u64, connections: 8u64, dir: dir.clone(), dark: true, notify: true }
         let snap = std.sync.Shared.new_mutex(artery.model.Snapshot {
             downloads: [],
@@ -57,7 +67,15 @@ pub fn main() -> u8 {
                 artery.engine.engine_main(cmds, snap, settings.clone(), state_path.clone())
             }
             let api = fork {
-                let _ = artery.api.serve(api_path.clone(), cmds, stop, api_only)
+                let _ = artery.api.serve(api_path.clone(), cmds, snap, stop, api_only)
+            }
+            // URLs from the command line are queued once the engine task is running.
+            if cli.urls.len() > 0 {
+                for u in cli.urls {
+                    std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () {
+                        q.push(artery.model.Command.AddRequest { url: u.clone(), dir: cli.dir.clone(), connections: cli.conns, file_name: "", headers: [] })
+                    })
+                }
             }
             if api_only {
                 // Headless service mode: keep the engine + loopback API alive until the process

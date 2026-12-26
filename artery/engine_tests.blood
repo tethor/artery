@@ -205,23 +205,25 @@ test "api request head parsing splits request line and headers" {
 
 test "api health route and method checks" {
     let empty: Vec<artery.api.AddHeader> = []
-    match artery.api.route("GET", "/v1/health", empty, "", "tok") {
+    match artery.api.route("GET", "/v1/health", empty, "", "tok", 2u64, 5u64) {
         .Respond(r) => {
             assert r.status == 200u16
             assert std.text.contains(r.body, "\"ok\":true")
             assert std.text.contains(r.body, "\"name\":\"artery\"")
+            assert std.text.contains(r.body, "\"active\":2")
+            assert std.text.contains(r.body, "\"queued\":5")
         },
         .Add(_) => assert false,
     }
-    match artery.api.route("POST", "/v1/health", empty, "", "tok") {
+    match artery.api.route("POST", "/v1/health", empty, "", "tok", 0u64, 0u64) {
         .Respond(r) => assert r.status == 405u16,
         .Add(_) => assert false,
     }
-    match artery.api.route("GET", "/nope", empty, "", "tok") {
+    match artery.api.route("GET", "/nope", empty, "", "tok", 0u64, 0u64) {
         .Respond(r) => assert r.status == 404u16,
         .Add(_) => assert false,
     }
-    match artery.api.route("GET", "/v1/add", empty, "", "tok") {
+    match artery.api.route("GET", "/v1/add", empty, "", "tok", 0u64, 0u64) {
         .Respond(r) => assert r.status == 405u16,
         .Add(_) => assert false,
     }
@@ -326,7 +328,146 @@ test "api add validates token, origin, size, content type, JSON and URL" {
             assert p.url == "http://example.com/x"
             assert p.filename == ""
             assert p.headers.len() == 0u64
+            assert p.dir == ""
+            assert p.connections == 0u64
         },
         .Err(_) => assert false,
     }
+    let targeted = "{\"url\":\"https://example.com/x\",\"dir\":\"/tmp/out\",\"connections\":4}"
+    match artery.api.validate_add("tok", "tok", "", "application/json", targeted.len(), targeted) {
+        .Ok(p) => {
+            assert p.dir == "/tmp/out"
+            assert p.connections == 4u64
+            match artery.api.build_command(p) {
+                .AddRequest { url, dir, connections, file_name, headers } => {
+                    assert url == "https://example.com/x"
+                    assert dir == "/tmp/out"
+                    assert connections == 4u64
+                    assert file_name == ""
+                    assert headers.len() == 0u64
+                },
+                _ => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "dedupe_name keeps extensions and handles no-extension and dotfiles" {
+    assert artery.engine.dedupe_name("file.zip", []) == "file.zip"
+    assert artery.engine.dedupe_name("file.zip", ["file.zip"]) == "file (1).zip"
+    assert artery.engine.dedupe_name("file.zip", ["file.zip", "file (1).zip"]) == "file (2).zip"
+    assert artery.engine.dedupe_name("archive.tar.gz", ["archive.tar.gz"]) == "archive.tar (1).gz"
+    assert artery.engine.dedupe_name("README", ["README"]) == "README (1)"
+    assert artery.engine.dedupe_name(".env", [".env"]) == ".env (1)"
+    assert artery.engine.dedupe_name("File.ZIP", ["file.zip"]) == "File (1).ZIP"
+    assert artery.engine.dedupe_name("file.zip", ["other.zip"]) == "file.zip"
+}
+
+fn mk_job(id: u64, url: str, dir: str, status: artery.model.Status) -> artery.engine.Job {
+    artery.engine.Job {
+        id,
+        url: url.clone(),
+        final_url: "",
+        file_name: "",
+        host: "",
+        dir: dir.clone(),
+        path: "",
+        total: 0u64,
+        downloaded: 0u64,
+        status,
+        error: "",
+        connections: 8u64,
+        segs: [],
+        added_ms: 0u64,
+        completed_ms: 0u64,
+        resumable: false,
+        speed_bps: 0u64,
+        last_bytes: 0u64,
+        eta_s: 0u64,
+        cancel_gen: 0u64,
+        headers: [],
+    }
+}
+
+test "find_duplicate matches active jobs in the same directory only" {
+    let jobs: Vec<artery.engine.Job> = []
+    jobs.push(mk_job(1u64, "https://example.com/a.bin", "C:\\Downloads", .Downloading))
+    jobs.push(mk_job(2u64, "https://example.com/b.bin", "C:\\Downloads", .Paused))
+    jobs.push(mk_job(3u64, "https://example.com/c.bin", "C:\\Downloads", .Completed))
+    jobs.push(mk_job(4u64, "https://example.com/d.bin", "C:\\Downloads", .Failed))
+    jobs.push(mk_job(5u64, "https://example.com/e.bin", "C:\\Other", .Queued))
+
+    assert artery.engine.find_duplicate(jobs, "https://example.com/a.bin", "C:\\Downloads") == Option.Some(1u64)
+    assert artery.engine.find_duplicate(jobs, "https://example.com/b.bin", "c:/downloads/") == Option.Some(2u64)
+    assert artery.engine.find_duplicate(jobs, "https://example.com/c.bin", "C:\\Downloads") == Option.None
+    assert artery.engine.find_duplicate(jobs, "https://example.com/d.bin", "C:\\Downloads") == Option.None
+    assert artery.engine.find_duplicate(jobs, "https://example.com/e.bin", "C:\\Downloads") == Option.None
+    assert artery.engine.find_duplicate(jobs, "https://example.com/e.bin", "C:\\Other") == Option.Some(5u64)
+    assert artery.engine.find_duplicate(jobs, "https://example.com/zzz.bin", "C:\\Downloads") == Option.None
+}
+
+test "throttle_delay_ns paces bytes against the aggregate rate" {
+    assert artery.engine.throttle_delay_ns(0u64, 1_000_000u64, 0u64) == 0u64
+    // 2000 KB/s = 2,048,000 bytes/s: 1 MB should take ~488 ms; 2,048,000 bytes take exactly 1 s.
+    assert artery.engine.throttle_delay_ns(2000u64, 2_048_000u64, 0u64) == 1_000_000_000u64
+    assert artery.engine.throttle_delay_ns(2000u64, 1_024_000u64, 0u64) == 500_000_000u64
+    assert artery.engine.throttle_delay_ns(2000u64, 2_048_000u64, 250_000_000u64) == 750_000_000u64
+    assert artery.engine.throttle_delay_ns(2000u64, 1_024_000u64, 900_000_000u64) == 0u64
+    assert artery.engine.throttle_delay_ns(100u64, 102_400u64, 0u64) == 1_000_000_000u64
+}
+
+test "scheduler helpers enforce FIFO concurrency slots" {
+    assert artery.engine.slots_free(0u64, 3u64) == 3u64
+    assert artery.engine.slots_free(2u64, 3u64) == 1u64
+    assert artery.engine.slots_free(3u64, 3u64) == 0u64
+    assert artery.engine.slots_free(5u64, 3u64) == 0u64
+    assert artery.engine.slots_free(0u64, 0u64) == 1u64
+    assert artery.engine.slots_free(0u64, 99u64) == 16u64
+
+    let queued: Vec<u64> = [10u64, 11u64, 12u64, 13u64]
+    let pick2 = artery.engine.next_to_start(queued, 2u64, 4u64)
+    assert pick2.len() == 2u64
+    assert pick2[0u64] == 10u64
+    assert pick2[1u64] == 11u64
+    let pick1 = artery.engine.next_to_start(queued, 3u64, 4u64)
+    assert pick1.len() == 1u64
+    assert pick1[0u64] == 10u64
+    let pick0 = artery.engine.next_to_start(queued, 4u64, 4u64)
+    assert pick0.len() == 0u64
+    let pick_all = artery.engine.next_to_start(queued, 0u64, 4u64)
+    assert pick_all.len() == 4u64
+    assert pick_all[3u64] == 13u64
+}
+
+test "parse_cli_args maps flags and URLs to actions" {
+    let none: Vec<str> = []
+    let gui = artery.cli.parse_cli_args(none)
+    assert gui.action == artery.cli.CliAction.Gui
+    assert gui.urls.len() == 0u64
+    assert gui.conns == 0u64
+
+    let help_args: Vec<str> = ["--help"]
+    assert artery.cli.parse_cli_args(help_args).action == artery.cli.CliAction.Help
+
+    let render_args: Vec<str> = ["--headless-render", "shot.png", "--frames", "12"]
+    let render = artery.cli.parse_cli_args(render_args)
+    assert render.action == artery.cli.CliAction.HeadlessRender
+    assert render.urls.len() == 0u64
+
+    let api_args: Vec<str> = ["--api-only", "--add", "https://a.example/x", "--dir", "D:\\dl", "--conns", "4"]
+    let api = artery.cli.parse_cli_args(api_args)
+    assert api.action == artery.cli.CliAction.ApiOnly
+    assert api.urls.len() == 1u64
+    assert api.urls[0u64] == "https://a.example/x"
+    assert api.dir == "D:\\dl"
+    assert api.conns == 4u64
+
+    let add_args: Vec<str> = ["https://a.example/1", "--conns", "99", "http://b.example/2", "--unknown"]
+    let add = artery.cli.parse_cli_args(add_args)
+    assert add.action == artery.cli.CliAction.Add
+    assert add.urls.len() == 2u64
+    assert add.urls[0u64] == "https://a.example/1"
+    assert add.urls[1u64] == "http://b.example/2"
+    assert add.conns == 16u64
 }
