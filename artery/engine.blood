@@ -136,6 +136,40 @@ pub fn resume_valid(stored_etag: str, stored_lm: str, new_etag: str, new_lm: str
     true
 }
 
+/// True when `free` bytes can hold `need` bytes plus a 64 MiB safety margin. `free == 0` means the
+/// free-space probe was unavailable, so the check passes.
+pub fn space_ok(free: u64, need: u64) -> bool {
+    if free == 0u64 { return true }
+    if need > 18_000_000_000_000_000_000u64 { return false }
+    free >= need + 67_108_864u64
+}
+
+/// True when `s` is a 64-character hexadecimal SHA-256 digest.
+pub fn valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    let b: [u8] = s
+    for i in 0..s.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Case-insensitive hex digest comparison.
+pub fn checksum_matches(expected: str, actual: str) -> bool {
+    eq_ci(expected, actual)
+}
+
+/// Extra milliseconds a job must wait so its average rate stays under `limit_kbps` (KiB/s).
+/// `elapsed_ms` is the time since the start of the current 1-second rate window.
+pub fn rate_delay_ms(limit_kbps: u64, bytes_in_window: u64, elapsed_ms: u64) -> u64 {
+    if limit_kbps == 0u64 { return 0u64 }
+    let allowed = limit_kbps.wrapping_mul(elapsed_ms).wrapping_mul(1024u64) / 1000u64
+    if bytes_in_window <= allowed { return 0u64 }
+    (bytes_in_window - allowed).wrapping_mul(1000u64) / (limit_kbps.wrapping_mul(1024u64))
+}
+
 fn resolve_url(base: str, loc: str) -> str fails { DlError } {
     let b = http.parse_url(base) catch { _ => fail DlError { message: "invalid base url", retryable: false } }
     let u = http.resolve_location(b, loc) catch { _ => fail DlError { message: "invalid redirect location", retryable: false } }
@@ -337,10 +371,10 @@ pub fn throttle_delay_ns(limit_kbps: u64, sent_bytes: u64, elapsed_ns: u64) -> u
     if expected > elapsed_ns { expected - elapsed_ns } else { 0 }
 }
 
-/// Charges `n` bytes to the shared global rate window and sleeps when the aggregate rate would
-/// exceed `settings.speed_limit_kbps` (no-op when unlimited). Used by segment workers and HLS.
-fn throttle_sleep(core: std.sync.Shared<std.sync.Mutex<Core>>, n: u64) needs { std.tasks.Tasks } {
-    let delay_ns = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+/// Charges `n` bytes to the shared global rate window and returns the nanoseconds to wait so the
+/// aggregate rate stays under `settings.speed_limit_kbps` (0 when unlimited).
+fn throttle_global_delay_ns(core: std.sync.Shared<std.sync.Mutex<Core>>, n: u64) -> u64 {
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
         if c.settings.speed_limit_kbps == 0 { return 0u64 }
         let now = std.perf.now_ns()
         if c.rate_start_ns == 0 || now < c.rate_start_ns || now - c.rate_start_ns >= 1_000_000_000u64 {
@@ -350,7 +384,44 @@ fn throttle_sleep(core: std.sync.Shared<std.sync.Mutex<Core>>, n: u64) needs { s
         c.rate_bytes += n
         throttle_delay_ns(c.settings.speed_limit_kbps, c.rate_bytes, now - c.rate_start_ns)
     })
+}
+
+/// Charges `n` bytes to the job's own rate window and returns the nanoseconds to wait so the job
+/// stays under `Job.speed_limit_kbps` (0 when the job has no limit).
+fn throttle_job_delay_ns(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, n: u64) -> u64 {
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+        match find_job_idx(c, job_id) {
+            .Some(ji) => {
+                let lim = c.jobs[ji].speed_limit_kbps
+                if lim == 0u64 { return 0u64 }
+                let now = std.perf.now_ns()
+                if c.jobs[ji].rate_start_ns == 0u64 || now < c.jobs[ji].rate_start_ns || now - c.jobs[ji].rate_start_ns >= 1_000_000_000u64 {
+                    c.jobs[ji].rate_start_ns = now
+                    c.jobs[ji].rate_bytes = 0
+                }
+                c.jobs[ji].rate_bytes += n
+                let elapsed_ms = (now - c.jobs[ji].rate_start_ns) / 1_000_000u64
+                rate_delay_ms(lim, c.jobs[ji].rate_bytes, elapsed_ms).wrapping_mul(1_000_000u64)
+            },
+            .None => 0u64,
+        }
+    })
+}
+
+/// Charges `n` bytes to the shared global rate window and sleeps when the aggregate rate would
+/// exceed `settings.speed_limit_kbps` (no-op when unlimited).
+fn throttle_sleep(core: std.sync.Shared<std.sync.Mutex<Core>>, n: u64) needs { std.tasks.Tasks } {
+    let delay_ns = throttle_global_delay_ns(core, n)
     if delay_ns > 0 { sleep_ns(delay_ns) }
+}
+
+/// Paces one worker chunk against both the global limit and the job's own `speed_limit_kbps`,
+/// sleeping for the larger of the two waits.
+fn throttle_sleep_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, n: u64) needs { std.tasks.Tasks } {
+    let g = throttle_global_delay_ns(core, n)
+    let j = throttle_job_delay_ns(core, job_id, n)
+    let d = if g > j { g } else { j }
+    if d > 0 { sleep_ns(d) }
 }
 
 fn name_taken(name: str, taken: Vec<str>) -> bool {
@@ -994,6 +1065,15 @@ pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.
     /// Validators from the probe response, used to reject stale partial files on resume.
     pub etag: str = "",
     pub last_modified: str = "",
+    /// Per-task speed limit in KiB/s (`0` = only the global `settings.speed_limit_kbps` applies).
+    pub speed_limit_kbps: u64 = 0,
+    /// Expected SHA-256 (hex) from the add request; verified on completion.
+    pub checksum_expected: str = "",
+    /// SHA-256 (hex) computed after the download completed.
+    pub checksum_actual: str = "",
+    /// Runtime per-job rate window (reset whenever the window is older than 1 s).
+    pub rate_start_ns: u64 = 0,
+    pub rate_bytes: u64 = 0,
     /// `Direct` downloads `url`; `Rakuten` re-resolves a signed CDN URL on demand.
     pub source: artery.model.Source = artery.model.Source.Direct,
     /// How many times an expiring Rakuten signed URL was re-resolved (bounded to 2).
@@ -1189,17 +1269,7 @@ fn stream_to_file(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_
         done += n
         let keep = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { report_progress(mut c, job_id, seg_idx, done, n, gen) })
         if !keep { cancelled = true; break }
-        let delay_ns = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
-            if c.settings.speed_limit_kbps == 0 { return 0u64 }
-            let now = std.perf.now_ns()
-            if c.rate_start_ns == 0 || now < c.rate_start_ns || now - c.rate_start_ns >= 1_000_000_000u64 {
-                c.rate_start_ns = now
-                c.rate_bytes = 0
-            }
-            c.rate_bytes += n
-            throttle_delay_ns(c.settings.speed_limit_kbps, c.rate_bytes, now - c.rate_start_ns)
-        })
-        if delay_ns > 0 { sleep_ns(delay_ns) }
+        throttle_sleep_job(core, job_id, n)
     }
     http.HttpStream.close(move s)
     if cancelled || !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
@@ -1296,7 +1366,7 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
             let keep = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { report_progress(mut c, job_id, seg_idx, done, n, gen) })
             if !keep { cancelled = true; break }
             // Global speed limit: pace every worker against the shared rate window.
-            throttle_sleep(core, n)
+            throttle_sleep_job(core, job_id, n)
         }
         http.HttpStream.close(move s)
         if cancelled || !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
@@ -1389,7 +1459,7 @@ fn hls_download_segment(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64
                     std.sys.Fs.write(part.clone(), bytes) catch { _ => { wrote = false } }
                     if wrote {
                         let _ = hls_add_progress(core, job_id, gen, n)
-                        throttle_sleep(core, n)
+                        throttle_sleep_job(core, job_id, n)
                         return true
                     }
                     attempt += 1
@@ -1845,7 +1915,7 @@ fn choose_path(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, dir: st
 }
 
 fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, artery.sys.SysNative } {
     let url = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].url.clone(), .None => "" }
     })
@@ -1933,6 +2003,18 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
     let conns = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].connections, .None => 1 }
     })
+    // Disk-space preflight: refuse a download that cannot fit (with a 64 MiB safety margin)
+    // before creating or truncating the destination file.
+    if p_total > 0u64 {
+        let free = artery.sys.free_space(dir.clone())
+        if !space_ok(free, p_total) {
+            close_probe_stream(move probe_stream)
+            let msg = "Not enough disk space: need ${artery.rakuten.format_bytes(p_total)} free in ${dir}"
+            set_status(core, job_id, .Failed, msg)
+            artery.log.write_event(core_log_path(core), "warn", "engine", "job failed", "{\"id\":${job_id},\"reason\":\"not enough disk space\"}")
+            return
+        }
+    }
     // Resume keeps the path from the previous attempt; a fresh attempt resolves the name from
     // the explicit add-time name, then Content-Disposition, then the URL basename.
     let name = if old_path.len() > 0 {
@@ -2065,11 +2147,38 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         match find_job_idx(c, job_id) { .Some(ji) => recompute_downloaded(c, ji), .None => 0 }
     })
     if all_ok {
+        // Verify the optional SHA-256 expectation; a mismatch fails the job (the file stays on
+        // disk so the user can inspect it).
+        let actual_hash = artery.sys.sha256_file(path.clone())
+        let expected_hash = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
+            match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].checksum_expected.clone(), .None => "" }
+        })
+        if expected_hash.len() > 0u64 && !checksum_matches(expected_hash.clone(), actual_hash.clone()) {
+            let msg = "checksum mismatch: expected ${expected_hash}, got ${actual_hash}"
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                match find_job_idx(c, job_id) {
+                    .Some(ji) => {
+                        if c.jobs[ji].cancel_gen != gen { return }
+                        c.jobs[ji].checksum_actual = actual_hash.clone()
+                        c.jobs[ji].status = .Failed
+                        c.jobs[ji].error = msg.clone()
+                        c.jobs[ji].speed_bps = 0
+                        c.jobs[ji].eta_s = 0
+                        c.dirty = true
+                        c.version += 1
+                    },
+                    .None => (),
+                }
+            })
+            artery.log.write_event(core_log_path(core), "warn", "engine", "job failed", "{\"id\":${job_id},\"reason\":\"checksum mismatch\"}")
+            return
+        }
         let ms = now_ms()
         std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
             match find_job_idx(c, job_id) {
                 .Some(ji) => {
                     if c.jobs[ji].cancel_gen != gen { return }
+                    c.jobs[ji].checksum_actual = actual_hash.clone()
                     c.jobs[ji].status = .Completed
                     c.jobs[ji].completed_ms = ms
                     c.jobs[ji].error = ""
@@ -2124,7 +2233,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
 }
 
 fn supervise(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, artery.sys.SysNative } {
     run_job(core, job_id, gen)
 }
 
@@ -2211,6 +2320,7 @@ fn build_snapshot(c: Core) -> artery.model.Snapshot {
             resumable: j.resumable,
             source_kind: sk,
             header_names: hnames,
+            checksum: j.checksum_actual.clone(),
         })
         match j.status {
             .Downloading | .Connecting => active += 1,
@@ -2294,6 +2404,66 @@ pub fn save_state(core: std.sync.Shared<std.sync.Mutex<Core>>, state_path: str) 
 
 // ───────────────────────────── command handling ─────────────────────────────
 
+/// Shared by `Command.AddRequest` and `Command.AddChecked`: sanitizes headers/name, skips
+/// duplicates and appends a queued job with the optional checksum expectation and speed limit.
+fn enqueue_job(core: std.sync.Shared<std.sync.Mutex<Core>>, url: str, dir: str, connections: u64, file_name: str, headers: Vec<artery.model.Header>, sha256: str, speed_limit_kbps: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, http.Tls, std.sys.Net, http.HostLookup, std.tasks.Tasks } {
+    let u = std.text.trim(url)
+    if !(u.starts_with("http://") || u.starts_with("https://")) { return }
+    let now = now_ms()
+    let clean = sanitize_headers(headers)
+    let hjson = ""
+    for h in clean {
+        if hjson.len() > 0 { std.text.push(mut hjson, ",") }
+        std.text.push(mut hjson, "\"${artery.log.json_escape(h.name)}\"")
+    }
+    let lim = if speed_limit_kbps > 1_000_000u64 { 1_000_000u64 } else { speed_limit_kbps }
+    let new_id: u64 = 0
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+        let id = c.next_id
+        c.next_id += 1
+        let wanted = if connections < 1 { c.settings.connections } else { connections }
+        let conn = if wanted < 1 { 1 } else if wanted > 16 { 16 } else { wanted }
+        let d = if dir.len() > 0 { dir.clone() } else { c.settings.dir.clone() }
+        match find_duplicate(c.jobs, u, d) {
+            .Some(_) => return,
+            .None => (),
+        }
+        let fnm = if file_name.len() > 0 { sanitize_file_name(file_name) } else { "" }
+        c.jobs.push(Job {
+            id,
+            url: u.clone(),
+            final_url: "",
+            file_name: fnm,
+            host: host_of(u),
+            dir: d,
+            path: "",
+            total: 0,
+            downloaded: 0,
+            status: .Queued,
+            error: "",
+            connections: conn,
+            segs: [],
+            added_ms: now,
+            completed_ms: 0,
+            resumable: false,
+            speed_bps: 0,
+            last_bytes: 0,
+            eta_s: 0,
+            cancel_gen: 0,
+            headers: clean.clone(),
+            speed_limit_kbps: lim,
+            checksum_expected: sha256.clone(),
+        })
+        new_id = id
+        c.dirty = true
+        c.version += 1
+    })
+    if new_id > 0u64 {
+        artery.log.write_event(core_log_path(core), "info", "engine", "job queued", "{\"id\":${new_id},\"url\":\"${artery.log.json_escape(log_short_url(u, 120u64))}\",\"source\":\"Direct\",\"headers\":[${hjson}]}")
+    }
+}
+
 fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Core>>, mut shutdown: bool)
     needs { std.sys.Fs, std.sys.Clock, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
     match cmd {
@@ -2344,56 +2514,30 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
             }
         },
         .AddRequest { url, dir, connections, file_name, headers } => {
-            let u = std.text.trim(url)
-            if !(u.starts_with("http://") || u.starts_with("https://")) { return }
-            let now = now_ms()
-            let clean = sanitize_headers(headers)
-            let hjson = ""
-            for h in clean {
-                if hjson.len() > 0 { std.text.push(mut hjson, ",") }
-                std.text.push(mut hjson, "\"${artery.log.json_escape(h.name)}\"")
-            }
-            let new_id: u64 = 0
-            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
-                let id = c.next_id
-                c.next_id += 1
-                let wanted = if connections < 1 { c.settings.connections } else { connections }
-                let conn = if wanted < 1 { 1 } else if wanted > 16 { 16 } else { wanted }
-                let d = if dir.len() > 0 { dir.clone() } else { c.settings.dir.clone() }
-                match find_duplicate(c.jobs, u, d) {
-                    .Some(_) => return,
-                    .None => (),
+            enqueue_job(core, url, dir, connections, file_name, headers, "".clone(), 0u64)
+        },
+        .AddChecked { url, dir, connections, file_name, headers, sha256, speed_limit_kbps } => {
+            let sh = std.text.trim(sha256).clone()
+            if sh.len() > 0u64 && !valid_sha256_hex(sh.clone()) { return }
+            enqueue_job(core, url, dir, connections, file_name, headers, sh, speed_limit_kbps)
+        },
+        .SetSpeedLimit { id, kbps } => {
+            let lim = if kbps > 1_000_000u64 { 1_000_000u64 } else { kbps }
+            let found = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool {
+                match find_job_idx(c, id) {
+                    .Some(ji) => {
+                        c.jobs[ji].speed_limit_kbps = lim
+                        c.jobs[ji].rate_start_ns = 0u64
+                        c.jobs[ji].rate_bytes = 0u64
+                        c.dirty = true
+                        c.version += 1
+                        true
+                    },
+                    .None => false,
                 }
-                let fnm = if file_name.len() > 0 { sanitize_file_name(file_name) } else { "" }
-                c.jobs.push(Job {
-                    id,
-                    url: u.clone(),
-                    final_url: "",
-                    file_name: fnm,
-                    host: host_of(u),
-                    dir: d,
-                    path: "",
-                    total: 0,
-                    downloaded: 0,
-                    status: .Queued,
-                    error: "",
-                    connections: conn,
-                    segs: [],
-                    added_ms: now,
-                    completed_ms: 0,
-                    resumable: false,
-                    speed_bps: 0,
-                    last_bytes: 0,
-                    eta_s: 0,
-                    cancel_gen: 0,
-                    headers: clean.clone(),
-                })
-                new_id = id
-                c.dirty = true
-                c.version += 1
             })
-            if new_id > 0u64 {
-                artery.log.write_event(core_log_path(core), "info", "engine", "job queued", "{\"id\":${new_id},\"url\":\"${artery.log.json_escape(log_short_url(u, 120u64))}\",\"source\":\"Direct\",\"headers\":[${hjson}]}")
+            if found {
+                artery.log.write_event(core_log_path(core), "info", "engine", "speed limit set", "{\"id\":${id},\"kbps\":${lim}}")
             }
         },
         .ResolveLink { url } => {
@@ -2593,7 +2737,7 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
 // ───────────────────────────── engine loop ─────────────────────────────
 
 pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, defaults: artery.model.Settings, state_path: str, log_path: str)
-    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup } {
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, artery.sys.SysNative } {
     let ps = load_state(state_path, defaults)
     let core = std.sync.Shared.new_mutex<Core>(core_new(ps.settings, ps.jobs, ps.next_id, log_path.clone()))
     artery.log.write_event(log_path, "info", "engine", "engine started", "{\"jobs\":${ps.jobs.len()}}")

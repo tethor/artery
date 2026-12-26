@@ -5,7 +5,7 @@
 /// copies it into an owned `str`, so the native buffer is never returned or freed by C.
 namespace artery.sys
 
-pub extern service SysNative {
+pub shareable extern service SysNative {
     fn open_file(path: [u8]) -> i32 = "blood_artery_open_file"
     fn reveal_file(path: [u8]) -> i32 = "blood_artery_reveal_file"
     fn open_url(url: [u8]) -> i32 = "blood_artery_open_url"

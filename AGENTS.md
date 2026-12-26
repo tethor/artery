@@ -98,7 +98,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 65 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 69 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 24 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -248,6 +248,18 @@ alignment or overflow before claiming the UI is done.
   sends `If-Range` on resume, and a `200` answer to a range request resets and requeues the job
   (max 2). `/v1/add` with `urls` routes to `Action.AddBatch` (`{"ok":true,"queued":n}`);
   `/v1/pause` and `/v1/resume` enqueue `Command.Pause`/`Resume`.
+- **Disk space, per-task limit and checksum** (`engine.blood`): `space_ok(free, need)` requires
+  `need + 64 MiB` free (`free == 0` = unknown, allow); `run_job` calls `artery.sys.free_space(dir)`
+  before creating/truncating the file and fails with `Not enough disk space: need <fmt> free in
+  <dir>`. `Job.speed_limit_kbps` paces a job via `throttle_sleep_job` (`rate_delay_ms` pure helper,
+  per-job `rate_start_ns`/`rate_bytes` window); the tighter of global/per-job wait wins.
+  `Command.AddChecked` (via `enqueue_job`) carries `sha256` + `speed_limit_kbps`;
+  `Command.SetSpeedLimit` updates a job's limit (`POST /v1/speed`). `Job.checksum_expected` is
+  validated on completion with `artery.sys.sha256_file(path)` + `checksum_matches` (case-insensitive
+  hex): mismatch → Failed `checksum mismatch: expected <exp>, got <act>`; the computed digest is
+  `Job.checksum_actual` → `DownloadView.checksum` → `/v1/jobs` `checksum`. `artery.sys.SysNative`
+  is `shareable` so workers may call `free_space`/`hash_file`. `/v1/status` includes `free_space`.
+  CLI: `--limit-kbps N`, `--sha256 <hex>`.
 - **JSON-RPC** (`artery/rpc.blood` + `POST /jsonrpc` in `api.blood`): pure `rpc_handle(body,
   header_token, token, RpcState) -> RpcResult` using `std.json.Value` DOM access (params can be a
   mixed-type array or object), returning JSON-RPC errors (never the API error envelope). Auth is
