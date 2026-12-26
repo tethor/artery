@@ -48,6 +48,13 @@ same ABI conventions: strings cross as UTF-8 (`const uint8_t*` + length), boolea
 and `blood_artery_clipboard_text` writes into a caller buffer and returns its byte length (0 empty,
 <0 error); the Blood wrapper copies it into an owned `str`.
 
+`main.blood` provides `artery.sys.SysNative` alongside `PickerSys`; `ui.blood` performs all native
+effects (reveal/open, clipboard read for Paste and clipboard watch, protocol registration, shutdown)
+and feeds results back through pure hooks: `apply_browse`, `apply_pasted_url`, `on_clipboard`,
+`apply_protocol`, plus one-shot request flags (`reveal_request`, `open_request`, `paste_request`,
+`protocol_request`, `shutdown_request`) and timer messages (`Msg.Tick`, `Msg.ClipboardPoll`) armed
+from the runner loop.
+
 Rules of the architecture:
 
 1. **`model.blood` is the shared contract.** Change it only with a matching update in both the
