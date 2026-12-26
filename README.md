@@ -11,9 +11,24 @@ retained UI toolkit (`pkg/ui`).
 - **Resume & persistence** — per-segment progress is saved every 2 s to
   `%LOCALAPPDATA%\Artery\state.json`; pause, crash or restart and it resumes from the last saved
   offset. Cancelled jobs can be retried with **Retry**.
+- **Queue & concurrency control** — `max_concurrent` downloads run at once (default 3); the rest
+  wait in `Status.Queued` in FIFO order and a finished, failed or cancelled job frees its slot for
+  the next queued one.
+- **Global speed limit** — `speed_limit_kbps` (0 = unlimited) caps aggregate throughput across all
+  segment workers with a shared rate window, so a 10 MiB file at `2000` KB/s completes in ~5 s
+  regardless of connection count.
+- **Safe filenames & duplicate detection** — existing files and other jobs' reserved paths are never
+  overwritten (`file.zip`, `file (1).zip`, `file (2).zip`, keeping the extension); re-adding a URL
+  that is already queued, downloading or paused in the same folder is ignored.
+- **CLI & single instance** — `artery.exe <url>` / `--add <url> [--dir <folder>] [--conns N]` hands
+  URLs to a running instance over the loopback API, or opens the UI and queues them when no instance
+  is running; `--help` prints usage.
 - **Robustness** — redirect following (signed CDN URLs), `Content-Disposition` / percent-decoded
   filenames with sanitization and collision suffixes, retries with backoff on `429`/`5xx`/early EOF,
   cooperative pause/cancel, single-stream fallback for servers without range support.
+- **Browser integration** — local loopback API, MV3 extension (link-grabber popup, context menus,
+  optional download interception) and the Rakuten Drive helper; see
+  [Browser integration](#browser-integration-download-with-artery).
 - **Desktop UI** — sidebar filters, KPI strip with sparkline, download rows with inline actions,
   detail inspector with per-connection progress, New Download / Settings dialogs, toasts, status bar,
   dark + light themes.
@@ -69,6 +84,11 @@ Shortcuts: **Ctrl+N** new download · **Ctrl+F** search · **Space** pause/resum
 
 Statuses: `Queued` → `Connecting` → `Downloading` → `Completed` / `Failed` / `Paused` / `Cancelled`
 (failed, paused and cancelled jobs can be resumed or retried; partial files are kept for resume).
+
+Command line: `artery.exe --help` lists all flags. `artery.exe https://example.com/file.zip` or
+`artery.exe --add <url> [--dir <folder>] [--conns 1-16]` queues the URL in the running instance
+through the loopback API and exits, or starts the UI and queues it when no instance is running.
+`artery.exe --api-only` runs the engine and local API with no window.
 
 ## Architecture
 
@@ -176,6 +196,11 @@ optimal and matches `curl` (~3.3 s for 134 MB). Artery lets you pick 1/4/8/16 pe
 defaults to 8. Hetzner's speed test rate-limits concurrent connections (`HTTP 429` at 8); the engine
 surfaces the error after bounded retries.
 
+**Speed limit check:** `bench.exe https://proof.ovh.net/files/10Mb.dat 8 <out_dir> plain 1500 2000`
+(10 MiB, 8 connections, global limit 2000 KB/s) completed in **6.3 s** with a steady-state
+**1.9 MB/s** (theoretical minimum 5.1 s; the rest is probe/startup). Without a limit the same file
+finishes in well under a second.
+
 Full tables (all hosts, pause/resume/restart verification, footprint) are in
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
@@ -201,7 +226,7 @@ Endpoints:
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `GET` | `/v1/health` | none | `{"ok":true,"name":"artery","version":"0.1.0"}` |
+| `GET` | `/v1/health` | none | `{"ok":true,"name":"artery","version":"0.1.0","active":<n>,"queued":<n>}` |
 | `POST` | `/v1/add` | `X-Artery-Token: <token>` | Enqueue a download; returns `201 {"id":0,"queued":true}` |
 
 `POST /v1/add` body (`Content-Type: application/json`, at most 64 KiB):
@@ -213,7 +238,9 @@ Endpoints:
   "referrer": "https://example.com/page",
   "user_agent": "Mozilla/5.0 ...",
   "cookies": "session=abc; theme=dark",
-  "headers": [{"name": "X-Api-Key", "value": "..."}]
+  "headers": [{"name": "X-Api-Key", "value": "..."}],
+  "dir": "optional destination folder",
+  "connections": 8
 }
 ```
 
@@ -252,10 +279,14 @@ curl -s -X POST http://127.0.0.1:17890/v1/add \
 3. Open the extension **Options**, paste the port and token, optionally enable **Intercept browser
    downloads**, and click **Test connection**.
 
-Then right-click any link → **Download with Artery**, or enable interception so a site's own
-download button (including session-protected flows) is cancelled in the browser and downloaded by
-Artery instead. See [`browser-extension/README.md`](browser-extension/README.md) for Firefox notes,
-permissions rationale and security details.
+Click the toolbar icon to open the **popup link grabber**: it scans the active tab for downloadable
+links (archives, media, documents, installers, `video`/`audio`/`img` sources and media resources
+seen by the browser), lets you tick the ones you want and queues them in one batch. Right-click a
+link → **Download with Artery**, or right-click the page → **Download all links on page with
+Artery** (up to 50). Enable interception so a site's own download button (including
+session-protected flows) is cancelled in the browser and downloaded by Artery instead. See
+[`browser-extension/README.md`](browser-extension/README.md) for Firefox notes, permissions
+rationale and security details.
 
 ### Rakuten Drive helper (`tools/rakuten-drive.mjs`)
 
@@ -311,8 +342,8 @@ can drive PRs from comments: `/agent review`, `/agent explain`, `/agent tests`, 
 - **UI** — column sorting, multi-select + bulk actions, keyboard list navigation, queue reordering,
   more file-type glyphs.
 - **Persistence** — schema version + migrations, crash-safe journaling, import/export of the queue.
-- **Browser integration** — extension popup with a page link grabber, link collection for
-  media/archives, and richer per-site helpers on top of the local API.
+- **Browser integration** — site-specific helpers on top of the local API, clipboard URL watching,
+  and more transfer-site helpers like `tools/rakuten-drive.mjs`.
 - **Packaging** — winget/scoop manifests for Windows, automated benchmark host matrix.
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md#where-to-help) for the full "where to help" table.
@@ -339,6 +370,9 @@ Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry po
   has no release package and its Wayland/X11 GUI run is not verified; macOS is unverified.
 - No HTTP/2 multiplexing (one TCP+TLS connection per segment, as IDM does), no proxy/auth UI, and
   custom request headers are only settable through the local API (no headers editor in the UI yet).
+- `max_concurrent` and `speed_limit_kbps` live in `Settings` (persisted in `state.json`); the
+  Settings dialog does not expose them yet. `clipboard_watch` and `shutdown_when_done` are reserved
+  settings fields (not wired to the UI yet).
 - Resume assumes the remote file did not change (`ETag`/`Last-Modified` are not sent as `If-Range`;
   a changed size triggers a clean restart).
 - No checksum verification in the app (the bench harness computes BLAKE3; the UI does not).
