@@ -72,7 +72,13 @@ jobs:
         run: blood build artery.main -o artery.exe
 
       - name: Headless UI render smoke
-        run: .\artery.exe --headless-render ci-shot.png --frames 12
+        shell: pwsh
+        run: |
+          # artery.exe is linked as a Windows GUI-subsystem app, so PowerShell does not wait for
+          # it when invoked directly; use Start-Process -Wait so ci-shot.png exists before upload.
+          $p = Start-Process -FilePath ".\artery.exe" -ArgumentList "--headless-render","ci-shot.png","--frames","12" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "artery.exe exited with code $($p.ExitCode)" }
+          if (-not (Test-Path ci-shot.png)) { throw "ci-shot.png was not written" }
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
