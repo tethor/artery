@@ -52,10 +52,11 @@ test "join_path and path helpers handle host separators" {
     assert artery.engine.parent_dir("plain.bin") == ""
 }
 
-test "plan_segments splits a resumable file evenly across connections" {
+test "plan_segments splits a resumable file into work-stealing chunks" {
     let total: u64 = 104_857_600u64
     let segs = artery.engine.plan_segments(total, 8u64, true, [], true)
-    assert segs.len() == 8u64
+    // chunk size = clamp(100 MiB / (8 * 8), 256 KiB, 8 MiB) = 1 638 400 -> 64 chunks
+    assert segs.len() == 64u64
     let covered: u64 = 0u64
     let i: u64 = 0u64
     while i < segs.len() {
@@ -70,11 +71,12 @@ test "plan_segments splits a resumable file evenly across connections" {
         i += 1u64
     }
     assert covered == total
-    assert segs[7u64].end == total - 1u64
-    assert artery.engine.seg_len(segs[0u64]) == 13_107_200u64
+    assert segs[63u64].end == total - 1u64
+    assert artery.engine.seg_len(segs[0u64]) == 1_638_400u64
 }
 
 test "plan_segments falls back to one stream for small or non-resumable files" {
+    // Files under 1 MiB stay single-stream (chunking only pays off on larger files).
     let small = artery.engine.plan_segments(500_000u64, 8u64, true, [], true)
     assert small.len() == 1u64
     assert small[0u64].start == 0u64
@@ -92,10 +94,13 @@ test "plan_segments falls back to one stream for small or non-resumable files" {
     assert unknown[0u64].start == 0u64
 }
 
-test "plan_segments caps segment counts for tiny per-connection slices" {
-    // 2 MiB with 16 connections: each worker needs at least 256 KiB, so only 8 are used.
+test "plan_segments gives every worker a chunk for tiny per-connection slices" {
+    // 2 MiB with 16 connections: the 256 KiB floor would give 8 chunks, so the size shrinks to
+    // 128 KiB to give all 16 workers a chunk.
     let segs = artery.engine.plan_segments(2_097_152u64, 16u64, true, [], true)
-    assert segs.len() == 8u64
+    assert segs.len() == 16u64
+    assert artery.engine.seg_len(segs[0u64]) == 131_072u64
+    assert segs[15u64].end == 2_097_151u64
 }
 
 test "plan_segments resumes from previous progress and caps overlong done values" {
@@ -110,8 +115,10 @@ test "plan_segments resumes from previous progress and caps overlong done values
     let old2: Vec<artery.engine.Seg> = []
     old2.push(artery.engine.Seg { start: 0u64, end: 999u64, done: 400u64 })
     let reset = artery.engine.plan_segments(2_000_000u64, 4u64, true, old2, true)
-    assert reset.len() == 4u64
+    // 2 MB / (4 * 8) = 62.5 KiB < 256 KiB floor -> 8 chunks of 256 KiB (>= 4 workers).
+    assert reset.len() == 8u64
     assert reset[0u64].done == 0u64
+    assert reset[7u64].end == 1_999_999u64
 }
 
 test "is_html_content_type matches HTML media types case-insensitively" {
@@ -1649,4 +1656,93 @@ test "cli parses --start-at epoch ms and +Nm" {
     let c3 = artery.cli.parse_cli_args(["--add", "https://example.com/a.bin", "--start-at", "bogus"])
     assert c3.start_at_ms == 0u64 && c3.start_in_min == 0u64
     assert std.text.contains(artery.cli.usage_text(), "--start-at")
+}
+
+test "plan_chunks: size clamp, contiguity and worker coverage" {
+    // Unknown / empty totals: one empty chunk.
+    let zero = artery.engine.plan_chunks(0u64, 4u64)
+    assert zero.len() == 1u64
+    assert zero[0u64].start == 0u64 && zero[0u64].end == 0u64
+    // Tiny file: one chunk covering the whole range.
+    let tiny = artery.engine.plan_chunks(100u64, 4u64)
+    assert tiny.len() == 4u64
+    assert tiny[0u64].start == 0u64
+    assert tiny[3u64].end == 99u64
+    let one = artery.engine.plan_chunks(100u64, 1u64)
+    assert one.len() == 1u64 && one[0u64].end == 99u64
+    // 8 MiB with 4 connections: 256 KiB chunks -> 32 chunks, contiguous, exact coverage.
+    let eight = artery.engine.plan_chunks(8_388_608u64, 4u64)
+    assert eight.len() == 32u64
+    assert artery.engine.chunk_size_for(8_388_608u64, 4u64) == 262_144u64
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < eight.len() {
+        if i > 0u64 { assert eight[i].start == eight[i - 1u64].end + 1u64 }
+        sum += eight[i].end - eight[i].start + 1u64
+        i += 1u64
+    }
+    assert sum == 8_388_608u64
+    assert eight[31u64].end == 8_388_607u64
+    // 1 GiB with 16 connections: 8 MiB cap -> 128 chunks.
+    assert artery.engine.chunk_size_for(1_073_741_824u64, 16u64) == 8_388_608u64
+    assert artery.engine.plan_chunks(1_073_741_824u64, 16u64).len() == 128u64
+    // 512 KiB with 8 connections: 256 KiB floor gives 2 chunks < 8 workers -> 64 KiB chunks.
+    let half = artery.engine.plan_chunks(524_288u64, 8u64)
+    assert half.len() == 8u64
+    assert artery.engine.chunk_size_for(524_288u64, 8u64) == 65_536u64
+    // Conn count is clamped to 1..16.
+    assert artery.engine.chunk_size_for(8_388_608u64, 0u64) == artery.engine.chunk_size_for(8_388_608u64, 1u64)
+    assert artery.engine.chunk_size_for(8_388_608u64, 99u64) == artery.engine.chunk_size_for(8_388_608u64, 16u64)
+}
+
+test "split_chunk splits stragglers with more than 256 KiB left" {
+    // 1 MiB chunk, nothing done -> two 512 KiB halves.
+    match artery.engine.split_chunk(0u64, 1_048_575u64, 0u64) {
+        .Some(sp) => {
+            assert sp.left.start == 0u64 && sp.left.end == 524_287u64
+            assert sp.right.start == 524_288u64 && sp.right.end == 1_048_575u64
+        },
+        .None => assert false,
+    }
+    // Progress is kept in the first half: 300 KiB done of a 1 MiB chunk -> remain 741 376 bytes.
+    match artery.engine.split_chunk(1000u64, 1_049_575u64, 307_200u64) {
+        .Some(sp) => {
+            assert sp.left.start == 1000u64
+            assert sp.left.end == 1000u64 + 307_200u64 + (741_376u64 / 2u64) - 1u64
+            assert sp.right.start == sp.left.end + 1u64
+            assert sp.right.end == 1_049_575u64
+            assert artery.engine.seg_len(artery.engine.Seg { start: sp.left.start, end: sp.left.end, done: 0u64 }) + artery.engine.seg_len(artery.engine.Seg { start: sp.right.start, end: sp.right.end, done: 0u64 }) == 1_048_576u64
+        },
+        .None => assert false,
+    }
+    // Exactly 256 KiB left (or less): no split.
+    assert artery.engine.split_chunk(0u64, 524_287u64, 262_144u64) is .None
+    assert artery.engine.split_chunk(0u64, 262_143u64, 0u64) is .None
+    // Finished or empty ranges are never split.
+    assert artery.engine.split_chunk(0u64, 1_000_000u64, 1_000_001u64) is .None
+    assert artery.engine.split_chunk(10u64, 5u64, 0u64) is .None
+}
+
+test "coalesce_segs merges adjacent fully-done chunks only" {
+    let segs: Vec<artery.engine.Seg> = []
+    segs.push(artery.engine.Seg { start: 0u64, end: 99u64, done: 100u64 })
+    segs.push(artery.engine.Seg { start: 100u64, end: 199u64, done: 100u64 })
+    segs.push(artery.engine.Seg { start: 200u64, end: 299u64, done: 40u64 })
+    segs.push(artery.engine.Seg { start: 300u64, end: 399u64, done: 100u64 })
+    segs.push(artery.engine.Seg { start: 500u64, end: 599u64, done: 100u64 })
+    let out = artery.engine.coalesce_segs(segs)
+    assert out.len() == 4u64
+    assert out[0u64].start == 0u64 && out[0u64].end == 199u64 && out[0u64].done == 200u64
+    assert out[1u64].start == 200u64 && out[1u64].done == 40u64
+    assert out[2u64].start == 300u64 && out[2u64].end == 399u64
+    // Non-contiguous fully-done segments stay separate.
+    assert out[3u64].start == 500u64 && out[3u64].end == 599u64
+    // Everything done and contiguous -> one segment.
+    let all: Vec<artery.engine.Seg> = []
+    all.push(artery.engine.Seg { start: 0u64, end: 9u64, done: 10u64 })
+    all.push(artery.engine.Seg { start: 10u64, end: 19u64, done: 10u64 })
+    all.push(artery.engine.Seg { start: 20u64, end: 29u64, done: 10u64 })
+    let merged = artery.engine.coalesce_segs(all)
+    assert merged.len() == 1u64
+    assert merged[0u64].start == 0u64 && merged[0u64].end == 29u64 && merged[0u64].done == 30u64
 }

@@ -1177,6 +1177,8 @@ pub struct Core {
     pub history: Vec<artery.model.HistoryEntry>,
     pub history_path: str,
     pub history_dirty: bool,
+    /// Segments currently owned by a worker (work-stealing busy set).
+    pub busy: Vec<BusySeg>,
 }
 
 pub struct Running {
@@ -1212,6 +1214,7 @@ pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64, l
         history: history.clone(),
         history_path: history_path.clone(),
         history_dirty: false,
+        busy: [],
     }
 }
 
@@ -1253,8 +1256,104 @@ pub fn seg_len(s: Seg) -> u64 {
     if s.end >= s.start { s.end - s.start + 1 } else { 0 }
 }
 
+/// A contiguous byte range used as a unit of work by the adaptive chunk engine.
+@derive(Eq, Show) pub struct Chunk {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Result of splitting a partially downloaded chunk in half (endgame).
+@derive(Eq, Show) pub struct ChunkSplit {
+    pub left: Chunk,
+    pub right: Chunk,
+}
+
+/// A claimed chunk handed to a worker (the index is into `Job.segs`).
+pub struct ChunkRef {
+    pub seg_idx: u64,
+    pub start: u64,
+    pub end: u64,
+    pub done: u64,
+}
+
+/// Identifies a segment currently owned by a worker, so other workers never pick it.
+pub struct BusySeg {
+    pub job_id: u64,
+    pub seg_idx: u64,
+}
+
+/// Chunk size for the work-stealing engine: `clamp(total / (conns * 8), 256 KiB, 8 MiB)`, with at
+/// least `conns` chunks (smaller chunks when the clamp would produce fewer than one per worker).
+pub fn chunk_size_for(total: u64, conns: u64) -> u64 {
+    let c = if conns < 1u64 { 1u64 } else if conns > 16u64 { 16u64 } else { conns }
+    let raw = total / (c * 8u64)
+    let size = if raw < 262_144u64 { 262_144u64 } else if raw > 8_388_608u64 { 8_388_608u64 } else { raw }
+    let n = (total + size - 1u64) / size
+    if n >= c { return size }
+    // Fewer chunks than workers: shrink so every worker gets at least one chunk.
+    (total + c - 1u64) / c
+}
+
+/// Splits `total` bytes into contiguous chunks for a resumable download. `total == 0` yields one
+/// empty chunk `[0, 0]`.
+pub fn plan_chunks(total: u64, conns: u64) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    if total == 0u64 {
+        out.push(Chunk { start: 0u64, end: 0u64 })
+        return out
+    }
+    let size = chunk_size_for(total, conns)
+    let sz = if size < 1u64 { 1u64 } else { size }
+    let n = (total + sz - 1u64) / sz
+    let i: u64 = 0
+    while i < n {
+        let start = i * sz
+        let end = if start + sz > total { total - 1u64 } else { start + sz - 1u64 }
+        out.push(Chunk { start, end })
+        i += 1u64
+    }
+    out
+}
+
+/// Endgame split: returns the two halves of a chunk when more than 256 KiB remain unfinished
+/// (`done` is the progress already written from `start`). The first half keeps the progress; the
+/// second half starts at 0 so an idle worker can help the straggler.
+pub fn split_chunk(start: u64, end: u64, done: u64) -> Option<ChunkSplit> {
+    if end < start { return Option<ChunkSplit>.None }
+    let len = end - start + 1u64
+    if done >= len { return Option<ChunkSplit>.None }
+    let remain = len - done
+    if remain <= 262_144u64 { return Option<ChunkSplit>.None }
+    let mid = start + done + remain / 2u64
+    Option.Some(ChunkSplit {
+        left: Chunk { start, end: mid - 1u64 },
+        right: Chunk { start: mid, end },
+    })
+}
+
+/// Merges adjacent fully-done segments into one (`done == len` and `a.end + 1 == b.start`), keeping
+/// the persisted segment list small after a chunked download completes.
+pub fn coalesce_segs(segs: Vec<Seg>) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for s in segs {
+        let full = s.done == seg_len(s)
+        let merged = false
+        if out.len() > 0u64 && full {
+            let last = out[out.len() - 1u64]
+            if last.done == seg_len(last) && last.end + 1u64 == s.start {
+                out[out.len() - 1u64] = Seg { start: last.start, end: s.end, done: last.done + s.done }
+                merged = true
+            }
+        }
+        if !merged {
+            out.push(Seg { start: s.start, end: s.end, done: s.done })
+        }
+    }
+    out
+}
+
 /// Builds the segment plan for a download. Reuses `old` progress when `reset` is false and the
-/// download is resumable; otherwise splits `total` across up to `conns` parallel workers.
+/// download is resumable; otherwise splits `total` into work-stealing chunks (`plan_chunks`).
 pub fn plan_segments(total: u64, conns: u64, resumable: bool, old: Vec<Seg>, reset: bool) -> Vec<Seg> {
     let segs: Vec<Seg> = []
     if !reset && resumable {
@@ -1266,15 +1365,8 @@ pub fn plan_segments(total: u64, conns: u64, resumable: bool, old: Vec<Seg>, res
     if segs.len() > 0 { return segs }
     let use_multi = resumable && total >= 1_048_576 && conns > 1
     if use_multi {
-        let n_raw = if total / 262_144 < conns { total / 262_144 } else { conns }
-        let n = if n_raw < 1 { 1 } else { n_raw }
-        let size = total / n
-        let i: u64 = 0
-        while i < n {
-            let start = i * size
-            let end = if i == n - 1 { total - 1 } else { start + size - 1 }
-            segs.push(Seg { start, end, done: 0 })
-            i += 1
+        for ch in plan_chunks(total, conns) {
+            segs.push(Seg { start: ch.start, end: ch.end, done: 0 })
         }
     } else {
         segs.push(Seg { start: 0, end: if total > 0 { total - 1 } else { 0 }, done: 0 })
@@ -1303,7 +1395,8 @@ fn report_progress(mut c: Core, job_id: u64, seg_idx: u64, done_total: u64, delt
         .Some(ji) => {
             if c.jobs[ji].cancel_gen != gen || c.jobs[ji].status != .Downloading { return false }
             if seg_idx < c.jobs[ji].segs.len() {
-                c.jobs[ji].segs[seg_idx].done = done_total
+                let len = seg_len(c.jobs[ji].segs[seg_idx])
+                c.jobs[ji].segs[seg_idx].done = if done_total > len { len } else { done_total }
             }
             c.jobs[ji].downloaded += delta
             c.session_bytes += delta
@@ -1368,13 +1461,16 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch { _ => return SegResult { ok: false, cancelled: false, message: "cannot open destination file" } }
     defer std.sys.Fs.close_quiet(move fd)
-    let expected: u64 = if use_range { end - start + 1 } else { 0 }
     let done: u64 = initial_done
     let attempt: u64 = 0
     while true {
         if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+        // The chunk's end can shrink during the endgame (a straggler is split in half): re-read
+        // it under the lock so this worker stops at the new boundary instead of overlapping.
+        let cur_end = chunk_end(core, job_id, seg_idx, end)
+        let expected: u64 = if use_range { if cur_end >= start { cur_end - start + 1u64 } else { 0u64 } } else { 0u64 }
         if expected > 0 && done >= expected { return SegResult { ok: true, cancelled: false, message: "" } }
-        let range_opt: Option<str> = if use_range { .Some("bytes=${start + done}-$end") } else { .None }
+        let range_opt: Option<str> = if use_range { .Some("bytes=${start + done}-$cur_end") } else { .None }
         let s = match try open_stream(url, range_opt, headers.clone(), if_range.clone()) {
             .Ok(v) => v,
             .Err(e) => {
@@ -1428,6 +1524,9 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
         let idle = false
         while true {
             if !job_alive(core, job_id, gen) { cancelled = true; break }
+            let live_end = chunk_end(core, job_id, seg_idx, end)
+            let expected_now = if use_range { if live_end >= start { live_end - start + 1u64 } else { 0u64 } } else { 0u64 }
+            if use_range && done >= expected_now { break }
             let chunk_opt: Option<Vec<u8>> = http.HttpStream.next_chunk(mut s) catch { e => {
                 if e is http.ClientError.Request { kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Idle }, .. } {
                     idle = true
@@ -1442,17 +1541,18 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
             let .Some(bytes) = chunk_opt else { break }
             let n: u64 = bytes.len()
             if n == 0 { continue }
-            let wrote = std.sys.Fs.write_at(fd, start + done, bytes) catch { _ => { io_err = true; io_msg = "write failed"; 0 } }
-            if wrote != n {
+            let take = if use_range && done + n > expected_now { expected_now - done } else { n }
+            let wrote = std.sys.Fs.write_at(fd, start + done, bytes[0..take]) catch { _ => { io_err = true; io_msg = "write failed"; 0 } }
+            if wrote != take {
                 io_err = true
                 io_msg = "short write"
                 break
             }
-            done += n
-            let keep = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { report_progress(mut c, job_id, seg_idx, done, n, gen) })
+            done += take
+            let keep = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { report_progress(mut c, job_id, seg_idx, done, take, gen) })
             if !keep { cancelled = true; break }
-            // Global speed limit: pace every worker against the shared rate window.
-            throttle_sleep_job(core, job_id, n)
+            // Global/per-task speed limit: pace every worker against the shared rate windows.
+            throttle_sleep_job(core, job_id, take)
         }
         http.HttpStream.close(move s)
         if cancelled || !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
@@ -1464,7 +1564,9 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
             }
             return SegResult { ok: false, cancelled: false, message: io_msg }
         }
-        if expected > 0 && done < expected {
+        let final_end = chunk_end(core, job_id, seg_idx, end)
+        let expected_final = if use_range { if final_end >= start { final_end - start + 1u64 } else { 0u64 } } else { 0u64 }
+        if expected_final > 0 && done < expected_final {
             if attempt < 6 {
                 attempt += 1
                 sleep_ms(backoff_ms(attempt))
@@ -1473,6 +1575,131 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
             return SegResult { ok: false, cancelled: false, message: "connection closed early" }
         }
         return SegResult { ok: true, cancelled: false, message: "" }
+    }
+    SegResult { ok: false, cancelled: false, message: "unreachable" }
+}
+
+// ───────────────────────────── work-stealing chunk engine ─────────────────────────────
+
+/// Current end of `Job.segs[seg_idx]` (falls back to `default_end` when the job/segment is gone).
+fn chunk_end(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx: u64, default_end: u64) -> u64 {
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+        match find_job_idx(c, job_id) {
+            .Some(ji) => if seg_idx < c.jobs[ji].segs.len() { c.jobs[ji].segs[seg_idx].end } else { default_end },
+            .None => default_end,
+        }
+    })
+}
+
+fn is_busy(c: Core, job_id: u64, seg_idx: u64) -> bool {
+    for b in c.busy {
+        if b.job_id == job_id && b.seg_idx == seg_idx { return true }
+    }
+    false
+}
+
+/// Claims the next unfinished chunk for `job_id` and marks it busy. Preference order:
+/// 1. the lowest-index unfinished chunk not owned by another worker;
+/// 2. endgame: when every unfinished chunk is busy and one has more than 256 KiB left, split it
+///    in half (`split_chunk`) — the owner keeps the first half and this worker takes the second.
+/// Returns `None` when all chunks are finished or in progress.
+fn claim_chunk(mut c: Core, job_id: u64, gen: u64) -> Option<ChunkRef> {
+    match find_job_idx(c, job_id) {
+        .Some(ji) => {
+            if c.jobs[ji].cancel_gen != gen || c.jobs[ji].status != .Downloading { return Option<ChunkRef>.None }
+            let unfinished: u64 = 0u64
+            for s in c.jobs[ji].segs {
+                if s.done < seg_len(s) { unfinished += 1u64 }
+            }
+            if unfinished == 0u64 { return Option<ChunkRef>.None }
+            let i: u64 = 0
+            while i < c.jobs[ji].segs.len() {
+                let s = c.jobs[ji].segs[i]
+                if s.done < seg_len(s) && !is_busy(c, job_id, i) {
+                    c.busy.push(BusySeg { job_id, seg_idx: i })
+                    return Option<ChunkRef>.Some(ChunkRef { seg_idx: i, start: s.start, end: s.end, done: s.done })
+                }
+                i += 1u64
+            }
+            let j: u64 = 0
+            while j < c.jobs[ji].segs.len() {
+                let s = c.jobs[ji].segs[j]
+                if s.done < seg_len(s) && is_busy(c, job_id, j) {
+                    match split_chunk(s.start, s.end, s.done) {
+                        .Some(sp) => {
+                            let new_idx = c.jobs[ji].segs.len()
+                            c.jobs[ji].segs[j] = Seg { start: sp.left.start, end: sp.left.end, done: s.done }
+                            c.jobs[ji].segs.push(Seg { start: sp.right.start, end: sp.right.end, done: 0u64 })
+                            c.busy.push(BusySeg { job_id, seg_idx: new_idx })
+                            c.version += 1
+                            return Option<ChunkRef>.Some(ChunkRef { seg_idx: new_idx, start: sp.right.start, end: sp.right.end, done: 0u64 })
+                        },
+                        .None => (),
+                    }
+                }
+                j += 1u64
+            }
+            Option<ChunkRef>.None
+        },
+        .None => Option<ChunkRef>.None,
+    }
+}
+
+fn release_busy(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx: u64) {
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+        let kept: Vec<BusySeg> = []
+        for b in c.busy {
+            if !(b.job_id == job_id && b.seg_idx == seg_idx) {
+                kept.push(BusySeg { job_id: b.job_id, seg_idx: b.seg_idx })
+            }
+        }
+        c.busy = kept
+    })
+}
+
+fn clear_busy(mut c: Core, job_id: u64) {
+    let kept: Vec<BusySeg> = []
+    for b in c.busy {
+        if b.job_id != job_id { kept.push(BusySeg { job_id: b.job_id, seg_idx: b.seg_idx }) }
+    }
+    c.busy = kept
+}
+
+/// Work-stealing driver: repeatedly claims the next unfinished chunk (or half of a straggler in
+/// the endgame) and downloads it with `seg_worker` until no claimable work remains.
+fn chunk_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64, url: str, path: str, use_range: bool, headers: Vec<artery.model.Header>, if_range: str) -> SegResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
+    while true {
+        if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+        let claim = std.sync.Shared.with_mutex(core, |mut c: Core| -> Option<ChunkRef> { claim_chunk(mut c, job_id, gen) })
+        match claim {
+            .Some(cr) => {
+                let r = seg_worker(core, job_id, cr.seg_idx, gen, url.clone(), path.clone(), cr.start, cr.end, cr.done, use_range, headers.clone(), if_range.clone())
+                release_busy(core, job_id, cr.seg_idx)
+                if r.ok { continue }
+                return r
+            },
+            .None => {
+                if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+                // Nothing claimable right now: exit only when every chunk is finished; otherwise
+                // wait briefly for a straggler to become splittable or for a chunk to free up so
+                // all workers stay busy until the end (endgame).
+                let done_all = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool {
+                    match find_job_idx(c, job_id) {
+                        .Some(ji) => {
+                            for s in c.jobs[ji].segs {
+                                if s.done < seg_len(s) { return false }
+                            }
+                            true
+                        },
+                        .None => true,
+                    }
+                })
+                if done_all { return SegResult { ok: true, cancelled: false, message: "" } }
+                sleep_ms(25u64)
+                continue
+            },
+        }
     }
     SegResult { ok: false, cancelled: false, message: "unreachable" }
 }
@@ -2172,6 +2399,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                 c.jobs[ji].status = .Downloading
                 c.jobs[ji].error = ""
                 c.jobs[ji].completed_ms = 0
+                clear_busy(mut c, job_id)
                 c.dirty = true
                 c.version += 1
                 reserved
@@ -2186,28 +2414,26 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
     let if_range = if !fresh { if old_etag.len() > 0 { old_etag.clone() } else { old_lm.clone() } } else { "" }
     let results: Vec<SegResult> = if p_resumable {
         close_probe_stream(move probe_stream)
-        // Resumable (206): fan out ranged segment workers.
-        let count = segs.len()
+        // Resumable (206): work-stealing chunk engine. `conns` workers claim chunks from the
+        // shared segment list (endgame splits stragglers in half) instead of one fixed worker per
+        // segment, so a slow connection never holds the tail of the download hostage.
+        let n_workers = if conns < 1u64 { 1u64 } else if conns > 16u64 { 16u64 } else { conns }
         let use_range = p_total > 0
         scope {
             let out: Vec<SegResult> = []
             let tasks = Vec.new_linear<std.tasks.Task<SegResult, std.tasks.NoError>>()
             let i: u64 = 0
-            while i < count {
-                let sg = segs[i]
-                let seg_start = sg.start
-                let seg_end = sg.end
-                let seg_done = sg.done
+            while i < n_workers {
                 let t = fork {
                     let c2 = core.share()
                     defer std.sync.Shared.release_mutex(move c2)
-                    seg_worker(c2, job_id, i, gen, p_final_url, path.clone(), seg_start, seg_end, seg_done, use_range, headers.clone(), if_range.clone())
+                    chunk_worker(c2, job_id, gen, p_final_url, path.clone(), use_range, headers.clone(), if_range.clone())
                 }
                 tasks.push_linear(move t)
                 i += 1
             }
             let k: u64 = 0
-            while k < count {
+            while k < n_workers {
                 let t = tasks.pop_linear() catch { _ => break }
                 out.push(t.join_ok())
                 k += 1
@@ -2236,6 +2462,18 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         match find_job_idx(c, job_id) { .Some(ji) => recompute_downloaded(c, ji), .None => 0 }
     })
     if all_ok {
+        // Merge adjacent fully-done chunks so the persisted segment list stays small.
+        std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+            match find_job_idx(c, job_id) {
+                .Some(ji) => {
+                    if c.jobs[ji].cancel_gen == gen {
+                        c.jobs[ji].segs = coalesce_segs(c.jobs[ji].segs.clone())
+                        c.jobs[ji].downloaded = recompute_downloaded(c, ji)
+                    }
+                },
+                .None => (),
+            }
+        })
         // Verify the optional SHA-256 expectation; a mismatch fails the job (the file stays on
         // disk so the user can inspect it).
         let actual_hash = artery.sys.sha256_file(path.clone())
