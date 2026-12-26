@@ -427,8 +427,10 @@ Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry po
 
 ## Known limitations
 
-- **Platforms**: Windows x64 is the tested, packaged target. Linux builds and passes tests in CI but
-  has no release package and its Wayland/X11 GUI run is not verified; macOS is unverified.
+- **Platforms**: Windows x64 is the tested, packaged target. Linux builds and passes tests (the
+  Linux/macOS CI jobs are paused behind the `ARTERY_CROSS_PLATFORM` repository variable while the
+  engine stabilises) but has no release package and its Wayland/X11 GUI run is not verified; macOS
+  is unverified.
 - No HTTP/2 multiplexing (one TCP+TLS connection per segment, as IDM does) and no proxy/auth UI.
   Custom request headers in the UI are limited to `Referer`, `User-Agent` and `Cookie` (the local
   API accepts arbitrary headers).

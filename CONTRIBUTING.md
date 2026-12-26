@@ -44,7 +44,9 @@ blood build artery.ui_preview.main -o preview.exe
 ### Building on Linux
 
 The `linux` job in `.github/workflows/ci.yml` runs exactly this on `ubuntu-latest` (build + tests are
-green). Blood 0.0.23's clang invocation passes `-fno-gnu-inline-asm`, but `pkg/ui`'s Linux host uses
+green, but the job is currently **paused** while the engine stabilises: it only runs when the
+repository variable `ARTERY_CROSS_PLATFORM` is `"true"`). Blood 0.0.23's clang invocation passes
+`-fno-gnu-inline-asm`, but `pkg/ui`'s Linux host uses
 `__asm__` for its `.deplibs` section, so wrap clang in `BLOOD_CC` to strip that flag. Blood's Linux
 tarball extracts `blood`/`blood-dev` at the archive root (no `bin/` directory).
 
@@ -117,7 +119,7 @@ function return `0`/`-1` (failure) safely. Verify with `blood test artery/sys_te
 | Transfer adapters | `artery/rakuten.blood`, `artery/engine.blood` | more host adapters (Mega/Google Drive/OneDrive style links), catalog picker UI on top of `Snapshot.link_catalog`, parallel `/view` prefetch |
 | UI | `artery/ui_screen.blood`, `artery/ui_theme.blood` | column sorting, multi-select, per-row hover tooltips, keyboard navigation in the list, bulk pause/resume |
 | Persistence | `artery/engine.blood` (`PersistState`) | schema version field + migrations, crash-safe journaling, export/import of the queue |
-| Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** Linux builds + tests are green in CI — remaining: `tar.gz` release artifact and a real Wayland/X11 + Vulkan GUI run; macOS is unverified (Metal host build, release artifact, `open -R` check) |
+| Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** Linux builds + tests are green (CI jobs paused behind `ARTERY_CROSS_PLATFORM` for now) — remaining: `tar.gz` release artifact and a real Wayland/X11 + Vulkan GUI run; macOS is unverified (Metal host build, release artifact, `open -R` check) |
 | Benchmarks | `artery/bench.blood` | parallel host matrix, CSV output, automated comparison against `curl` |
 | Docs | `README.md`, `AGENTS.md`, `docs/` | more screenshots, GIFs, a comparison table vs other download managers |
 | Packaging | `.github/workflows/release.yml` | winget/scoop manifest, checksum file, zip bundle with README |
@@ -129,8 +131,9 @@ an existing one — the autopilot will label it and help scope it.
 
 1. Fork (or branch from `main` if you have write access): `feat/…`, `fix/…`, `docs/…`.
 2. Keep one logical change per PR; follow Conventional Commits.
-3. Run the checks above. CI (`.github/workflows/ci.yml`) runs the same on `windows-latest` and
-   `ubuntu-latest`.
+3. Run the checks above. CI (`.github/workflows/ci.yml`) currently runs the same on `windows-latest`
+   only; the Linux and macOS jobs are paused behind the `ARTERY_CROSS_PLATFORM` repository variable
+   (set it to `true` in Settings → Secrets and variables → Actions → Variables to re-enable them).
 4. Open the PR using the template. The autopilot will:
    - label it (`size/*`, `area/*`), welcome first-time contributors;
    - post an AI review when the `OPENAI_API_KEY` secret is configured;
@@ -157,7 +160,8 @@ an existing one — the autopilot will label it and help scope it.
 ## Testing expectations
 
 - **Pure tests** (`artery/engine_tests.blood`): no network, no filesystem, deterministic, fast.
-  `blood test artery/engine_tests.blood` must pass offline (and on Windows + Linux).
+  `blood test artery/engine_tests.blood` must pass offline (and on Windows + Linux when the
+  cross-platform CI jobs are enabled).
 - **Headless UI tests** (`artery/ui_tests.blood`): drive `artery.ui_screen` with `ui.Scene` +
   `ui.FakeShell`, assert emitted `artery.model.Command`s and visible text.
 - **Live checks** (`bench.exe`, `smoke.exe`): optional, need internet; use them to verify real
@@ -171,7 +175,7 @@ No third-party app or paid bot is required — everything is in `.github/workflo
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `ci.yml` | push to `main`, every PR, manual | Windows job: Blood 0.0.23 + clang → `pkg lock`, engine tests, UI tests, type-check, build, headless render, artifacts. Linux job: same checks + `artery-linux` build on `ubuntu-latest` |
+| `ci.yml` | push to `main`, every PR, manual | Windows job: Blood 0.0.23 + clang → `pkg lock`, engine tests, sys tests, UI tests, type-check, build, headless render, artifacts. Linux and macOS jobs run the same checks on `ubuntu-latest`/`macos-latest` but are **paused** behind the `ARTERY_CROSS_PLATFORM` repository variable (`true` re-enables them) |
 | `pr-autopilot.yml` | `pull_request_target`, review submitted | Path/size labels, one-time welcome comment for newcomers, marks owner PRs `automerge`; `changes_requested` review adds `needs-changes` (blocks auto-merge), `approved` clears it |
 | `ai-review.yml` | PR opened/synchronized, manual | Runs an AI reviewer (OpenAI Codex Action, read-only sandbox, `AGENTS.md` as contract), posts/updates one review comment with a verdict, sets/clears `needs-changes` |
 | `agent-commands.yml` | PR comment `/agent …` (owner/collaborator) | `/agent review`, `/agent explain`, `/agent tests` (installs Blood on Linux and runs the checks), `/agent fix` (edits the PR branch, verifies, commits and pushes), or any custom read-only instruction |
