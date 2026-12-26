@@ -96,6 +96,19 @@ Results of the last full run are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 | `blood_artery_register_protocol` | Register the `artery://` protocol handler |
 | `blood_artery_hash_file` | Stream a file through SHA-256/SHA-512/SHA-1/MD5 in 64 KiB chunks (`native/hash.c`) |
 | `blood_artery_free_space` | Free bytes available on the volume containing a path (`u64`, 0 on error) |
+| `blood_artery_set_registry_string` | Set a `REG_SZ` under `HKCU` (Windows; native-messaging host registration) |
+| `blood_artery_delete_registry_key` | Delete a key under `HKCU` (Windows; native-host uninstall) |
+| `blood_artery_spawn_detached` | Launch the Artery executable detached from the caller (`CreateProcessW` / `fork`+`execv`) |
+
+The browser native-messaging host (`artery/native_host.blood`) builds on these: `--install-native-host`
+writes the `com.artery.host` manifests (`allowed_origins` pinned to the extension's fixed ID
+derived from `manifest.json`'s `key`) and registers them (registry on Windows, `NativeMessagingHosts`
+folders on Linux/macOS); `--native-host` speaks Chrome's 4-byte little-endian length + JSON stdio
+framing and launches Artery on `{"type":"launch"}`. The pure helpers (`encode_native_message`,
+`decode_native_message`, manifest builders, path/registry-key lists, `extension_id_from_hex`) are
+covered by `artery/engine_tests.blood`. To regenerate the extension key pair: `openssl genrsa 2048`,
+`openssl rsa -pubout -outform DER | base64 -w0` → `manifest.json` `key`; the extension ID is the
+first 32 hex chars of SHA-256 of that DER, mapped `0-9a-f` → `a-p`.
 
 ABI conventions: strings are passed as UTF-8 `(const uint8_t* ptr, size_t len)` (Blood coerces
 `str` to `[u8]` for the extern service); booleans return `i32` (`0`/`1`); `clipboard_text` writes

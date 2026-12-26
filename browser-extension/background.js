@@ -118,6 +118,69 @@ async function discover() {
   return null;
 }
 
+// ── Native-messaging auto-launch ─────────────────────────────────────────────
+// When Artery is not running, ask the com.artery.host native host (installed once with
+// `artery.exe --install-native-host`) to start it. Attempts are throttled so a missing host or a
+// failed launch never turns into a spawn loop.
+const NATIVE_HOST = "com.artery.host";
+const NATIVE_LAUNCH_COOLDOWN_MS = 6000;
+let nativeLaunchAt = 0;
+
+function notRunningHint(hostMissing) {
+  return hostMissing
+    ? "Run `artery.exe --install-native-host` once so the extension can start Artery automatically, or start artery.exe manually."
+    : "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect.";
+}
+
+function nativeLaunchOnce() {
+  return new Promise((resolve) => {
+    let port;
+    try {
+      port = chrome.runtime.connectNative(NATIVE_HOST);
+    } catch (e) {
+      resolve({ ok: false, missing: true, error: String(e && e.message ? e.message : e) });
+      return;
+    }
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        port.disconnect();
+      } catch (e) {
+        // already disconnected
+      }
+      resolve(res);
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: "native host timed out" }), 12000);
+    port.onMessage.addListener((msg) => {
+      if (msg && msg.ok) finish({ ok: true, port: msg.port, paired: !!msg.paired, already: !!msg.already });
+      else finish({ ok: false, error: (msg && msg.error) || "native host launch failed" });
+    });
+    port.onDisconnect.addListener(() => {
+      const le = chrome.runtime.lastError;
+      const err = le && le.message ? le.message : "native host disconnected";
+      finish({ ok: false, missing: /not found|native messaging host/i.test(err), error: err });
+    });
+    try {
+      port.postMessage({ type: "launch" });
+    } catch (e) {
+      finish({ ok: false, missing: true, error: String(e && e.message ? e.message : e) });
+    }
+  });
+}
+
+// Tries to start Artery through the native host (throttled). Returns { ok, missing, error }.
+async function tryNativeLaunch() {
+  const now = Date.now();
+  if (now - nativeLaunchAt < NATIVE_LAUNCH_COOLDOWN_MS) return { ok: false, cached: true };
+  nativeLaunchAt = now;
+  const res = await nativeLaunchOnce();
+  if (!res.ok) nativeLaunchAt = now - NATIVE_LAUNCH_COOLDOWN_MS + 2000; // retry sooner after a failure
+  return res;
+}
+
 async function pair(port) {
   const manifest = chrome.runtime.getManifest();
   const body = JSON.stringify({
@@ -139,8 +202,8 @@ async function pair(port) {
     );
     j = await r.json().catch(() => null);
   } catch (e) {
-    await setError("Artery is not running", "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect.");
-    return { ok: false, error: "Artery is not running" };
+    await setError("Artery is not running", notRunningHint(false));
+    return { ok: false, error: "Artery is not running", hint: notRunningHint(false) };
   }
   if (r.ok && j && j.ok && j.token) {
     const outPort = j.port || port;
@@ -159,10 +222,23 @@ async function pair(port) {
 async function ensureConnection(force = false) {
   const cfg = await getConfig();
   if (!force && cfg.port && cfg.token) return { ok: true, port: cfg.port, token: cfg.token };
-  const found = await discover();
+  let found = await discover();
+  let hostMissing = false;
   if (!found) {
-    await setError("Artery is not running", "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect.");
-    return { ok: false, error: "Artery is not running" };
+    // Not running: ask the native host to launch Artery, then rediscover for a few seconds.
+    const launched = await tryNativeLaunch();
+    hostMissing = !!launched.missing;
+    if (launched.ok || launched.already) {
+      for (let i = 0; i < 12 && !found; i++) {
+        found = await discover();
+        if (!found) await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+    if (!found) {
+      const hint = notRunningHint(hostMissing);
+      await setError("Artery is not running", hint);
+      return { ok: false, error: "Artery is not running", hint };
+    }
   }
   return pair(found.port);
 }
@@ -197,8 +273,8 @@ async function apiPost(path, payload, forceFirst = false) {
         if (!conn.ok) return { ok: false, error: conn.error || "not connected" };
         continue;
       }
-      await setError("Artery is not running", "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect.");
-      return { ok: false, error: "Artery is not running" };
+      await setError("Artery is not running", notRunningHint(false));
+      return { ok: false, error: "Artery is not running", hint: notRunningHint(false) };
     }
   }
   return { ok: false, error: "request failed" };

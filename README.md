@@ -224,7 +224,10 @@ Command line: `artery.exe --help` lists all flags. `artery.exe https://example.c
 exits, or starts the UI and queues it when no instance is running (`--limit-kbps` sets a per-task
 speed limit, `--sha256` verifies the finished file, `--start-at` schedules the download: an
 absolute epoch in milliseconds or `+Nm` for N minutes from now).
-`artery.exe --history [--limit N]` prints the last N finished jobs (default 20) from `history.json`
+`artery.exe --install-native-host` / `--uninstall-native-host` register or remove the browser
+native-messaging host (auto-launch); `artery.exe --native-host` runs that host on stdio (started by
+Chrome/Firefox, not by hand). `artery.exe --history [--limit N]` prints the last N finished jobs
+(default 20) from `history.json`
 as `YYYY-MM-DD HH:MM:SS  Status  Size  name  -> path` (UTC, with the error in parentheses when
 present). `artery.exe --api-only` runs the engine and local API with no window.
 
@@ -451,6 +454,39 @@ Security: the API binds to loopback only; the token must match exactly (`401` ot
 without `Origin` (curl, scripts) are allowed with a valid token. Cookies are never echoed back and
 never written to the log.
 
+### Auto-launch with a native messaging host (optional)
+
+The extension can start Artery itself when you click **Download with Artery** and nothing is
+listening. Run once (per user):
+
+```bash
+artery.exe --install-native-host
+```
+
+On Windows this writes `%LOCALAPPDATA%\Artery\native-host\com.artery.host.json` (Chrome/Edge/
+Chromium/Brave, `allowed_origins` pinned to the extension's fixed ID) and
+`com.artery.host-firefox.json` (Firefox, `allowed_extensions: ["artery@tethor.dev"]`), then registers
+them under `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.artery.host`,
+`HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.artery.host`,
+`HKCU\Software\Chromium\NativeMessagingHosts\com.artery.host`,
+`HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.artery.host` and
+`HKCU\Software\Mozilla\NativeMessagingHosts\com.artery.host` (default value = manifest path). On
+Linux/macOS it writes the same manifests into `~/.config/google-chrome/NativeMessagingHosts/`,
+`~/.config/chromium/NativeMessagingHosts/`, `~/.mozilla/native-messaging-hosts/` (or the
+`~/Library/Application Support/...` equivalents on macOS). `artery.exe --uninstall-native-host`
+removes the manifests and registry keys.
+
+How it works: when the extension cannot discover Artery it connects to `com.artery.host`
+(`chrome.runtime.connectNative`) and sends `{"type":"launch"}`. `artery.exe --native-host` (the
+stdio host Chrome starts) checks `api.json` + `/v1/health`; if Artery is already running it answers
+`{"ok":true,"port":<p>,"paired":<bool>,"already":true}`, otherwise it starts `artery.exe` detached,
+waits up to 10 s for `/v1/health` and answers `{"ok":true,"port":<p>,"paired":<bool>}`. The
+extension then re-discovers and pairs. If the host is not installed the extension keeps the
+"Artery is not running" error and its hint tells you to run `artery.exe --install-native-host`.
+Security: the manifest pins the extension origin (`chrome-extension://<id>/`) and the host only
+launches the local Artery executable and reports its loopback port/pairing state — it never accepts
+URLs or file paths from the browser.
+
 ### Automatic pairing (no token copying)
 
 The browser extension pairs itself: it discovers the API on `127.0.0.1:17890..17899` and calls
@@ -520,9 +556,12 @@ curl -s -X POST http://127.0.0.1:17890/v1/add \
 
 [`browser-extension/`](browser-extension/) is a plain MV3 extension (no build step):
 
-1. Start Artery (`artery.exe` or `artery.exe --api-only`).
+1. Start Artery (`artery.exe` or `artery.exe --api-only`). Optionally run
+   `artery.exe --install-native-host` once so the extension can start Artery by itself later
+   (see [Auto-launch with a native messaging host](#auto-launch-with-a-native-messaging-host-optional)).
 2. Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click
-   **Load unpacked** and pick `browser-extension/`.
+   **Load unpacked** and pick `browser-extension/` (the manifest pins a `key`, so the extension ID
+   is fixed across unpacked installs and matches the native host manifest).
 3. Click the toolbar icon → **Connect**. No token copying: the extension discovers the port and
    pairs automatically (the options page also connects on first open).
 

@@ -225,3 +225,83 @@ uint64_t blood_artery_free_space(const uint8_t* path, size_t path_len) {
     free(w);
     return result;
 }
+
+// Sets a REG_SZ value under HKCU\`key_path` (value_name empty = the key's default value).
+// Returns 1 on success.
+int32_t blood_artery_set_registry_string(const uint8_t* key_path, size_t key_len, const uint8_t* value_name, size_t name_len, const uint8_t* data, size_t data_len) {
+    wchar_t* k = utf8_to_wide(key_path, key_len);
+    wchar_t* n = utf8_to_wide(value_name, name_len);
+    wchar_t* d = utf8_to_wide(data, data_len);
+    if (!k || !k[0] || !d) {
+        free(k);
+        free(n);
+        free(d);
+        return 0;
+    }
+    HKEY key = NULL;
+    int ok = 0;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, k, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL) == ERROR_SUCCESS) {
+        ok = set_reg_sz(key, (n && n[0]) ? n : NULL, d) ? 1 : 0;
+        RegCloseKey(key);
+    }
+    free(k);
+    free(n);
+    free(d);
+    return ok;
+}
+
+// Deletes `key_path` under HKCU. Returns 1 when the key was deleted or did not exist.
+int32_t blood_artery_delete_registry_key(const uint8_t* key_path, size_t key_len) {
+    wchar_t* k = utf8_to_wide(key_path, key_len);
+    if (!k || !k[0]) {
+        free(k);
+        return 0;
+    }
+    LONG r = RegDeleteKeyW(HKEY_CURRENT_USER, k);
+    int ok = (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND) ? 1 : 0;
+    free(k);
+    return ok;
+}
+
+// Launches `exe_path` detached from this process (no inherited console). `args` is an optional
+// command-line string (UTF-8, may be empty). Returns 1 on success.
+int32_t blood_artery_spawn_detached(const uint8_t* exe_path, size_t exe_len, const uint8_t* args, size_t args_len) {
+    wchar_t* exe = utf8_to_wide(exe_path, exe_len);
+    wchar_t* a = utf8_to_wide(args, args_len);
+    if (!exe || !exe[0]) {
+        free(exe);
+        free(a);
+        return 0;
+    }
+    size_t el = wcslen(exe);
+    size_t al = (a && a[0]) ? wcslen(a) : 0;
+    wchar_t* cmd = (wchar_t*)malloc((el + al + 8) * sizeof(wchar_t));
+    if (!cmd) {
+        free(exe);
+        free(a);
+        return 0;
+    }
+    size_t p = 0;
+    cmd[p++] = L'"';
+    for (size_t i = 0; i < el; i++) cmd[p++] = exe[i];
+    cmd[p++] = L'"';
+    if (al > 0) {
+        cmd[p++] = L' ';
+        for (size_t i = 0; i < al; i++) cmd[p++] = a[i];
+    }
+    cmd[p] = L'\0';
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    int ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS, NULL, NULL, &si, &pi) ? 1 : 0;
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    free(cmd);
+    free(exe);
+    free(a);
+    return ok;
+}

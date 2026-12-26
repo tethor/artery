@@ -40,15 +40,25 @@ token automatically.
 ## Install (Chrome / Edge / Brave)
 
 1. Start Artery: `artery.exe` (desktop UI) or `artery.exe --api-only` (no window).
-2. Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click
-   **Load unpacked** and pick this `browser-extension/` directory.
-3. Click the toolbar icon → **Connect** (or open **Options**; it connects automatically on first
-   open). The card shows `Connected to Artery 0.3.0 (port 17890)`.
+2. **Optional — let the extension launch Artery for you**: run `artery.exe --install-native-host`
+   once. It writes the `com.artery.host` native-messaging manifest (pinned to this extension's ID
+   `jhloablmkhkpcfibnfhldjmhkgmaakdd`; `artery@tethor.dev` for Firefox) and registers it under the
+   Chrome/Edge/Chromium/Brave/Firefox native-messaging registry keys (or the per-user
+   `NativeMessagingHosts` folders on Linux/macOS). `artery.exe --uninstall-native-host` removes it.
+3. Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click
+   **Load unpacked** and pick this `browser-extension/` directory. The manifest pins a `key`, so
+   the extension ID is stable across unpacked installs.
+4. Click the toolbar icon → **Connect** (or open **Options**; it connects automatically on first
+   open). The card shows `Connected to Artery 0.4.0 (port 17890)`.
 4. Download something in the browser (or right-click a link) and it appears in Artery.
 
 The pairing survives restarts of both Artery and the browser; after an Artery restart the extension
 re-pairs on the first request (`401` → discover + pair → retry), so you normally never touch it
-again. If you ever see "Another browser extension is already paired", reset with
+again. When Artery is **not running** and the native host is installed, the extension connects to
+`com.artery.host`, sends `{"type":"launch"}` and waits up to ~12 s for the host to start
+`artery.exe`, wait for `/v1/health` and report the port — then it discovers and pairs as usual
+(attempts are throttled for a few seconds to avoid loops). Without the host you keep the
+"Artery is not running" error and its hint tells you to run `artery.exe --install-native-host`. If you ever see "Another browser extension is already paired", reset with
 `artery.exe --unpair` or **Reset pairing** on the options page.
 
 ## Firefox
@@ -56,8 +66,9 @@ again. If you ever see "Another browser extension is already paired", reset with
 Firefox MV3 support differs slightly:
 
 - In `manifest.json`, replace `"background": { "service_worker": "background.js" }` with
-  `"background": { "scripts": ["background.js"] }`, and add
-  `"browser_specific_settings": { "gecko": { "id": "artery-download-helper@local" } }`.
+  `"background": { "scripts": ["background.js"] }`. The gecko id (`artery@tethor.dev`) is already
+  pinned in `browser_specific_settings`; run `artery.exe --install-native-host` to register the
+  Firefox native-messaging manifest (`allowed_extensions: ["artery@tethor.dev"]`).
 - `chrome.*` APIs work in Firefox (it also exposes `browser.*`).
 - `chrome.downloads.erase`, `chrome.action.setBadgeText`, `chrome.notifications.create` and
   `chrome.scripting.executeScript` are supported.
@@ -70,7 +81,7 @@ and pick `manifest.json`.
 
 | Symptom | What to do |
 | --- | --- |
-| Popup says "Not connected — Artery is not running" | Start `artery.exe` or `artery.exe --api-only`, then click **Connect**. |
+| Popup says "Not connected — Artery is not running" | Start `artery.exe` or `artery.exe --api-only`, then click **Connect** — or run `artery.exe --install-native-host` once so the extension can start Artery automatically. |
 | Popup says "ALREADY_PAIRED" | Run `artery.exe --unpair` (or **Reset pairing**) and click **Connect**. |
 | Download sits in the browser instead of Artery | Enable **Intercept browser downloads** in the popup/options. |
 | Nothing works and you want details | `artery.exe --doctor` prints OK/FAIL checks (API, pairing, jobs, log tail); `artery.exe --logs --tail 50` prints recent log lines. |
@@ -100,4 +111,8 @@ and pick `manifest.json`.
   echoes the token to web pages.
 - Cookies are forwarded only to Artery on loopback and are never echoed back in API responses or
   written to the log.
+- The native host (`com.artery.host`) manifest pins `allowed_origins: ["chrome-extension://<fixed
+  id>/"]` (or `allowed_extensions` for Firefox). The host only answers `ping`, reports the loopback
+  port/pairing state and launches the local `artery.exe`; it accepts no URLs, paths or commands
+  from the browser.
 - Only download content you are entitled to.
