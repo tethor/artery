@@ -1,0 +1,333 @@
+/// HLS (HTTP Live Streaming) playlist parsing and naming helpers.
+///
+/// Supported: VOD and live (record-until-ENDLIST/cancel) media playlists, master playlists with
+/// variant selection (highest BANDWIDTH) and an optional default AUDIO rendition (saved as a
+/// separate `.audio.m4a`/`.aac` file), `#EXT-X-MAP` init segments (fMP4 passthrough), and
+/// `#EXT-X-BYTERANGE` segments. Not supported: encrypted playlists (`AES-128`/`SAMPLE-AES`),
+/// re-encoding/muxing, and `#EXT-X-DISCONTINUITY` remuxing (segments are concatenated as-is).
+namespace artery.hls
+
+@derive(Eq, Show) pub struct HlsSegment {
+    pub url: str
+    pub duration_ms: u64,
+    /// `(length, offset)` from `#EXT-X-BYTERANGE`.
+    pub byte_range: Option<(u64, u64)>,
+}
+
+@derive(Eq, Show) pub struct MediaPlaylist {
+    pub segments: Vec<HlsSegment>,
+    /// `#EXT-X-MAP` init segment URL (`""` when absent).
+    pub init: str,
+    /// First non-`NONE` `#EXT-X-KEY` METHOD (`""` when unencrypted).
+    pub encrypted: str,
+    /// True when the playlist has no `#EXT-X-ENDLIST` (live/event stream).
+    pub live: bool,
+    pub target_duration_ms: u64,
+}
+
+@derive(Eq, Show) pub struct HlsVariant {
+    pub url: str,
+    pub bandwidth: u64,
+    pub resolution: str,
+}
+
+@derive(Eq, Show) pub struct HlsRendition {
+    pub kind: str,
+    pub group_id: str,
+    pub name: str,
+    pub default: bool,
+    pub url: str,
+}
+
+@derive(Eq, Show) pub struct MasterPlaylist {
+    pub variants: Vec<HlsVariant>,
+    pub audio: Vec<HlsRendition>,
+}
+
+// ───────────────────────────── detection & URI helpers ─────────────────────────────
+
+/// True when the URL path (ignoring query/fragment) ends with `.m3u8`.
+pub fn is_hls_url(url: str) -> bool {
+    let u = std.text.trim(url)
+    let q = std.text.find(u, "?") catch { _ => u.len() }
+    let h = std.text.find(u, "#") catch { _ => u.len() }
+    let end = if q < h { q } else { h }
+    let clean = u[0..end]
+    if clean.len() < 5u64 { return false }
+    let tail = clean[clean.len() - 5u64..clean.len()]
+    let lower = ""
+    let b: [u8] = tail
+    for i in 0..tail.len() {
+        let c = b[i]
+        std.text.push_byte(mut lower, if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    lower == ".m3u8"
+}
+
+/// True for the HLS media types (`application/vnd.apple.mpegurl`, `application/x-mpegurl`,
+/// `audio/mpegurl`), ignoring parameters such as `; charset=utf-8`.
+pub fn is_hls_content_type(ct: str) -> bool {
+    let lower = ""
+    let b: [u8] = std.text.trim(ct)
+    for i in 0..b.len() {
+        let c = b[i]
+        std.text.push_byte(mut lower, if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    std.text.contains(lower, "application/vnd.apple.mpegurl") || std.text.contains(lower, "application/x-mpegurl") || std.text.contains(lower, "audio/mpegurl") || std.text.contains(lower, "application/mpegurl")
+}
+
+/// Removes `.` and `..` segments from the path of an absolute URL (keeps the scheme://host).
+fn normalize_url(u: str) -> str {
+    let scheme_pos = std.text.find(u, "://") catch { _ => return u.clone() }
+    let after = scheme_pos + 3u64
+    let host_end = std.text.find_from(u, "/", after) catch { _ => return u.clone() }
+    let prefix = u[0..host_end]
+    let path = u[host_end..u.len()]
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    let len = path.len()
+    let guard: u64 = 0
+    while pos <= len && guard < 4096u64 {
+        let slash = std.text.find_from(path, "/", pos) catch { _ => len }
+        let seg = path[pos..slash]
+        if seg == ".." {
+            if out.len() > 0 {
+                let _ = out.remove(out.len() - 1u64) catch { _ => "" }
+            }
+        } else if seg != "." && seg.len() > 0 {
+            out.push(seg.clone())
+        }
+        if slash >= len { break }
+        pos = slash + 1u64
+        guard += 1u64
+    }
+    let res = prefix.clone()
+    for s in out { std.text.push(mut res, "/${s}") }
+    res
+}
+
+/// Resolves `uri` against `base_url` (absolute, root-relative, protocol-relative or relative to
+/// the directory of `base_url`), normalizing `.`/`..` path segments.
+pub fn resolve_uri(base_url: str, uri: str) -> str {
+    let u = std.text.trim(uri)
+    if u.starts_with("http://") || u.starts_with("https://") { return normalize_url(u) }
+    let scheme_pos = std.text.find(base_url, "://") catch { _ => return u.clone() }
+    let after = scheme_pos + 3u64
+    let host_end = std.text.find_from(base_url, "/", after) catch { _ => base_url.len() }
+    if u.starts_with("//") { return normalize_url("${base_url[0..scheme_pos]}:${u}") }
+    if u.starts_with("/") { return normalize_url("${base_url[0..host_end]}${u}") }
+    let path_end = std.text.find(base_url, "?") catch { _ => base_url.len() }
+    let slash = std.text.rfind(base_url[0..path_end], "/") catch { _ => host_end }
+    if slash < after { return normalize_url("${base_url[0..host_end]}/${u}") }
+    normalize_url("${base_url[0..slash + 1u64]}${u}")
+}
+
+/// Reads `KEY=value` (quoted or bare, comma-separated) from an attribute list.
+pub fn attr_get(attrs: str, key: str) -> str {
+    let n = attrs.len()
+    let klen = key.len()
+    let i: u64 = 0
+    while i < n {
+        let at_start = i == 0u64 || attrs.byte(i - 1u64) == 44u8
+        if at_start && i + klen + 1u64 <= n && attrs.byte(i + klen) == 61u8 && attrs[i..i + klen] == key {
+            let vstart = i + klen + 1u64
+            if vstart < n && attrs.byte(vstart) == 34u8 {
+                let vend = std.text.find_from(attrs, "\"", vstart + 1u64) catch { _ => n }
+                return attrs[vstart + 1u64..vend].clone()
+            }
+            let comma = std.text.find_from(attrs, ",", vstart) catch { _ => n }
+            return std.text.trim(attrs[vstart..comma]).clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn parse_duration_ms(raw: str) -> u64 {
+    let s = std.text.trim(raw)
+    let dot = std.text.find(s, ".") catch { _ => s.len() }
+    let whole = std.text.parse_u64(s[0..dot]) catch { _ => 0u64 }
+    let frac_ms = 0u64
+    if dot < s.len() {
+        let frac = s[dot + 1u64..s.len()]
+        let d0 = if frac.len() > 0u64 && frac.byte(0) >= 48u8 && frac.byte(0) <= 57u8 { (frac.byte(0) - 48u8).to_u64() } else { 0u64 }
+        let d1 = if frac.len() > 1u64 && frac.byte(1) >= 48u8 && frac.byte(1) <= 57u8 { (frac.byte(1) - 48u8).to_u64() } else { 0u64 }
+        let d2 = if frac.len() > 2u64 && frac.byte(2) >= 48u8 && frac.byte(2) <= 57u8 { (frac.byte(2) - 48u8).to_u64() } else { 0u64 }
+        frac_ms = d0 * 100u64 + d1 * 10u64 + d2
+    }
+    whole * 1000u64 + frac_ms
+}
+
+// ───────────────────────────── playlists ─────────────────────────────
+
+/// Parses a master (multivariant) playlist: `#EXT-X-STREAM-INF` variants and `#EXT-X-MEDIA`
+/// renditions (renditions without a `URI` are skipped).
+pub fn parse_master_playlist(text: str, base_url: str) -> MasterPlaylist {
+    let variants: Vec<HlsVariant> = []
+    let audio: Vec<HlsRendition> = []
+    let pending_bandwidth: u64 = 0
+    let pending_res = ""
+    let has_pending = false
+    let pos: u64 = 0
+    let len = text.len()
+    while pos < len {
+        let nl = std.text.find_from(text, "\n", pos) catch { _ => len }
+        let line = std.text.trim(text[pos..nl])
+        pos = if nl < len { nl + 1u64 } else { len }
+        if line.len() == 0 { continue }
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            let attrs = line[18..line.len()]
+            pending_bandwidth = std.text.parse_u64(attr_get(attrs, "BANDWIDTH")) catch { _ => 0u64 }
+            pending_res = attr_get(attrs, "RESOLUTION").clone()
+            has_pending = true
+        } else if line.starts_with("#EXT-X-MEDIA:") {
+            let attrs = line[13..line.len()]
+            let url_raw = attr_get(attrs, "URI")
+            if url_raw.len() > 0 {
+                audio.push(HlsRendition {
+                    kind: attr_get(attrs, "TYPE").clone(),
+                    group_id: attr_get(attrs, "GROUP-ID").clone(),
+                    name: attr_get(attrs, "NAME").clone(),
+                    default: attr_get(attrs, "DEFAULT") == "YES",
+                    url: resolve_uri(base_url, url_raw),
+                })
+            }
+        } else if !line.starts_with("#") && has_pending {
+            variants.push(HlsVariant { url: resolve_uri(base_url, line), bandwidth: pending_bandwidth, resolution: pending_res.clone() })
+            has_pending = false
+            pending_bandwidth = 0
+            pending_res = ""
+        }
+    }
+    MasterPlaylist { variants, audio }
+}
+
+/// Picks the highest-BANDWIDTH variant (first on ties).
+pub fn pick_variant(master: MasterPlaylist) -> Option<HlsVariant> {
+    if master.variants.len() == 0 { return Option.None }
+    let best_idx: u64 = 0
+    let i: u64 = 1
+    while i < master.variants.len() {
+        if master.variants[i].bandwidth > master.variants[best_idx].bandwidth { best_idx = i }
+        i += 1u64
+    }
+    Option.Some(master.variants[best_idx].clone())
+}
+
+/// Picks the default AUDIO rendition with a URI, falling back to the first AUDIO rendition.
+pub fn pick_audio(master: MasterPlaylist) -> Option<HlsRendition> {
+    let i: u64 = 0
+    while i < master.audio.len() {
+        if master.audio[i].kind == "AUDIO" && master.audio[i].default && master.audio[i].url.len() > 0 {
+            return Option.Some(master.audio[i].clone())
+        }
+        i += 1u64
+    }
+    let j: u64 = 0
+    while j < master.audio.len() {
+        if master.audio[j].kind == "AUDIO" && master.audio[j].url.len() > 0 {
+            return Option.Some(master.audio[j].clone())
+        }
+        j += 1u64
+    }
+    Option.None
+}
+
+/// Parses a media playlist into ordered segments. `live` is true unless `#EXT-X-ENDLIST` was
+/// seen; a non-`NONE` `#EXT-X-KEY` METHOD is reported in `encrypted`.
+pub fn parse_media_playlist(text: str, base_url: str) -> MediaPlaylist {
+    let segments: Vec<HlsSegment> = []
+    let init = ""
+    let encrypted = ""
+    let live = true
+    let target_ms: u64 = 0
+    let pending_dur: u64 = 0
+    let pending_range: Option<(u64, u64)> = Option<(u64, u64)>.None
+    let prev_end: u64 = 0
+    let pos: u64 = 0
+    let len = text.len()
+    while pos < len {
+        let nl = std.text.find_from(text, "\n", pos) catch { _ => len }
+        let line = std.text.trim(text[pos..nl])
+        pos = if nl < len { nl + 1u64 } else { len }
+        if line.len() == 0 { continue }
+        if line.starts_with("#EXT-X-TARGETDURATION:") {
+            let secs = std.text.parse_u64(std.text.trim(line[22..line.len()])) catch { _ => 0u64 }
+            target_ms = secs * 1000u64
+        } else if line.starts_with("#EXT-X-MAP:") {
+            let uri = attr_get(line[11..line.len()], "URI")
+            if uri.len() > 0 && init.len() == 0 { init = resolve_uri(base_url, uri) }
+        } else if line.starts_with("#EXT-X-KEY:") {
+            let method = attr_get(line[11..line.len()], "METHOD")
+            if method.len() > 0 && method != "NONE" && encrypted.len() == 0 { encrypted = method.clone() }
+        } else if line.starts_with("#EXT-X-BYTERANGE:") {
+            let spec = line[17..line.len()]
+            let at = std.text.find(spec, "@") catch { _ => spec.len() }
+            let n = std.text.parse_u64(spec[0..at]) catch { _ => 0u64 }
+            let off = if at < spec.len() { std.text.parse_u64(spec[at + 1u64..spec.len()]) catch { _ => prev_end } } else { prev_end }
+            pending_range = Option.Some((n, off))
+            prev_end = off + n
+        } else if line.starts_with("#EXTINF:") {
+            let rest = line[8..line.len()]
+            let comma = std.text.find(rest, ",") catch { _ => rest.len() }
+            pending_dur = parse_duration_ms(rest[0..comma])
+        } else if line == "#EXT-X-ENDLIST" {
+            live = false
+        } else if !line.starts_with("#") {
+            segments.push(HlsSegment { url: resolve_uri(base_url, line), duration_ms: pending_dur, byte_range: pending_range.clone() })
+            pending_dur = 0
+            pending_range = Option<(u64, u64)>.None
+        }
+    }
+    MediaPlaylist { segments, init, encrypted, live, target_duration_ms: target_ms }
+}
+
+// ───────────────────────────── output naming ─────────────────────────────
+
+fn sanitize_name(raw: str) -> str {
+    let out = ""
+    let bytes: [u8] = raw
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = bytes[i]
+        let bad = b < 32u8 || b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8
+        if bad {
+            if i > run_start { std.text.push(mut out, raw[run_start..i]) }
+            std.text.push_byte(mut out, 95u8)
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < raw.len() { std.text.push(mut out, raw[run_start..raw.len()]) }
+    std.text.trim(out).clone()
+}
+
+/// Output file name for an HLS stream: the playlist name without `.m3u8`, plus `.mp4` when an
+/// `#EXT-X-MAP` init segment is present (fMP4) or `.ts` otherwise (MPEG-TS). Empty/invalid stems
+/// become `stream`.
+pub fn output_name(playlist_url: str, has_init: bool) -> str {
+    let u = std.text.trim(playlist_url)
+    let q = std.text.find(u, "?") catch { _ => u.len() }
+    let h = std.text.find(u, "#") catch { _ => u.len() }
+    let end = if q < h { q } else { h }
+    let clean = u[0..end]
+    let slash = std.text.rfind(clean, "/") catch { _ => clean.len() }
+    let base = if slash < clean.len() { clean[slash + 1u64..clean.len()] } else { clean }
+    let dot = std.text.rfind(base, ".") catch { _ => base.len() }
+    let stem_raw = if dot > 0u64 && dot < base.len() { base[0..dot] } else { base }
+    let stem = sanitize_name(stem_raw)
+    let s = if stem.len() == 0 { "stream".clone() } else { stem }
+    if has_init { "${s}.mp4" } else { "${s}.ts" }
+}
+
+/// File name for the optional audio rendition of a video stream (`<stem>.audio.m4a` or `.aac`).
+pub fn audio_output_name(video_path: str, has_init: bool) -> str {
+    let slash = std.text.rfind(video_path, "/") catch { _ => video_path.len() }
+    let bs = std.text.rfind(video_path, "\\") catch { _ => video_path.len() }
+    let sep = if slash < video_path.len() && (bs >= video_path.len() || slash > bs) { slash } else { bs }
+    let base = if sep < video_path.len() { video_path[sep + 1u64..video_path.len()] } else { video_path }
+    let dot = std.text.rfind(base, ".") catch { _ => base.len() }
+    let stem = if dot > 0u64 { base[0..dot] } else { base }
+    if has_init { "${stem}.audio.m4a" } else { "${stem}.audio.aac" }
+}

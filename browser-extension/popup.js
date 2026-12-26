@@ -88,7 +88,8 @@ function render() {
     name.textContent = fileName(link.url);
     const sub = document.createElement("div");
     sub.className = "sub";
-    sub.textContent = [link.label, link.size, link.url].filter(Boolean).join(" · ");
+    const isHls = /\.m3u8(\?|#|$)/i.test(link.url);
+    sub.textContent = [isHls ? "HLS" : "", link.label, link.size, link.url].filter(Boolean).join(" · ");
     meta.appendChild(name);
     meta.appendChild(sub);
     row.appendChild(cb);

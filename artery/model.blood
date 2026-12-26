@@ -15,6 +15,8 @@ namespace artery.model
 @derive(std.Json, Eq, Show) pub enum Source {
     Direct,
     Rakuten { key: str, transfer_id: str, user_id: str, server: str, path: str, size: u64 },
+    /// HLS stream recorded from `playlist_url` (VOD or live; resumes restart from scratch).
+    Hls { playlist_url: str },
 }
 
 @derive(std.Json) pub struct Settings {
