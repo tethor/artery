@@ -14,9 +14,10 @@ Artery is a native, multi-connection download manager (IDM-class) written 100% i
 artery/
   model.blood        Shared contract: Status, Settings (max_concurrent, speed_limit_kbps, ...), Header, DownloadView, SegmentView, Snapshot, Command
   engine.blood       Download engine: probe, segment planner, FIFO scheduler, global speed limit, filename dedupe, duplicate URLs, workers, retries, persistence, metrics
-  api.blood          Local loopback HTTP API (127.0.0.1:17890..17899, api.json token, /v1/health, /v1/add) + CLI handoff client
-  cli.blood          Pure CLI parser: Gui | ApiOnly | Add | Help | HeadlessRender, --add/--dir/--conns
-  engine_tests.blood Pure unit tests for engine helpers, CLI parsing and API validation (no network, no fs)
+  api.blood          Local loopback HTTP API (127.0.0.1:17890..17899, api.json token, /v1/health, /v1/add, /v1/resolve) + CLI handoff client
+  cli.blood          Pure CLI parser: Gui | ApiOnly | Add | Resolve | Help | HeadlessRender, --add/--dir/--conns/--resolve
+  rakuten.blood      Rakuten Drive transfer adapter: URL/JSON parsers, catalog fetch (query + paginated list), signed /view URLs
+  engine_tests.blood Pure unit tests for engine helpers, CLI parsing, API validation and Rakuten parsing (no network, no fs)
   ui_theme.blood     Design tokens (dark/light palettes), canvas icons, styled primitives, formatters
   ui_screen.blood    Pure UI state machine: UiState, Msg, draw, update, on_snapshot, take_commands
   ui_tests.blood     Headless interaction tests (ui.Scene + FakeShell)
@@ -73,8 +74,8 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 23 pure tests, < 10 s
-blood test artery/ui_tests.blood            # 11 headless UI interaction tests, < 10 s
+blood test artery/engine_tests.blood        # 34 pure tests, < 10 s
+blood test artery/ui_tests.blood            # 13 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
 ```
@@ -171,8 +172,24 @@ alignment or overflow before claiming the UI is done.
   `.AddRequest` ignore re-adds.
 - **CLI**: `artery/cli.blood` is pure (`parse_cli_args`, `usage_text`); `artery/main.blood` handles
   `--help`, `--api-only`, `--add`/positional URLs (`handoff_to_running` POSTs to a live instance, or
-  the UI starts and queues them), `--dir`, `--conns`, and passes `--headless-render`/`--frames`
-  through to the native UI host. Keep `--help` output in `usage_text`.
+  the UI starts and queues them), `--dir`, `--conns`, `--resolve <url>` (prints a Rakuten Drive
+  catalog and exits), and passes `--headless-render`/`--frames` through to the native UI host. A
+  Rakuten transfer link passed to `--add`/positionally prints the catalog + hint and never queues
+  every file. Keep `--help` output in `usage_text`.
+- **Rakuten Drive** (`artery/rakuten.blood`): pure helpers (`parse_transfer_url`, `parse_query_json`,
+  `parse_list_json`, `parse_view_json`, `basename`, `build_list_url`, `build_view_url`,
+  `format_catalog`) + IO (`fetch_catalog`, `view_url`, `view_for`, `http_request`). The API's
+  `/v1/resolve` and `/v1/add` (transfer URLs -> `indices`/`path`) and `Command.ResolveLink` /
+  `Command.AddResolved` / `Command.ClearCatalog` use it. `Job.source: Source` defaults to
+  `.Direct`; `Source.Rakuten { key, transfer_id, user_id, server, path, size }` is persisted instead
+  of the expiring signed URL, and `run_job` re-resolves via `view_for` before probing (plus one
+  requeue, at most twice via `Job.re_resolves`, when a probe/worker sees HTTP 403/410).
+  `Snapshot.link_catalog`/`link_catalog_error`/`link_catalog_url` expose the catalog to the UI
+  (picker UI is a separate PR; do not edit `ui_screen.blood` for engine-only changes).
+- **UTF-8 names**: `std.text.push_byte` requires bytes < 128. When sanitizing/lowercasing strings
+  that may contain non-ASCII UTF-8 (file names, directories, JSON), push ASCII runs with
+  `std.text.push` and only use `push_byte` for ASCII bytes (`sanitize_file_name`, `norm_dir`,
+  `basename`, `json_escape`, `percent_decode` all follow this).
 - **UI changes**: update the affected preview in `ui_preview.blood`, re-render the PNGs referenced by
   the README (`preview*.png`), and keep both dark and light themes working.
 - **Engine changes**: keep `plan_segments` pure and tested; keep retries bounded; never hold the core
