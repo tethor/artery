@@ -350,6 +350,7 @@ pub fn history_path_for(state_path: str) -> str {
 pub fn history_entry_from_job(j: Job) -> artery.model.HistoryEntry {
     let sk = match j.source {
         .Rakuten { .. } => "Rakuten".clone(),
+        .RakutenZip { .. } => "Rakuten ZIP".clone(),
         .Hls { .. } => "HLS".clone(),
         .Direct => "Direct".clone(),
     }
@@ -759,6 +760,64 @@ pub fn add_resolved_jobs(jobs: Vec<Job>, next_id: u64, catalog: artery.rakuten.C
             re_resolves: 0,
         })
         added += 1
+    }
+    ResolvedAdd { jobs: out, next_id: nid, added }
+}
+
+/// Finds an active bulk-ZIP job for the same Rakuten Drive transfer (`key`) in `dir`.
+pub fn find_duplicate_zip(jobs: Vec<Job>, key: str, dir: str) -> Option<u64> {
+    let d = norm_dir(dir)
+    for j in jobs {
+        let active = j.status == .Queued || j.status == .Connecting || j.status == .Downloading || j.status == .Paused
+        if !active || norm_dir(j.dir) != d { continue }
+        if j.source is .RakutenZip { key: k, .. } {
+            if k == key { return Option.Some(j.id) }
+        }
+    }
+    Option.None
+}
+
+/// Builds a single bulk-ZIP job for a Rakuten Drive transfer (`Source.RakutenZip`), skipping it
+/// when the same transfer is already active in `dir`. Pure: used by `Command.AddResolvedZip`.
+pub fn add_zip_job(jobs: Vec<Job>, next_id: u64, catalog: artery.rakuten.Catalog, url: str, dir: str, connections: u64, settings_dir: str, settings_conns: u64, now: u64) -> ResolvedAdd {
+    let out = jobs.clone()
+    let nid = next_id
+    let added: u64 = 0
+    let d = if dir.len() > 0 { dir.clone() } else { settings_dir.clone() }
+    let wanted = if connections < 1 { settings_conns } else { connections }
+    let conn = if wanted < 1 { 1 } else if wanted > 16 { 16 } else { wanted }
+    match find_duplicate_zip(out, catalog.key, d) {
+        .Some(_) => (),
+        .None => {
+            let id = nid
+            nid += 1
+            out.push(Job {
+                id,
+                url: url.clone(),
+                final_url: "",
+                file_name: "",
+                host: host_of(url),
+                dir: d.clone(),
+                path: "",
+                total: 0,
+                downloaded: 0,
+                status: .Queued,
+                error: "",
+                connections: conn,
+                segs: [],
+                added_ms: now,
+                completed_ms: 0,
+                resumable: false,
+                speed_bps: 0,
+                last_bytes: 0,
+                eta_s: 0,
+                cancel_gen: 0,
+                headers: artery.rakuten.headers(),
+                source: artery.model.Source.RakutenZip { key: catalog.key.clone(), transfer_id: catalog.transfer_id.clone(), user_id: catalog.user_id.clone(), server: catalog.server.clone() },
+                re_resolves: 0,
+            })
+            added += 1
+        },
     }
     ResolvedAdd { jobs: out, next_id: nid, added }
 }
@@ -2416,6 +2475,16 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                 },
             }
         },
+        .RakutenZip { key, transfer_id, user_id: _, server } => {
+            match artery.rakuten.zip_for(key, server, transfer_id) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    if !job_alive(core, job_id, gen) { return }
+                    fail_or_requeue(core, job_id, gen, e.message.clone(), false)
+                    return
+                },
+            }
+        },
         .Direct => url.clone(),
         .Hls { .. } => url.clone(),
     }
@@ -2423,7 +2492,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         .Ok(v) => v,
         .Err(e) => {
             if !job_alive(core, job_id, gen) { return }
-            fail_or_requeue(core, job_id, gen, e.message.clone(), source is .Rakuten { .. })
+            fail_or_requeue(core, job_id, gen, e.message.clone(), source is .Rakuten { .. } || source is .RakutenZip { .. })
             return
         },
     }
@@ -2442,7 +2511,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         run_hls_job(core, job_id, gen, p_final_url.clone(), headers.clone())
         return
     }
-    let src_kind = if source is .Rakuten { .. } { "Rakuten".clone() } else { "Direct".clone() }
+    let src_kind = if source is .Rakuten { .. } { "Rakuten".clone() } else if source is .RakutenZip { .. } { "Rakuten ZIP".clone() } else { "Direct".clone() }
     artery.log.write_event(core_log_path(core), "info", "engine", "job started", "{\"id\":${job_id},\"name\":\"${artery.log.json_escape(p_filename)}\",\"source\":\"${src_kind}\",\"total\":${p_total}}")
     // Decide destination path, file size and segment plan.
     let old_path = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
@@ -2711,7 +2780,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                 return
             }
         }
-        fail_or_requeue(core, job_id, gen, msg, source is .Rakuten { .. })
+        fail_or_requeue(core, job_id, gen, msg, source is .Rakuten { .. } || source is .RakutenZip { .. })
     }
 }
 
@@ -2781,6 +2850,7 @@ fn build_snapshot(c: Core) -> artery.model.Snapshot {
         for h in j.headers { hnames.push(h.name.clone()) }
         let sk = match j.source {
             .Rakuten { .. } => "Rakuten".clone(),
+            .RakutenZip { .. } => "Rakuten ZIP".clone(),
             .Hls { .. } => "HLS".clone(),
             .Direct => "Direct".clone(),
         }
@@ -3127,6 +3197,47 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                 added = out.added
             })
             artery.log.write_event(core_log_path(core), "info", "engine", "jobs queued", "{\"url\":\"${artery.log.json_escape(log_short_url(u, 120u64))}\",\"source\":\"Rakuten\",\"added\":${added}}")
+        },
+        .AddResolvedZip { url, dir, connections } => {
+            let u = std.text.trim(url)
+            let key = artery.rakuten.parse_transfer_url(u)
+            if key.len() == 0 { return }
+            let cached: Option<artery.rakuten.Catalog> = std.sync.Shared.with_mutex(core, |mut c: Core| -> Option<artery.rakuten.Catalog> {
+                match c.catalog {
+                    .Some(cat) => if cat.key == key { Option.Some(cat.clone()) } else { Option<artery.rakuten.Catalog>.None },
+                    .None => Option<artery.rakuten.Catalog>.None,
+                }
+            })
+            let cat = match cached {
+                .Some(cat) => cat,
+                .None => match artery.rakuten.fetch_catalog(u) {
+                    .Ok(cat) => cat,
+                    .Err(e) => {
+                        std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                            c.catalog_url = u.clone()
+                            c.catalog = Option<artery.rakuten.Catalog>.None
+                            c.catalog_error = e.message.clone()
+                            c.dirty = true
+                            c.version += 1
+                        })
+                        return
+                    },
+                },
+            }
+            let now = now_ms()
+            let added: u64 = 0
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                let out = add_zip_job(c.jobs.clone(), c.next_id, cat.clone(), u.clone(), dir.clone(), connections, c.settings.dir.clone(), c.settings.connections, now)
+                c.jobs = out.jobs
+                c.next_id = out.next_id
+                c.catalog_url = u.clone()
+                c.catalog = Option.Some(cat.clone())
+                c.catalog_error = ""
+                c.dirty = true
+                c.version += 1
+                added = out.added
+            })
+            artery.log.write_event(core_log_path(core), "info", "engine", "jobs queued", "{\"url\":\"${artery.log.json_escape(log_short_url(u, 120u64))}\",\"source\":\"Rakuten ZIP\",\"added\":${added}}")
         },
         .ClearCatalog => {
             std.sync.Shared.with_mutex(core, |mut c: Core| -> () {

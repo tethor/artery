@@ -64,6 +64,7 @@ pub enum Msg {
     PickerSelectAll
     PickerSelectNone
     PickerAdd
+    PickerAddZip
     PickerRetry
     PickerCancel
     SetMax(u64)
@@ -440,7 +441,8 @@ fn t_en(key: str) -> str {
         "picker.no_files" => "This transfer has no files."
         "picker.selected" => "{n} selected · {size}"
         "picker.add_one" => "Add 1 file ({size})"
-        "picker.add_many" => "Add {n} files ({size})"
+        "picker.add_many" => "Add {n} files ({size})",
+        "picker.add_zip" => "All as ZIP",
         "picker.expires" => "Expires {date}"
         "picker.summary_one" => "1 file · {size}"
         "picker.summary_many" => "{n} files · {size}"
@@ -760,7 +762,8 @@ fn t_es(key: str) -> str {
         "picker.no_files" => "Esta transferencia no tiene archivos."
         "picker.selected" => "{n} seleccionados · {size}"
         "picker.add_one" => "Añadir 1 archivo ({size})"
-        "picker.add_many" => "Añadir {n} archivos ({size})"
+        "picker.add_many" => "Añadir {n} archivos ({size})",
+        "picker.add_zip" => "Todo como ZIP",
         "picker.expires" => "Caduca el {date}"
         "picker.summary_one" => "1 archivo · {size}"
         "picker.summary_many" => "{n} archivos · {size}"
@@ -885,7 +888,7 @@ fn t_es(key: str) -> str {
 /// Every translation key (used by tests to assert both tables cover the full set).
 pub fn i18n_keys() -> Vec<str> {
     let keys: Vec<str> = []
-    let raw = "app.tag|nav.all|nav.active|nav.completed|nav.failed|lib.label|lib.folder|lib.history|lib.settings|appearance.label|theme.dark|theme.light|engine.online|engine.offline|common.close_dialog|common.free|top.search|top.new|top.connecting|top.idle|top.pill|top.match|top.all_one|top.all_many|top.active_sub|top.completed_one|top.completed_many|top.failed_one|top.failed_many|kpi.total_speed|kpi.active|kpi.session|kpi.peak|kpi.conns|kpi.queued|kpi.no_active|kpi.queued_paused|kpi.paused|kpi.no_queue|kpi.done_failed|kpi.file_completed|kpi.files_completed|kpi.this_session|toolbar.pause_all|toolbar.resume_all|toolbar.retry_failed|toolbar.clear_completed|status.queued|status.connecting|status.downloading|status.paused|status.completed|status.failed|status.cancelled|row.unknown_host|row.unknown_size|row.conn_one|row.conn_many|row.starting|row.connecting|row.scheduled|row.waiting|row.resume|row.saved|row.failed|row.cancelled|row.action.resume|row.action.pause|row.action.retry|row.action.reveal|row.action.cancel|row.action.remove|empty.no_match_title|empty.no_match_detail|empty.clear_search|empty.no_active_title|empty.no_active_detail|empty.completed_title|empty.completed_detail|empty.browse_all|empty.failed_title|empty.failed_detail|empty.none_title|empty.none_detail|detail.close|detail.conn_one|detail.conn_many|detail.unknown_host|detail.headers|detail.of|detail.size_unknown|detail.queued_wait|detail.queued_auto|detail.scheduled_for|detail.connecting|detail.paused|detail.completed|detail.failed|detail.cancelled|detail.speed_section|detail.conns_section|detail.conns_none|detail.conns_active|detail.conns_wait|detail.conn|detail.url|detail.saved_to|detail.size|detail.added|detail.connections|detail.resumable|detail.yes|detail.no|detail.limit|detail.limit.off|detail.start_now|detail.delay|detail.open_file|detail.retry_download|detail.resume_download|detail.remove_queue|detail.pause_download|detail.cancel|detail.reveal|detail.show_folder|detail.remove|detail.retry|new.title|new.sub|new.url|new.paste|new.hint.sha|new.hint.url|new.hint.multi|new.hint.rakuten|new.hint.ok|new.hint.empty|new.hls|new.resolving|new.resolving_sub|new.name|new.name_hint|new.dir|new.dir_hint|new.browse|new.conns|new.conns_sub|new.start|new.start_hint|new.start.now|new.start.15|new.start.1h|new.start.6h|new.start.rakuten|new.start.at|new.start.soon|new.adv|new.adv_hint|new.sec.headers|new.sec.integrity|new.ref|new.ref_hint|new.ua|new.ua_hint|new.cookie|new.cookie_hint|new.sha|new.sha_hint|new.sha_valid|new.sha_opt|new.limit|new.limit_hint|new.limit.default|new.limit.1|new.limit.5|new.limit.10|new.cancel|new.resolving_btn|new.add_many|new.resolve|new.schedule|new.start_btn|picker.title|picker.err_title|picker.close_btn|picker.retry|picker.search|picker.select_all|picker.select_none|picker.showing|picker.offiles|picker.one_file|picker.n_files|picker.no_files|picker.selected|picker.add_one|picker.add_many|picker.expires|picker.summary_one|picker.summary_many|history.title|history.sub_zero|history.sub|history.search|history.empty_title|history.empty_sub|history.no_match|history.clear|history.prompt_one|history.prompt_many|history.clear_cancel|history.clear_yes|history.close|history.reveal|history.again|history.finished|history.unknown_host|history.unknown_size|confirm.title|confirm.sub|confirm.cancel|confirm.remove|toast.complete|toast.failed|toast.transfer_failed|toast.added|toast.added_many|toast.queued_many|toast.rakuten_detail|toast.settings_saved|toast.settings_detail|toast.clipboard|toast.history_cleared|toast.removed_one|toast.removed_many|toast.dismiss|settings.title|settings.sub|settings.sec.conn|settings.sec.behaviour|settings.sec.appearance|settings.sec.categories|settings.max|settings.max_sub|settings.speed|settings.speed_sub|settings.unlimited|settings.conns|settings.conns_sub|settings.dir|settings.dir_hint|settings.browse|settings.theme|settings.theme_sub|settings.accent|settings.accent_sub|settings.accent.crimson|settings.accent.azure|settings.accent.emerald|settings.accent.amber|settings.accent.violet|settings.lang|settings.lang_sub|settings.lang.en|settings.lang.es|settings.open_folder|settings.open_folder_sub|settings.clipboard|settings.clipboard_sub|settings.shutdown|settings.shutdown_sub|settings.notify|settings.notify_sub|settings.proto|settings.proto_sub|settings.registered|settings.failed|settings.proto_btn|settings.diag_title|settings.diag_ext|settings.diag_not_paired|settings.diag_api|settings.diag_offline|settings.diag_err|settings.cancel|settings.apply|categories.toggle|categories.count_none|categories.count_one|categories.count_many|categories.hint|categories.empty|categories.add|categories.edit|categories.remove|categories.form_new|categories.form_edit|categories.name|categories.name_hint|categories.exts|categories.exts_hint|categories.dir|categories.dir_hint|categories.browse|categories.save|categories.cancel|categories.err.name|categories.err.ext|categories.err.dir|statusbar.conns|statusbar.conns_zero|statusbar.limit|statusbar.downloads_one|statusbar.downloads_many"
+    let raw = "app.tag|nav.all|nav.active|nav.completed|nav.failed|lib.label|lib.folder|lib.history|lib.settings|appearance.label|theme.dark|theme.light|engine.online|engine.offline|common.close_dialog|common.free|top.search|top.new|top.connecting|top.idle|top.pill|top.match|top.all_one|top.all_many|top.active_sub|top.completed_one|top.completed_many|top.failed_one|top.failed_many|kpi.total_speed|kpi.active|kpi.session|kpi.peak|kpi.conns|kpi.queued|kpi.no_active|kpi.queued_paused|kpi.paused|kpi.no_queue|kpi.done_failed|kpi.file_completed|kpi.files_completed|kpi.this_session|toolbar.pause_all|toolbar.resume_all|toolbar.retry_failed|toolbar.clear_completed|status.queued|status.connecting|status.downloading|status.paused|status.completed|status.failed|status.cancelled|row.unknown_host|row.unknown_size|row.conn_one|row.conn_many|row.starting|row.connecting|row.scheduled|row.waiting|row.resume|row.saved|row.failed|row.cancelled|row.action.resume|row.action.pause|row.action.retry|row.action.reveal|row.action.cancel|row.action.remove|empty.no_match_title|empty.no_match_detail|empty.clear_search|empty.no_active_title|empty.no_active_detail|empty.completed_title|empty.completed_detail|empty.browse_all|empty.failed_title|empty.failed_detail|empty.none_title|empty.none_detail|detail.close|detail.conn_one|detail.conn_many|detail.unknown_host|detail.headers|detail.of|detail.size_unknown|detail.queued_wait|detail.queued_auto|detail.scheduled_for|detail.connecting|detail.paused|detail.completed|detail.failed|detail.cancelled|detail.speed_section|detail.conns_section|detail.conns_none|detail.conns_active|detail.conns_wait|detail.conn|detail.url|detail.saved_to|detail.size|detail.added|detail.connections|detail.resumable|detail.yes|detail.no|detail.limit|detail.limit.off|detail.start_now|detail.delay|detail.open_file|detail.retry_download|detail.resume_download|detail.remove_queue|detail.pause_download|detail.cancel|detail.reveal|detail.show_folder|detail.remove|detail.retry|new.title|new.sub|new.url|new.paste|new.hint.sha|new.hint.url|new.hint.multi|new.hint.rakuten|new.hint.ok|new.hint.empty|new.hls|new.resolving|new.resolving_sub|new.name|new.name_hint|new.dir|new.dir_hint|new.browse|new.conns|new.conns_sub|new.start|new.start_hint|new.start.now|new.start.15|new.start.1h|new.start.6h|new.start.rakuten|new.start.at|new.start.soon|new.adv|new.adv_hint|new.sec.headers|new.sec.integrity|new.ref|new.ref_hint|new.ua|new.ua_hint|new.cookie|new.cookie_hint|new.sha|new.sha_hint|new.sha_valid|new.sha_opt|new.limit|new.limit_hint|new.limit.default|new.limit.1|new.limit.5|new.limit.10|new.cancel|new.resolving_btn|new.add_many|new.resolve|new.schedule|new.start_btn|picker.title|picker.err_title|picker.close_btn|picker.retry|picker.search|picker.select_all|picker.select_none|picker.showing|picker.offiles|picker.one_file|picker.n_files|picker.no_files|picker.selected|picker.add_one|picker.add_many|picker.add_zip|picker.expires|picker.summary_one|picker.summary_many|history.title|history.sub_zero|history.sub|history.search|history.empty_title|history.empty_sub|history.no_match|history.clear|history.prompt_one|history.prompt_many|history.clear_cancel|history.clear_yes|history.close|history.reveal|history.again|history.finished|history.unknown_host|history.unknown_size|confirm.title|confirm.sub|confirm.cancel|confirm.remove|toast.complete|toast.failed|toast.transfer_failed|toast.added|toast.added_many|toast.queued_many|toast.rakuten_detail|toast.settings_saved|toast.settings_detail|toast.clipboard|toast.history_cleared|toast.removed_one|toast.removed_many|toast.dismiss|settings.title|settings.sub|settings.sec.conn|settings.sec.behaviour|settings.sec.appearance|settings.sec.categories|settings.max|settings.max_sub|settings.speed|settings.speed_sub|settings.unlimited|settings.conns|settings.conns_sub|settings.dir|settings.dir_hint|settings.browse|settings.theme|settings.theme_sub|settings.accent|settings.accent_sub|settings.accent.crimson|settings.accent.azure|settings.accent.emerald|settings.accent.amber|settings.accent.violet|settings.lang|settings.lang_sub|settings.lang.en|settings.lang.es|settings.open_folder|settings.open_folder_sub|settings.clipboard|settings.clipboard_sub|settings.shutdown|settings.shutdown_sub|settings.notify|settings.notify_sub|settings.proto|settings.proto_sub|settings.registered|settings.failed|settings.proto_btn|settings.diag_title|settings.diag_ext|settings.diag_not_paired|settings.diag_api|settings.diag_offline|settings.diag_err|settings.cancel|settings.apply|categories.toggle|categories.count_none|categories.count_one|categories.count_many|categories.hint|categories.empty|categories.add|categories.edit|categories.remove|categories.form_new|categories.form_edit|categories.name|categories.name_hint|categories.exts|categories.exts_hint|categories.dir|categories.dir_hint|categories.browse|categories.save|categories.cancel|categories.err.name|categories.err.ext|categories.err.dir|statusbar.conns|statusbar.conns_zero|statusbar.limit|statusbar.downloads_one|statusbar.downloads_many"
     let cur = ""
     let i: u64 = 0u64
     while i <= raw.len {
@@ -1347,6 +1350,10 @@ pub fn id_picker_row(ix: u64) -> ui.Id {
 
 pub fn id_picker_add() -> ui.Id {
     dlg_picker_root().child("center").child("panel").child("foot").child("add")
+}
+
+pub fn id_picker_add_zip() -> ui.Id {
+    dlg_picker_root().child("center").child("panel").child("foot").child("add_zip")
 }
 
 pub fn id_picker_cancel() -> ui.Id {
@@ -2595,6 +2602,24 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.new_url.set(u.clone())
                 request_free_space(mut s)
                 s.pending.push(artery.model.Command.ResolveLink { url: u })
+            }
+        }
+        .PickerAddZip => {
+            if s.snap.link_catalog is .Some(_) {
+                let u = s.picker_url.clone()
+                s.pending.push(artery.model.Command.AddResolvedZip {
+                    url: u
+                    dir: s.snap.settings.dir.clone()
+                    connections: s.snap.settings.connections
+                })
+                s.pending.push(artery.model.Command.ClearCatalog)
+                s.dialog = .None
+                s.picker_url = ""
+                s.picker_error = ""
+                s.picker_search.set("")
+                s.picker_checked = []
+                add_toast(mut s, t(s.locale, "toast.added"), t(s.locale, "picker.add_zip"), .Ok)
+                schedule_tick(mut s, mut cmds)
             }
         }
         .PickerCancel => close_picker(mut s)
@@ -4567,6 +4592,7 @@ fn draw_picker_dialog(s: UiState, mut v: ui.View<Msg>) {
                     v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                         artery.ui_theme.text_tab(mut v, "sel", replace_all(tf(loc, "picker.selected", "{n}", "${sel_n}"), "{size}", artery.ui_theme.fmt_bytes(sel_bytes)), 11.6, ui.FACE_REGULAR, p.muted)
                         v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        artery.ui_theme.button(mut v, "add_zip", t(loc, "picker.add_zip"), .Secondary, .Md, p, false, Msg.PickerAddZip)
                         artery.ui_theme.button(mut v, "cancel", t(loc, "new.cancel"), .Secondary, .Md, p, false, Msg.PickerCancel)
                         let add_label: str = if sel_n == 1u64 {
                             tf(loc, "picker.add_one", "{size}", artery.ui_theme.fmt_bytes(sel_bytes))

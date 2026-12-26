@@ -1761,3 +1761,43 @@ test "Spanish locale and accent from the snapshot localize the main window" {
     artery.ui_screen.on_snapshot(mut app)
     assert app.locale == "en" && app.accent == 4u64
 }
+
+test "picker All as ZIP emits AddResolvedZip and clears the catalog" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let url = "https://www.rakuten-drive.com/transfer/download/KEY123"
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    app.new_url.set(url)
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert artery.ui_screen.take_commands(mut app).len() == 1u64
+    app.snap.link_catalog = Option.Some(test_catalog())
+    app.snap.link_catalog_url = url.clone()
+    app.snap.link_catalog_error = ""
+    artery.ui_screen.on_snapshot(mut app)
+    w.pending = .Rebuild { cause: .Msg }
+    assert app.dialog is .LinkPicker
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_picker_add_zip()) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_picker_add_zip() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    assert app.picker_url == "" && app.picker_error == ""
+    let c = artery.ui_screen.take_commands(mut app)
+    assert c.len() == 2u64
+    match c[0u64].clone() {
+        .AddResolvedZip { url: u, dir, connections } => {
+            assert u == url
+            assert dir == "D:\\Downloads"
+            assert connections == 8u64
+        }
+        _ => assert false
+    }
+    match c[1u64].clone() { .ClearCatalog => (), _ => assert false }
+}

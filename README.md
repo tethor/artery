@@ -122,10 +122,11 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
 ### Site adapters and helpers
 
 The local API and extension handle session-protected pages generically. For JavaScript/SPA
-transfer portals there is one optional in-app file picker (Rakuten Drive) and two helper scripts:
-`tools/rakuten-drive.mjs` (Node helper for that site) and `tools/blood-resolve.mjs` (Blood
-Browser-assisted resolver for pages that only reveal files after JavaScript/clicks). Nothing in the
-core depends on a particular site; see [docs/BROWSER.md](docs/BROWSER.md#site-adapters).
+transfer portals there is one optional in-app file picker (Rakuten Drive, with **All as ZIP** for a
+single-stream whole-transfer ZIP) and two helper scripts: `tools/rakuten-drive.mjs` (Node helper
+for that site) and `tools/blood-resolve.mjs` (Blood Browser-assisted resolver for pages that only
+reveal files after JavaScript/clicks). Nothing in the core depends on a particular site; see
+[docs/BROWSER.md](docs/BROWSER.md#site-adapters).
 
 ## Usage
 
