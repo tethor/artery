@@ -77,7 +77,7 @@ jobs:
 
           ### Download
           - **$zipName** — portable package (artery.exe + README, LICENSE, CONTRIBUTING, AGENTS)
-          - **artery.exe** — standalone executable (3.4 MB, no installer, no runtime)
+          - **artery.exe** — standalone executable (~4 MB, no installer, no runtime)
           - **SHA256SUMS.txt** — checksums for both files
 
           ### Platforms
