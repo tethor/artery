@@ -10,6 +10,13 @@ namespace artery.model
     pub value: str
 }
 
+/// Where a job's bytes come from. `Direct` downloads `url` as-is; `Rakuten` stores the transfer
+/// metadata so the signed CDN URL is resolved on demand (never persisted).
+@derive(std.Json, Eq, Show) pub enum Source {
+    Direct,
+    Rakuten { key: str, transfer_id: str, user_id: str, server: str, path: str, size: u64 },
+}
+
 @derive(std.Json) pub struct Settings {
     pub max_active: u64 = 3
     pub connections: u64 = 8
@@ -65,12 +72,22 @@ pub struct Snapshot {
     pub speed_history: Vec<u64>
     pub engine_online: bool
     pub version: u64
+    /// Catalog from the last `Command.ResolveLink` (Rakuten Drive transfers); empty when none.
+    pub link_catalog: Option<artery.rakuten.Catalog> = Option<artery.rakuten.Catalog>.None
+    pub link_catalog_error: str = ""
+    pub link_catalog_url: str = ""
 }
 
 pub enum Command {
     Add { url: str, dir: str, connections: u64, file_name: str }
     /// Enqueue a download with custom request headers. `connections == 0` uses the settings default.
     AddRequest { url: str, dir: str, connections: u64, file_name: str, headers: Vec<Header> }
+    /// Fetch the file catalog for a Rakuten Drive transfer link into `Snapshot.link_catalog`.
+    ResolveLink { url: str }
+    /// Enqueue catalog entries (`indices`, 0-based) of a Rakuten Drive transfer link.
+    AddResolved { url: str, indices: Vec<u64>, dir: str, connections: u64 }
+    /// Drop the cached link catalog from the snapshot.
+    ClearCatalog
     Pause(u64)
     Resume(u64)
     Cancel(u64)

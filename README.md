@@ -245,6 +245,7 @@ Endpoints:
 | --- | --- | --- | --- |
 | `GET` | `/v1/health` | none | `{"ok":true,"name":"artery","version":"0.1.0","active":<n>,"queued":<n>}` |
 | `POST` | `/v1/add` | `X-Artery-Token: <token>` | Enqueue a download; returns `201 {"id":0,"queued":true}` |
+| `POST` | `/v1/resolve` | `X-Artery-Token: <token>` | Resolve a Rakuten Drive transfer link into its file catalog |
 
 `POST /v1/add` body (`Content-Type: application/json`, at most 64 KiB):
 
@@ -257,9 +258,15 @@ Endpoints:
   "cookies": "session=abc; theme=dark",
   "headers": [{"name": "X-Api-Key", "value": "..."}],
   "dir": "optional destination folder",
-  "connections": 8
+  "connections": 8,
+  "indices": [0, 3],
+  "path": "optional catalog path or file name"
 }
 ```
+
+When `url` is a Rakuten Drive transfer link, `/v1/add` enqueues the selected catalog entries
+(`indices`, 0-based, or `path`); at least one is required, so a link never expands to every file
+by accident (`400 {"ok":false,"error":"specify indices (or path)"}` otherwise).
 
 `referrer`, `user_agent` and `cookies` become the `Referer`, `User-Agent` and `Cookie` request
 headers; `headers` are added on top. Custom headers are sent on the probe and every segment request
@@ -326,6 +333,43 @@ node tools/rakuten-drive.mjs "https://www.rakuten-drive.com/transfer/download/<K
 `--list` prints the file count, total size and the first 20 files; `--add` accepts a 1-based index
 (from `--list`), a case-insensitive name substring, or `all`. The port/token are read from `api.json`
 unless `--api` / `--token` are given. Only download content you are entitled to.
+
+### Rakuten Drive transfers (in-app)
+
+Artery resolves Rakuten Drive transfer links itself (no browser session and no helper script
+needed) through `artery/rakuten.blood`. A transfer link is queried through Rakuten's JSON API, the
+file catalog is paginated 200 files at a time (up to 5000 entries), and each selected file gets a
+fresh signed CDN URL from `/view` right before it is probed, so Artery downloads it with the normal
+parallel ranged engine.
+
+```bash
+# Print the catalog summary (count, total size, first 20 files) and exit
+.\artery.exe --resolve "https://www.rakuten-drive.com/transfer/download/<KEY>"
+
+# Or use the loopback API: resolve, then pick 0-based indices
+curl -s -X POST http://127.0.0.1:17890/v1/resolve \
+  -H "X-Artery-Token: <token>" -H "Content-Type: application/json" \
+  -d '{"url":"https://www.rakuten-drive.com/transfer/download/<KEY>"}'
+# -> {"key":"...","total_files":1763,"total_size":20744367773,"expires_at":...,"files":[{"path":"...","size":...},...]}
+
+curl -s -X POST http://127.0.0.1:17890/v1/add \
+  -H "X-Artery-Token: <token>" -H "Content-Type: application/json" \
+  -d '{"url":"https://www.rakuten-drive.com/transfer/download/<KEY>","indices":[0],"dir":"C:\\Downloads\\Artery"}'
+# -> {"id":0,"queued":true,"count":1}
+```
+
+Passing a transfer link to `--add`/positionally without indices never queues every file: it prints
+the catalog and a hint to use `indices` or `tools/rakuten-drive.mjs --add <index|all>`.
+
+Jobs keep the transfer metadata (`Source.Rakuten { key, transfer_id, user_id, server, path, size }`)
+in `state.json`, never the expiring signed URL, so a paused job re-resolves on resume. If a signed
+URL expires while a job is running (HTTP 403/410), the engine re-resolves it and requeues the job
+once (at most twice) and resumes from the preserved segment progress.
+
+Expired or unknown keys return `404 {"ok":false,"error":"This transfer link has expired or does not
+exist."}`. The catalog is also exposed to the UI as `Snapshot.link_catalog` / `link_catalog_error` /
+`link_catalog_url` via `Command.ResolveLink`, `Command.AddResolved` and `Command.ClearCatalog`
+(the file picker UI comes in a separate PR).
 
 ## Contributing
 

@@ -215,11 +215,18 @@ fn norm_dir(d: str) -> str {
     let s = std.text.replace(t, "\\", "/")
     let out = ""
     let bytes: [u8] = s
-    for i in 0..s.len() {
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
         let b = bytes[i]
-        let c = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-        std.text.push_byte(mut out, c)
+        if b >= 65u8 && b <= 90u8 {
+            if i > run_start { std.text.push(mut out, s[run_start..i]) }
+            std.text.push_byte(mut out, b + 32u8)
+            run_start = i + 1u64
+        }
+        i += 1u64
     }
+    if run_start < s.len() { std.text.push(mut out, s[run_start..s.len()]) }
     let end = out.len()
     let k: u64 = 0
     while k + 1u64 < end && out.byte(end - 1u64 - k) == 47u8 { k += 1u64 }
@@ -240,6 +247,75 @@ pub fn find_duplicate(jobs: Vec<Job>, url: str, dir: str) -> Option<u64> {
     Option.None
 }
 
+/// Finds an active job for the same Rakuten Drive transfer file (`key` + `path`) in `dir`.
+pub fn find_duplicate_rakuten(jobs: Vec<Job>, key: str, path: str, dir: str) -> Option<u64> {
+    let d = norm_dir(dir)
+    for j in jobs {
+        let active = j.status == .Queued || j.status == .Connecting || j.status == .Downloading || j.status == .Paused
+        if !active || norm_dir(j.dir) != d { continue }
+        if j.source is .Rakuten { key: k, path: p, .. } {
+            if k == key && p == path { return Option.Some(j.id) }
+        }
+    }
+    Option.None
+}
+
+pub struct ResolvedAdd {
+    pub jobs: Vec<Job>,
+    pub next_id: u64,
+    pub added: u64,
+}
+
+/// Builds Rakuten Drive jobs for the requested 0-based catalog `indices`, skipping out-of-range
+/// and duplicate entries (same key + path in the same directory that is still active). Pure:
+/// used by `Command.AddResolved` and unit-tested with a fake catalog.
+pub fn add_resolved_jobs(jobs: Vec<Job>, next_id: u64, catalog: artery.rakuten.Catalog, indices: Vec<u64>, url: str, dir: str, connections: u64, settings_dir: str, settings_conns: u64, now: u64) -> ResolvedAdd {
+    let out = jobs.clone()
+    let nid = next_id
+    let added: u64 = 0
+    let d = if dir.len() > 0 { dir.clone() } else { settings_dir.clone() }
+    let wanted = if connections < 1 { settings_conns } else { connections }
+    let conn = if wanted < 1 { 1 } else if wanted > 16 { 16 } else { wanted }
+    let hs = artery.rakuten.headers()
+    for idx in indices {
+        if idx >= catalog.files.len() { continue }
+        let f = catalog.files[idx]
+        match find_duplicate_rakuten(out, catalog.key, f.path, d) {
+            .Some(_) => continue,
+            .None => (),
+        }
+        let id = nid
+        nid += 1
+        out.push(Job {
+            id,
+            url: url.clone(),
+            final_url: "",
+            file_name: artery.rakuten.basename(f.path),
+            host: host_of(url),
+            dir: d.clone(),
+            path: "",
+            total: 0,
+            downloaded: 0,
+            status: .Queued,
+            error: "",
+            connections: conn,
+            segs: [],
+            added_ms: now,
+            completed_ms: 0,
+            resumable: false,
+            speed_bps: 0,
+            last_bytes: 0,
+            eta_s: 0,
+            cancel_gen: 0,
+            headers: hs.clone(),
+            source: artery.model.Source.Rakuten { key: catalog.key.clone(), transfer_id: catalog.transfer_id.clone(), user_id: catalog.user_id.clone(), server: catalog.server.clone(), path: f.path.clone(), size: f.size },
+            re_resolves: 0,
+        })
+        added += 1
+    }
+    ResolvedAdd { jobs: out, next_id: nid, added }
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
     if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
@@ -248,7 +324,9 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 pub fn percent_decode(s: str) -> str {
-    let out = ""
+    // Decode into bytes first: `%XX` escapes can form multi-byte UTF-8 sequences, which must not
+    // be pushed byte-by-byte through the ASCII-only `std.text.push_byte`.
+    let buf: Vec<u8> = []
     let i: u64 = 0
     let bytes: [u8] = s
     while i < s.len() {
@@ -258,27 +336,35 @@ pub fn percent_decode(s: str) -> str {
             let lo = hex_val(bytes[i + 2])
             match (hi, lo) {
                 (.Some(a), .Some(c)) => {
-                    std.text.push_byte(mut out, a * 16u8 + c)
+                    buf.push(a * 16u8 + c)
                     i += 3
                     continue
                 },
                 _ => (),
             }
         }
-        std.text.push_byte(mut out, b)
+        buf.push(b)
         i += 1
     }
-    out
+    std.bytes.to_str(buf.view_of()) catch { _ => std.text.from_utf8_lossy(buf.view_of()) }
 }
 
 pub fn sanitize_file_name(name: str) -> str {
     let out = ""
     let bytes: [u8] = name
-    for i in 0..name.len() {
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < name.len() {
         let b = bytes[i]
         let bad = b < 32u8 || b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8
-        std.text.push_byte(mut out, if bad { 95u8 } else { b })
+        if bad {
+            if i > run_start { std.text.push(mut out, name[run_start..i]) }
+            std.text.push_byte(mut out, 95u8)
+            run_start = i + 1u64
+        }
+        i += 1u64
     }
+    if run_start < name.len() { std.text.push(mut out, name[run_start..name.len()]) }
     let t = std.text.trim(out)
     if t.len() == 0 || t == "." || t == ".." { return "download.bin" }
     t
@@ -528,6 +614,10 @@ pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.
     pub eta_s: u64,
     pub cancel_gen: u64,
     pub headers: Vec<artery.model.Header> = [],
+    /// `Direct` downloads `url`; `Rakuten` re-resolves a signed CDN URL on demand.
+    pub source: artery.model.Source = artery.model.Source.Direct,
+    /// How many times an expiring Rakuten signed URL was re-resolved (bounded to 2).
+    pub re_resolves: u64 = 0,
 }
 
 @derive(std.Json) pub struct PersistState {
@@ -550,6 +640,9 @@ pub struct Core {
     pub history_div: u64,
     pub rate_start_ns: u64,
     pub rate_bytes: u64,
+    pub catalog: Option<artery.rakuten.Catalog>,
+    pub catalog_error: str,
+    pub catalog_url: str,
 }
 
 pub struct Running {
@@ -578,6 +671,9 @@ pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64) -
         history_div: 0,
         rate_start_ns: 0,
         rate_bytes: 0,
+        catalog: Option<artery.rakuten.Catalog>.None,
+        catalog_error: "",
+        catalog_url: "",
     }
 }
 
@@ -769,6 +865,39 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
 
 // ───────────────────────────── supervisor ─────────────────────────────
 
+/// Marks a job Failed, or (for Rakuten jobs whose signed URL expired with HTTP 403/410) bumps
+/// `re_resolves` and puts it back in `Queued` so the next supervisor run re-resolves `/view` and
+/// resumes from the preserved segment progress. At most 2 re-resolves per job.
+fn fail_or_requeue(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64, msg: str, allow_requeue: bool) {
+    let requeued = false
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+        match find_job_idx(c, job_id) {
+            .Some(ji) => {
+                if c.jobs[ji].cancel_gen != gen { return }
+                let expired = std.text.contains(msg, "403") || std.text.contains(msg, "410")
+                if allow_requeue && expired && c.jobs[ji].re_resolves < 2u64 {
+                    c.jobs[ji].re_resolves += 1
+                    c.jobs[ji].status = .Queued
+                    c.jobs[ji].error = ""
+                    c.jobs[ji].speed_bps = 0
+                    c.jobs[ji].eta_s = 0
+                    c.dirty = true
+                    c.version += 1
+                    requeued = true
+                } else {
+                    c.jobs[ji].status = .Failed
+                    c.jobs[ji].error = msg.clone()
+                    c.jobs[ji].speed_bps = 0
+                    c.jobs[ji].eta_s = 0
+                    c.dirty = true
+                    c.version += 1
+                }
+            },
+            .None => (),
+        }
+    })
+}
+
 fn set_status(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, status: artery.model.Status, error: str) {
     std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
         match find_job_idx(c, job_id) {
@@ -815,13 +944,30 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
     let headers = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<artery.model.Header> {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].headers.clone(), .None => [] }
     })
+    let source = std.sync.Shared.with_mutex(core, |mut c: Core| -> artery.model.Source {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].source.clone(), .None => artery.model.Source.Direct }
+    })
     set_status(core, job_id, .Connecting, "")
     if !job_alive(core, job_id, gen) { return }
-    let p: Probe = match try probe(url, headers.clone()) {
+    // Rakuten Drive jobs store only the transfer metadata; ask `/view` for a fresh signed URL.
+    let target = match source {
+        .Rakuten { key, transfer_id: _, user_id, server, path, size } => {
+            match artery.rakuten.view_for(key, user_id, server, path, size) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    if !job_alive(core, job_id, gen) { return }
+                    fail_or_requeue(core, job_id, gen, e.message.clone(), false)
+                    return
+                },
+            }
+        },
+        .Direct => url.clone(),
+    }
+    let p: Probe = match try probe(target.clone(), headers.clone()) {
         .Ok(v) => v,
         .Err(e) => {
             if !job_alive(core, job_id, gen) { return }
-            set_status(core, job_id, .Failed, e.message.clone())
+            fail_or_requeue(core, job_id, gen, e.message.clone(), source is .Rakuten { .. })
             return
         },
     }
@@ -966,20 +1112,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         })
     } else {
         let msg = if err_msg.len() > 0 { err_msg } else { "download failed" }
-        std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
-            match find_job_idx(c, job_id) {
-                .Some(ji) => {
-                    if c.jobs[ji].cancel_gen != gen { return }
-                    c.jobs[ji].status = .Failed
-                    c.jobs[ji].error = msg.clone()
-                    c.jobs[ji].speed_bps = 0
-                    c.jobs[ji].eta_s = 0
-                    c.dirty = true
-                    c.version += 1
-                },
-                .None => (),
-            }
-        })
+        fail_or_requeue(core, job_id, gen, msg, source is .Rakuten { .. })
     }
 }
 
@@ -1084,6 +1217,9 @@ fn build_snapshot(c: Core) -> artery.model.Snapshot {
         speed_history: c.speed_history.clone(),
         engine_online: c.engine_online,
         version: c.version,
+        link_catalog: c.catalog.clone(),
+        link_catalog_error: c.catalog_error.clone(),
+        link_catalog_url: c.catalog_url.clone(),
     }
 }
 
@@ -1102,6 +1238,9 @@ fn publish(core: std.sync.Shared<std.sync.Mutex<Core>>, snap: std.sync.Shared<st
         s.speed_history = fresh.speed_history
         s.engine_online = fresh.engine_online
         s.version = fresh.version
+        s.link_catalog = fresh.link_catalog
+        s.link_catalog_error = fresh.link_catalog_error
+        s.link_catalog_url = fresh.link_catalog_url
     })
 }
 
@@ -1140,7 +1279,7 @@ pub fn save_state(core: std.sync.Shared<std.sync.Mutex<Core>>, state_path: str) 
 // ───────────────────────────── command handling ─────────────────────────────
 
 fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Core>>, mut shutdown: bool)
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Clock, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
     match cmd {
         .Add { url, dir, connections, file_name } => {
             let u = std.text.trim(url)
@@ -1223,6 +1362,66 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                     headers: clean.clone(),
                 })
                 c.dirty = true
+                c.version += 1
+            })
+        },
+        .ResolveLink { url } => {
+            let u = std.text.trim(url)
+            let res = artery.rakuten.fetch_catalog(u)
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                c.catalog_url = u.clone()
+                match res {
+                    .Ok(cat) => { c.catalog = Option.Some(cat.clone()); c.catalog_error = "" },
+                    .Err(e) => { c.catalog = Option<artery.rakuten.Catalog>.None; c.catalog_error = e.message.clone() },
+                }
+                c.dirty = true
+                c.version += 1
+            })
+        },
+        .AddResolved { url, indices, dir, connections } => {
+            let u = std.text.trim(url)
+            let key = artery.rakuten.parse_transfer_url(u)
+            if key.len() == 0 { return }
+            // Reuse the cached catalog when it belongs to this link; otherwise fetch it now.
+            let cached: Option<artery.rakuten.Catalog> = std.sync.Shared.with_mutex(core, |mut c: Core| -> Option<artery.rakuten.Catalog> {
+                match c.catalog {
+                    .Some(cat) => if cat.key == key { Option.Some(cat.clone()) } else { Option<artery.rakuten.Catalog>.None },
+                    .None => Option<artery.rakuten.Catalog>.None,
+                }
+            })
+            let cat = match cached {
+                .Some(cat) => cat,
+                .None => match artery.rakuten.fetch_catalog(u) {
+                    .Ok(cat) => cat,
+                    .Err(e) => {
+                        std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                            c.catalog_url = u.clone()
+                            c.catalog = Option<artery.rakuten.Catalog>.None
+                            c.catalog_error = e.message.clone()
+                            c.dirty = true
+                            c.version += 1
+                        })
+                        return
+                    },
+                },
+            }
+            let now = now_ms()
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                let out = add_resolved_jobs(c.jobs.clone(), c.next_id, cat.clone(), indices.clone(), u.clone(), dir.clone(), connections, c.settings.dir.clone(), c.settings.connections, now)
+                c.jobs = out.jobs
+                c.next_id = out.next_id
+                c.catalog_url = u.clone()
+                c.catalog = Option.Some(cat.clone())
+                c.catalog_error = ""
+                c.dirty = true
+                c.version += 1
+            })
+        },
+        .ClearCatalog => {
+            std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
+                c.catalog = Option<artery.rakuten.Catalog>.None
+                c.catalog_error = ""
+                c.catalog_url = ""
                 c.version += 1
             })
         },

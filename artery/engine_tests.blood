@@ -213,19 +213,19 @@ test "api health route and method checks" {
             assert std.text.contains(r.body, "\"active\":2")
             assert std.text.contains(r.body, "\"queued\":5")
         },
-        .Add(_) => assert false,
+        _ => assert false,
     }
     match artery.api.route("POST", "/v1/health", empty, "", "tok", 0u64, 0u64) {
         .Respond(r) => assert r.status == 405u16,
-        .Add(_) => assert false,
+        _ => assert false,
     }
     match artery.api.route("GET", "/nope", empty, "", "tok", 0u64, 0u64) {
         .Respond(r) => assert r.status == 404u16,
-        .Add(_) => assert false,
+        _ => assert false,
     }
     match artery.api.route("GET", "/v1/add", empty, "", "tok", 0u64, 0u64) {
         .Respond(r) => assert r.status == 405u16,
-        .Add(_) => assert false,
+        _ => assert false,
     }
 }
 
@@ -470,4 +470,224 @@ test "parse_cli_args maps flags and URLs to actions" {
     assert add.urls[0u64] == "https://a.example/1"
     assert add.urls[1u64] == "http://b.example/2"
     assert add.conns == 16u64
+}
+
+test "parse_transfer_url extracts Rakuten Drive keys from transfer links" {
+    assert artery.rakuten.parse_transfer_url("https://www.rakuten-drive.com/transfer/download/01KXEQ10Y79O") == "01KXEQ10Y79O"
+    assert artery.rakuten.parse_transfer_url("https://www.rakuten-drive.com/transfer/download/01KXEQ10Y79O/") == "01KXEQ10Y79O"
+    assert artery.rakuten.parse_transfer_url("https://www.rakuten-drive.com/transfer/download/01KXEQ10Y79O?x=1#frag") == "01KXEQ10Y79O"
+    assert artery.rakuten.parse_transfer_url("https://www.rakuten-drive.com/dl/6W58L528XN") == "6W58L528XN"
+    assert artery.rakuten.parse_transfer_url("01KXEQ10Y79O") == "01KXEQ10Y79O"
+    assert artery.rakuten.parse_transfer_url("https://example.com/file.zip") == ""
+    assert artery.rakuten.parse_transfer_url("https://www.rakuten-drive.com/transfer/download/") == ""
+    assert artery.rakuten.parse_transfer_url("https://www.rakuten-drive.com/transfer/download/bad key!") == ""
+    assert artery.rakuten.parse_transfer_url("") == ""
+}
+
+test "parse_query_json decodes transfer metadata and tolerates missing fields" {
+    let body = "{\"key\":\"01KXEQ10Y79O\",\"user_id\":\"Us7YD8uX1ZRjOfZug3B5mTnWns23\",\"created_at\":1798138692,\"expires_at\":1800730692,\"file_count\":1763,\"file_size\":20744367773,\"summary\":\"261224 이안/024A1091.JPG\",\"transfer_id\":\"d4656f03-5292-49e5-93e0-6a1d3843ce78\",\"server\":\"https://forest-sr01.sendycloud.com/cloud/service/transfer/\",\"thumbnail_url\":\"https://x/y\",\"is_subscribed\":true}"
+    let q = artery.rakuten.parse_query_json(body)
+    assert q.transfer_id == "d4656f03-5292-49e5-93e0-6a1d3843ce78"
+    assert q.user_id == "Us7YD8uX1ZRjOfZug3B5mTnWns23"
+    assert q.server == "https://forest-sr01.sendycloud.com/cloud/service/transfer/"
+    assert q.file_count == 1763u64
+    assert q.file_size == 20744367773u64
+    assert q.expires_at == 1800730692u64
+    assert q.summary == "261224 이안/024A1091.JPG"
+
+    let partial = "{\"transfer_id\":\"t1\",\"server\":\"https://s/\"}"
+    let p = artery.rakuten.parse_query_json(partial)
+    assert p.transfer_id == "t1"
+    assert p.file_count == 0u64
+    assert p.user_id == ""
+
+    let bad = artery.rakuten.parse_query_json("not json")
+    assert bad.transfer_id == ""
+}
+
+test "parse_list_json and parse_view_json decode API responses" {
+    let body = "{\"files\":[{\"path\":\"261224 이안/024A9921.JPG\",\"size\":12190483,\"key\":\"k1\",\"extra\":true},{\"path\":\"a/b.zip\",\"size\":42}]}"
+    let files = artery.rakuten.parse_list_json(body)
+    assert files.len() == 2u64
+    assert files[0u64].path == "261224 이안/024A9921.JPG"
+    assert files[0u64].size == 12190483u64
+    assert files[0u64].key == "k1"
+    assert files[1u64].path == "a/b.zip"
+    assert files[1u64].size == 42u64
+    assert files[1u64].key == ""
+
+    assert artery.rakuten.parse_list_json("{\"files\":[]}").len() == 0u64
+    assert artery.rakuten.parse_list_json("{}").len() == 0u64
+    assert artery.rakuten.parse_list_json("garbage").len() == 0u64
+
+    assert artery.rakuten.parse_view_json("{\"url\":\"https://cdn.example/signed?sig=1\"}") == "https://cdn.example/signed?sig=1"
+    assert artery.rakuten.parse_view_json("{}") == ""
+    assert artery.rakuten.parse_view_json("garbage") == ""
+}
+
+test "rakuten basename handles both separators and sanitizes unsafe names" {
+    assert artery.rakuten.basename("261224 이안/024A9921.JPG") == "024A9921.JPG"
+    assert artery.rakuten.basename("a\\b\\c.zip") == "c.zip"
+    assert artery.rakuten.basename("dir/sub/") == "sub"
+    assert artery.rakuten.basename("plain.bin") == "plain.bin"
+    assert artery.rakuten.basename("") == "download.bin"
+    assert artery.rakuten.basename("a/bad:name?.txt") == "bad_name_.txt"
+    assert artery.rakuten.basename("..") == "download.bin"
+}
+
+test "build_list_url and build_view_url keep a single slash after the server" {
+    let base = "https://forest-sr01.sendycloud.com/cloud/service/transfer/"
+    assert artery.rakuten.build_list_url(base, "KEY", "tid", 0u64, 199u64) == "https://forest-sr01.sendycloud.com/cloud/service/transfer/v1/link/KEY/list?start_pos=0&end_pos=199&transfer_id=tid"
+    assert artery.rakuten.build_list_url("https://s/cloud/transfer", "KEY", "tid", 200u64, 399u64) == "https://s/cloud/transfer/v1/link/KEY/list?start_pos=200&end_pos=399&transfer_id=tid"
+    assert artery.rakuten.build_view_url(base, "KEY") == "https://forest-sr01.sendycloud.com/cloud/service/transfer/v1/link/KEY/view"
+}
+
+test "parse_cli_args supports --resolve and keeps --add/positional behaviour" {
+    let resolve_args: Vec<str> = ["--resolve", "https://www.rakuten-drive.com/transfer/download/KEY"]
+    let r = artery.cli.parse_cli_args(resolve_args)
+    assert r.action == artery.cli.CliAction.Resolve
+    assert r.resolve_url == "https://www.rakuten-drive.com/transfer/download/KEY"
+    assert r.urls.len() == 0u64
+
+    let api_resolve: Vec<str> = ["--api-only", "--resolve", "https://www.rakuten-drive.com/dl/KEY"]
+    assert artery.cli.parse_cli_args(api_resolve).action == artery.cli.CliAction.Resolve
+}
+
+test "add_resolved_jobs builds Rakuten jobs with source, filename, dedupe and limits" {
+    let files: Vec<artery.rakuten.CatalogFile> = []
+    files.push(artery.rakuten.CatalogFile { path: "261224 이안/024A9921.JPG", size: 12190483u64, key: "k1" })
+    files.push(artery.rakuten.CatalogFile { path: "docs/report.pdf", size: 500u64, key: "k2" })
+    let cat = artery.rakuten.Catalog {
+        key: "KEY1",
+        transfer_id: "tid-1",
+        user_id: "uid-1",
+        server: "https://forest-sr01.sendycloud.com/cloud/service/transfer/",
+        title: "t",
+        total_files: 2u64,
+        total_size: 12190983u64,
+        expires_at: 1800730692u64,
+        files,
+    }
+    let none: Vec<artery.engine.Job> = []
+    let idx: Vec<u64> = [0u64, 1u64, 9u64, 0u64]
+    let out = artery.engine.add_resolved_jobs(none, 7u64, cat.clone(), idx, "https://www.rakuten-drive.com/transfer/download/KEY1", "/tmp/out", 0u64, "/tmp/settings", 8u64, 1234u64)
+    assert out.added == 2u64
+    assert out.next_id == 9u64
+    assert out.jobs.len() == 2u64
+    let j = out.jobs[0u64]
+    assert j.id == 7u64
+    assert j.url == "https://www.rakuten-drive.com/transfer/download/KEY1"
+    assert j.file_name == "024A9921.JPG"
+    assert j.dir == "/tmp/out"
+    assert j.connections == 8u64
+    assert j.status == artery.model.Status.Queued
+    assert j.source is .Rakuten { key: "KEY1", path: "261224 이안/024A9921.JPG", size: 12190483u64, .. }
+    assert artery.engine.header_value(j.headers, "Origin") == "https://www.rakuten-drive.com"
+    assert artery.engine.header_value(j.headers, "Referer") == "https://www.rakuten-drive.com/"
+    assert artery.engine.header_value(j.headers, "User-Agent") == artery.rakuten.BROWSER_UA
+    assert out.jobs[1u64].file_name == "report.pdf"
+    assert out.jobs[1u64].connections == 8u64
+
+    // Re-adding the same indices in the same dir skips active duplicates.
+    let again = artery.engine.add_resolved_jobs(out.jobs.clone(), out.next_id, cat.clone(), idx, "https://www.rakuten-drive.com/transfer/download/KEY1", "/tmp/out", 4u64, "/tmp/settings", 8u64, 1235u64)
+    assert again.added == 0u64
+    assert again.jobs.len() == 2u64
+
+    // Same file into another directory (and explicit connections) is allowed.
+    let other = artery.engine.add_resolved_jobs(out.jobs.clone(), out.next_id, cat.clone(), [0u64], "https://www.rakuten-drive.com/transfer/download/KEY1", "/tmp/other", 4u64, "/tmp/settings", 8u64, 1236u64)
+    assert other.added == 1u64
+    assert other.jobs[2u64].connections == 4u64
+    assert other.jobs[2u64].dir == "/tmp/other"
+
+    // Empty dir uses the settings dir; connections 0 uses settings.connections.
+    let defaults = artery.engine.add_resolved_jobs([], 1u64, cat, [1u64], "https://www.rakuten-drive.com/transfer/download/KEY1", "", 0u64, "/tmp/default", 6u64, 1u64)
+    assert defaults.added == 1u64
+    assert defaults.jobs[0u64].dir == "/tmp/default"
+    assert defaults.jobs[0u64].connections == 6u64
+}
+
+test "find_duplicate_rakuten matches key+path+dir for active jobs only" {
+    let files: Vec<artery.rakuten.CatalogFile> = []
+    files.push(artery.rakuten.CatalogFile { path: "a/b.bin", size: 10u64, key: "k" })
+    let cat = artery.rakuten.Catalog { key: "KEY", transfer_id: "t", user_id: "u", server: "https://s/", files }
+    let out = artery.engine.add_resolved_jobs([], 1u64, cat, [0u64], "https://www.rakuten-drive.com/dl/KEY", "C:\\Downloads", 2u64, "", 8u64, 1u64)
+    assert artery.engine.find_duplicate_rakuten(out.jobs, "KEY", "a/b.bin", "c:/downloads/") == Option.Some(1u64)
+    assert artery.engine.find_duplicate_rakuten(out.jobs, "KEY", "a/other.bin", "C:\\Downloads") == Option.None
+    assert artery.engine.find_duplicate_rakuten(out.jobs, "OTHER", "a/b.bin", "C:\\Downloads") == Option.None
+    assert artery.engine.find_duplicate_rakuten(out.jobs, "KEY", "a/b.bin", "C:\\Elsewhere") == Option.None
+}
+
+test "api routes Rakuten transfer URLs to AddResolved and /v1/resolve" {
+    let headers: Vec<artery.api.AddHeader> = []
+    headers.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    headers.push(artery.api.AddHeader { name: "Content-Type", value: "application/json" })
+
+    // /v1/resolve: method + URL validation are pure.
+    let empty: Vec<artery.api.AddHeader> = []
+    match artery.api.route("GET", "/v1/resolve", empty, "", "tok", 0u64, 0u64) {
+        .Respond(r) => assert r.status == 405u16,
+        _ => assert false,
+    }
+    let bad = "{\"url\":\"https://example.com/file.zip\"}"
+    match artery.api.route("POST", "/v1/resolve", headers, bad, "tok", 0u64, 0u64) {
+        .Respond(r) => assert r.status == 400u16,
+        _ => assert false,
+    }
+    let good = "{\"url\":\"https://www.rakuten-drive.com/transfer/download/KEY1\"}"
+    match artery.api.route("POST", "/v1/resolve", headers, good, "tok", 0u64, 0u64) {
+        .Resolve { url } => assert url == "https://www.rakuten-drive.com/transfer/download/KEY1",
+        _ => assert false,
+    }
+    // Wrong token still wins over URL validation.
+    match artery.api.route("POST", "/v1/resolve", headers, good, "nope", 0u64, 0u64) {
+        .Respond(r) => assert r.status == 401u16,
+        _ => assert false,
+    }
+
+    // /v1/add with a Rakuten URL becomes AddResolved carrying indices/path/dir/connections.
+    let add = "{\"url\":\"https://www.rakuten-drive.com/transfer/download/KEY1\",\"indices\":[0,2],\"path\":\"\",\"dir\":\"/tmp/x\",\"connections\":4}"
+    match artery.api.route("POST", "/v1/add", headers, add, "tok", 0u64, 0u64) {
+        .AddResolved { url, indices, path, dir, connections } => {
+            assert url == "https://www.rakuten-drive.com/transfer/download/KEY1"
+            assert indices.len() == 2u64
+            assert indices[0u64] == 0u64
+            assert indices[1u64] == 2u64
+            assert path == ""
+            assert dir == "/tmp/x"
+            assert connections == 4u64
+        },
+        _ => assert false,
+    }
+    // A plain URL still becomes Add.
+    let plain = "{\"url\":\"https://example.com/file.zip\"}"
+    match artery.api.route("POST", "/v1/add", headers, plain, "tok", 0u64, 0u64) {
+        .Add(p) => assert p.url == "https://example.com/file.zip",
+        _ => assert false,
+    }
+}
+
+test "api resolve_json emits catalog totals and escaped file paths" {
+    let files: Vec<artery.rakuten.CatalogFile> = []
+    files.push(artery.rakuten.CatalogFile { path: "a/\"q\".bin", size: 12u64, key: "k" })
+    let cat = artery.rakuten.Catalog { key: "KEY", transfer_id: "t", user_id: "u", server: "https://s/", total_files: 1u64, total_size: 12u64, expires_at: 99u64, files }
+    let body = artery.api.resolve_json(cat)
+    assert std.text.contains(body, "\"key\":\"KEY\"")
+    assert std.text.contains(body, "\"total_files\":1")
+    assert std.text.contains(body, "\"total_size\":12")
+    assert std.text.contains(body, "\"expires_at\":99")
+    assert std.text.contains(body, "\"path\":\"a/\\\"q\\\".bin\"")
+    assert std.text.contains(body, "\"size\":12")
+}
+
+test "UTF-8 file names and JSON escaping survive non-ASCII bytes" {
+    assert artery.engine.sanitize_file_name("사진 01.JPG") == "사진 01.JPG"
+    assert artery.engine.sanitize_file_name("a/b:사진?.JPG") == "a_b_사진_.JPG"
+    assert artery.engine.percent_decode("%EC%82%AC%EC%A7%84.JPG") == "사진.JPG"
+    assert artery.rakuten.basename("261224 이안/사진 01.JPG") == "사진 01.JPG"
+    let files: Vec<artery.rakuten.CatalogFile> = []
+    files.push(artery.rakuten.CatalogFile { path: "dir/사진 \"1\".JPG", size: 5u64, key: "k" })
+    let cat = artery.rakuten.Catalog { key: "KEY", transfer_id: "t", user_id: "u", server: "https://s/", total_files: 1u64, total_size: 5u64, expires_at: 1u64, files }
+    let body = artery.api.resolve_json(cat)
+    assert std.text.contains(body, "사진")
+    assert std.text.contains(body, "\\\"1\\\"")
 }
