@@ -1104,3 +1104,183 @@ test "HTTP error messages include status and a sanitized body snippet" {
     while i < 200u64 { std.text.push(mut long, "x"); i += 1u64 }
     assert artery.engine.sanitize_error_snippet(long).len() == 160u64
 }
+
+fn mk_dl(id: u64, st: artery.model.Status, url: str, name: str, total: u64, done: u64, error: str, conns: u64) -> artery.model.DownloadView {
+    artery.model.DownloadView { id, url: url.clone(), file_name: name.clone(), host: "example.com", path: "/dl/${name}", total, downloaded: done, speed_bps: 100u64, eta_s: 1u64, status: st, error: error.clone(), connections: conns, segments: [], added_ms: 1u64, completed_ms: 0u64, resumable: true, source_kind: "Direct", header_names: [] }
+}
+
+fn rpc_state() -> artery.rpc.RpcState {
+    let jobs: Vec<artery.model.DownloadView> = []
+    jobs.push(mk_dl(1u64, .Downloading, "https://example.com/a.bin", "a.bin", 1000u64, 400u64, "", 8u64))
+    jobs.push(mk_dl(2u64, .Queued, "https://example.com/b.bin", "b.bin", 2000u64, 0u64, "", 4u64))
+    jobs.push(mk_dl(3u64, .Paused, "https://example.com/c.bin", "c.bin", 3000u64, 100u64, "", 4u64))
+    jobs.push(mk_dl(4u64, .Completed, "https://example.com/d.bin", "d.bin", 4000u64, 4000u64, "", 4u64))
+    jobs.push(mk_dl(5u64, .Failed, "https://example.com/e.bin", "e.bin", 5000u64, 10u64, "HTTP 403", 2u64))
+    jobs.push(mk_dl(6u64, .Cancelled, "https://example.com/f.bin", "f.bin", 6000u64, 20u64, "", 2u64))
+    artery.rpc.RpcState { jobs, active: 1u64, queued: 1u64, completed: 1u64, failed: 1u64, total_speed_bps: 12345u64 }
+}
+
+test "rpc gid helpers round-trip 16-hex ids and accept decimal" {
+    assert artery.rpc.gid_of(1u64) == "0000000000000001"
+    assert artery.rpc.gid_of(16u64) == "0000000000000010"
+    assert artery.rpc.gid_of(255u64) == "00000000000000ff"
+    assert artery.rpc.parse_gid("0000000000000001") == 1u64
+    assert artery.rpc.parse_gid("0000000000000010") == 16u64
+    assert artery.rpc.parse_gid("00000000000000ff") == 255u64
+    assert artery.rpc.parse_gid("0x10") == 16u64
+    assert artery.rpc.parse_gid("16") == 16u64
+    assert artery.rpc.parse_gid("") == 0u64
+    assert artery.rpc.parse_gid("zz") == 0u64
+}
+
+test "rpc getVersion and auth via token param or header" {
+    let st = rpc_state()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"aria2.getVersion\",\"params\":[\"token:tok\"]}"
+    let r = artery.rpc.rpc_handle(body, "", "tok", st.clone())
+    assert r.http_status == 200u16
+    assert r.authorized
+    assert std.text.contains(r.body, "\"id\":\"1\"")
+    assert std.text.contains(r.body, "\"version\":\"0.1.0\"")
+    assert std.text.contains(r.body, "\"result\":{")
+    let hdr = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"aria2.getVersion\"}", "tok", "tok", st.clone())
+    assert hdr.authorized
+    assert std.text.contains(hdr.body, "\"id\":7")
+    let obj = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.getVersion\",\"params\":{\"token\":\"token:tok\"}}", "", "tok", st.clone())
+    assert obj.authorized
+    assert std.text.contains(obj.body, "\"version\"")
+    // Missing or wrong token -> JSON-RPC Unauthorized, not the API envelope.
+    let bad = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.getVersion\"}", "", "tok", st.clone())
+    assert !bad.authorized
+    assert bad.error_code == "UNAUTHORIZED"
+    assert std.text.contains(bad.body, "\"code\":1")
+    assert std.text.contains(bad.body, "Unauthorized")
+    let wrong = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.getVersion\",\"params\":[\"token:nope\"]}", "", "tok", st)
+    assert !wrong.authorized
+    assert std.text.contains(wrong.body, "Unauthorized")
+}
+
+test "rpc addUri builds AddRequest with options and returns next gid" {
+    let st = rpc_state()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"a1\",\"method\":\"aria2.addUri\",\"params\":[\"token:tok\",[\"https://example.com/file.zip\"],{\"dir\":\"/tmp/out\",\"out\":\"custom.zip\",\"split\":\"4\",\"referer\":\"https://example.com/page\",\"user-agent\":\"TestUA/1\",\"header\":[\"X-Api-Key: k\",\"Bad Header: x\"]}]}"
+    let r = artery.rpc.rpc_handle(body, "", "tok", st)
+    assert r.authorized
+    assert r.commands.len() == 1u64
+    assert std.text.contains(r.body, "\"result\":\"0000000000000007\"")
+    match r.commands[0u64] {
+        .AddRequest { url, dir, connections, file_name, headers } => {
+            assert url == "https://example.com/file.zip"
+            assert dir == "/tmp/out"
+            assert connections == 4u64
+            assert file_name == "custom.zip"
+            assert artery.engine.header_value(headers, "Referer") == "https://example.com/page"
+            assert artery.engine.header_value(headers, "User-Agent") == "TestUA/1"
+            assert artery.engine.header_value(headers, "X-Api-Key") == "k"
+            assert headers.len() == 3u64
+        },
+        _ => assert false,
+    }
+    // Unsupported URI scheme is rejected.
+    let ftp = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.addUri\",\"params\":[\"token:tok\",[\"ftp://example.com/x\"]]}", "", "tok", rpc_state())
+    assert std.text.contains(ftp.body, "\"code\":-32602")
+    assert ftp.commands.len() == 0u64
+}
+
+test "rpc tellStatus, tellActive, tellWaiting, tellStopped and getGlobalStat" {
+    let st = rpc_state()
+    let ts = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.tellStatus\",\"params\":[\"token:tok\",\"0000000000000001\"]}", "", "tok", st.clone())
+    assert std.text.contains(ts.body, "\"gid\":\"0000000000000001\"")
+    assert std.text.contains(ts.body, "\"status\":\"active\"")
+    assert std.text.contains(ts.body, "\"totalLength\":1000")
+    assert std.text.contains(ts.body, "\"completedLength\":400")
+    assert std.text.contains(ts.body, "\"connections\":8")
+    assert std.text.contains(ts.body, "\"path\":\"/dl/a.bin\"")
+    let tf = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.tellStatus\",\"params\":[\"token:tok\",\"0000000000000005\"]}", "", "tok", st.clone())
+    assert std.text.contains(tf.body, "\"status\":\"error\"")
+    assert std.text.contains(tf.body, "\"errorCode\":\"12\"")
+    assert std.text.contains(tf.body, "\"errorMessage\":\"HTTP 403\"")
+    let tc = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.tellStatus\",\"params\":[\"token:tok\",\"0000000000000006\"]}", "", "tok", st.clone())
+    assert std.text.contains(tc.body, "\"status\":\"removed\"")
+    let miss = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.tellStatus\",\"params\":[\"token:tok\",\"0000000000000099\"]}", "", "tok", st.clone())
+    assert std.text.contains(miss.body, "GID not found")
+
+    let act = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.tellActive\",\"params\":[\"token:tok\"]}", "", "tok", st.clone())
+    assert std.text.contains(act.body, "\"gid\":\"0000000000000001\"")
+    assert !std.text.contains(act.body, "\"gid\":\"0000000000000004\"")
+    let wait = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.tellWaiting\",\"params\":[\"token:tok\",0,10]}", "", "tok", st.clone())
+    assert std.text.contains(wait.body, "\"gid\":\"0000000000000002\"")
+    assert std.text.contains(wait.body, "\"gid\":\"0000000000000003\"")
+    assert !std.text.contains(wait.body, "\"gid\":\"0000000000000001\"")
+    let wait1 = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.tellWaiting\",\"params\":[\"token:tok\",1,1]}", "", "tok", st.clone())
+    assert std.text.contains(wait1.body, "\"gid\":\"0000000000000003\"")
+    assert !std.text.contains(wait1.body, "\"gid\":\"0000000000000002\"")
+    let stop = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.tellStopped\",\"params\":[\"token:tok\",0,100]}", "", "tok", st.clone())
+    assert std.text.contains(stop.body, "\"gid\":\"0000000000000004\"")
+    assert std.text.contains(stop.body, "\"gid\":\"0000000000000005\"")
+    assert std.text.contains(stop.body, "\"gid\":\"0000000000000006\"")
+    assert !std.text.contains(stop.body, "\"gid\":\"0000000000000001\"")
+    let gs = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.getGlobalStat\",\"params\":[\"token:tok\"]}", "", "tok", st)
+    assert std.text.contains(gs.body, "\"downloadSpeed\":12345")
+    assert std.text.contains(gs.body, "\"uploadSpeed\":\"0\"")
+    assert std.text.contains(gs.body, "\"numActive\":1")
+    assert std.text.contains(gs.body, "\"numWaiting\":1")
+    assert std.text.contains(gs.body, "\"numStopped\":2")
+}
+
+test "rpc pause/unpause/remove/purge map to engine commands" {
+    let st = rpc_state()
+    let p = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.pause\",\"params\":[\"token:tok\",\"0000000000000001\"]}", "", "tok", st.clone())
+    assert std.text.contains(p.body, "\"result\":\"0000000000000001\"")
+    assert p.commands.len() == 1u64
+    assert p.commands[0u64] is .Pause(1u64)
+    let fp = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.forcePause\",\"params\":[\"token:tok\",\"0000000000000001\"]}", "", "tok", st.clone())
+    assert fp.commands[0u64] is .Pause(1u64)
+    let u = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.unpause\",\"params\":[\"token:tok\",\"0000000000000003\"]}", "", "tok", st.clone())
+    assert u.commands[0u64] is .Resume(3u64)
+    let rm = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.remove\",\"params\":[\"token:tok\",\"0000000000000002\"]}", "", "tok", st.clone())
+    assert rm.commands[0u64] is .Cancel(2u64)
+    let fr = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.forceRemove\",\"params\":[\"token:tok\",\"0000000000000002\"]}", "", "tok", st.clone())
+    assert fr.commands[0u64] is .Cancel(2u64)
+    let purge = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.purgeDownloadResult\",\"params\":[\"token:tok\"]}", "", "tok", st.clone())
+    assert std.text.contains(purge.body, "\"result\":\"OK\"")
+    assert purge.commands[0u64] is .ClearCompleted
+    let miss = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.pause\",\"params\":[\"token:tok\",\"0000000000000099\"]}", "", "tok", st)
+    assert std.text.contains(miss.body, "GID not found")
+    assert miss.commands.len() == 0u64
+}
+
+test "rpc handles unknown methods, parse errors, batches and system.multicall" {
+    let st = rpc_state()
+    let unk = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.changeOption\",\"params\":[\"token:tok\",\"0000000000000001\"]}", "", "tok", st.clone())
+    assert std.text.contains(unk.body, "\"code\":-32601")
+    assert std.text.contains(unk.body, "Method not found")
+    let parse = artery.rpc.rpc_handle("{not json", "", "tok", st.clone())
+    assert parse.http_status == 400u16
+    assert std.text.contains(parse.body, "\"code\":-32700")
+    let batch = artery.rpc.rpc_handle("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"aria2.getVersion\",\"params\":[\"token:tok\"]},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"aria2.getGlobalStat\",\"params\":[\"token:tok\"]}]", "", "tok", st.clone())
+    assert batch.authorized
+    assert std.text.starts_with(batch.body, "[")
+    assert std.text.contains(batch.body, "\"id\":1")
+    assert std.text.contains(batch.body, "\"id\":2")
+    let mc_body = "{\"jsonrpc\":\"2.0\",\"id\":\"mc\",\"method\":\"system.multicall\",\"params\":[\"token:tok\",[{\"methodName\":\"aria2.getVersion\",\"params\":[]},{\"methodName\":\"aria2.tellStatus\",\"params\":[\"0000000000000001\"]},{\"methodName\":\"aria2.pause\",\"params\":[\"0000000000000002\"]}]]}"
+    let mc = artery.rpc.rpc_handle(mc_body, "", "tok", st)
+    assert mc.authorized
+    assert std.text.contains(mc.body, "\"result\":[{")
+    assert std.text.contains(mc.body, "\"gid\":\"0000000000000001\"")
+    assert mc.commands.len() == 1u64
+    assert mc.commands[0u64] is .Pause(2u64)
+}
+
+test "api /jsonrpc route accepts POST and rejects other methods" {
+    let empty: Vec<artery.api.AddHeader> = []
+    match artery.api.route("POST", "/jsonrpc", "", empty, "{}", "tok", 17890u64, false, 0u64, 0u64) {
+        .JsonRpc { body } => assert body == "{}",
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/jsonrpc", "", empty, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => {
+            assert r.status == 405u16
+            assert std.text.contains(r.body, "-32600")
+        },
+        _ => assert false,
+    }
+}

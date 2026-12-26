@@ -31,8 +31,24 @@
     }
   });
 
-  const EXT_RE =
-    /\.(m3u8|mpd|zip|rar|7z|tar|gz|tgz|bz2|xz|pdf|exe|msi|dmg|pkg|iso|img|apk|deb|rpm|mp4|mkv|avi|mov|webm|mp3|flac|wav|m4a|ogg|jpg|jpeg|png|gif|webp|bmp|svg|doc|docx|xls|xlsx|ppt|pptx|csv|epub|bin|dat|torrent)(\?|#|$)/i;
+  // Link classification: HLS / Video / Audio / Image / Archive / Document / File.
+  const TYPES = [
+    ["HLS", /\.(m3u8)(\?|#|$)/i],
+    ["Video", /\.(mp4|mkv|avi|mov|webm|m4v|ts|m4s|mpd|flv|wmv|3gp)(\?|#|$)/i],
+    ["Audio", /\.(mp3|flac|wav|m4a|aac|ogg|opus|wma)(\?|#|$)/i],
+    ["Image", /\.(jpg|jpeg|png|gif|webp|bmp|svg|avif|tiff?)(\?|#|$)/i],
+    ["Archive", /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|iso|img|apk|deb|rpm)(\?|#|$)/i],
+    ["Document", /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|csv|epub|txt|rtf|md)(\?|#|$)/i],
+    ["File", /\.(exe|msi|dmg|pkg|bin|dat|torrent)(\?|#|$)/i],
+  ];
+
+  function classify(url) {
+    const clean = String(url).split("#")[0];
+    for (const [name, re] of TYPES) {
+      if (re.test(clean)) return name;
+    }
+    return "";
+  }
 
   function absUrl(raw) {
     try {
@@ -42,9 +58,9 @@
     }
   }
 
-  function isDownloadable(url) {
+  function isDownloadable(url, forcedType) {
     if (!url || !/^https?:\/\//i.test(url)) return false;
-    return EXT_RE.test(url.split("#")[0]);
+    return !!forcedType || !!classify(url);
   }
 
   function labelFor(el) {
@@ -65,23 +81,30 @@
   function collectLinks() {
     const seen = new Set();
     const out = [];
-    function add(raw, label, size) {
+    function add(raw, label, size, forcedType) {
       const url = absUrl(raw);
-      if (!isDownloadable(url)) return;
+      const type = forcedType || classify(url);
+      if (!isDownloadable(url, type)) return;
       if (seen.has(url)) return;
       seen.add(url);
-      out.push({ url, label: label || "", size: size || "" });
+      out.push({ url, type, label: label || "", size: size || "" });
     }
 
     for (const a of document.querySelectorAll("a[href]")) {
-      add(a.getAttribute("href"), labelFor(a), visibleSize(a));
+      add(a.getAttribute("href"), labelFor(a), visibleSize(a), "");
     }
-    for (const m of document.querySelectorAll("video[src], audio[src], source[src], img[src]")) {
-      add(m.getAttribute("src"), m.getAttribute("alt") || m.getAttribute("title") || "", "");
+    for (const m of document.querySelectorAll("video[src], video source[src]")) {
+      add(m.getAttribute("src"), m.getAttribute("title") || "", "", "Video");
+    }
+    for (const m of document.querySelectorAll("audio[src], audio source[src]")) {
+      add(m.getAttribute("src"), m.getAttribute("title") || "", "", "Audio");
+    }
+    for (const m of document.querySelectorAll("img[src]")) {
+      add(m.getAttribute("src"), m.getAttribute("alt") || m.getAttribute("title") || "", "", "Image");
     }
     try {
       for (const e of performance.getEntriesByType("resource")) {
-        if (e && e.name) add(e.name, "", "");
+        if (e && e.name) add(e.name, "", "", "");
       }
     } catch (e) {
       // performance entries are best-effort

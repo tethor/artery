@@ -382,11 +382,14 @@ curl -s -X POST http://127.0.0.1:17890/v1/add \
 handed to Artery with the session cookies, referrer and User-Agent attached. The popup shows the
 connection status, the last handoff result, the intercept toggle and the **popup link grabber** —
 it scans the active tab for downloadable links (archives, media, documents, installers,
-`video`/`audio`/`img` sources and media resources seen by the browser), lets you tick the ones you
-want and queues them in one batch. Right-click a link → **Download with Artery**, or right-click
-the page → **Download all links on page with Artery** (up to 50). Failures show a notification with
-the app's error message and hint. See [`browser-extension/README.md`](browser-extension/README.md)
-for Firefox notes, troubleshooting, permissions rationale and security details.
+`video`/`audio`/`img` sources and media resources seen by the browser), labels each one
+**HLS / Video / Audio / Image / Archive / Document / File** with filter chips (**All / HLS / Video /
+Audio / Files**), lets you tick the ones you want and queues them in one batch. A **Recent
+handoffs** section keeps the last 20 handoffs (ok/fail, time, error tooltip, **Again** button).
+Right-click a link → **Download with Artery**, or right-click the page → **Download all links on
+page with Artery** (up to 50). Failures show a notification with the app's error message and hint.
+See [`browser-extension/README.md`](browser-extension/README.md) for Firefox notes, troubleshooting,
+permissions rationale and security details.
 
 ### Rakuten Drive helper (`tools/rakuten-drive.mjs`)
 
@@ -487,6 +490,39 @@ bot protection or reCAPTCHA gates may not render or may need extra `--actions`);
 browser runs in WSL/Docker and cannot reach Windows `127.0.0.1` pages (use the machine's LAN
 address or serve the page inside WSL). `--bb` overrides the browser command, e.g.
 `--bb "wsl -e ~/.local/bin/blood-browser"`.
+## aria2-compatible JSON-RPC (AriaNg)
+
+Artery exposes an aria2-style JSON-RPC 2.0 endpoint at `POST http://127.0.0.1:<port>/jsonrpc`, so
+AriaNg and other aria2 clients can drive it (point AriaNg at `http://127.0.0.1:17890/jsonrpc` and
+use the current token from `api.json` as the RPC secret):
+
+```bash
+curl -s -X POST http://127.0.0.1:17890/jsonrpc -H "Content-Type: application/json" -d '{
+  "jsonrpc":"2.0","id":"1","method":"aria2.addUri",
+  "params":["token:<token>",["https://proof.ovh.net/files/10Mb.dat"],{"dir":"C:\\Downloads\\Artery","split":"4","header":["Referer: https://example.com/"]}]
+}'
+# -> {"jsonrpc":"2.0","id":"1","result":"0000000000000001"}
+curl -s -X POST http://127.0.0.1:17890/jsonrpc -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":"2","method":"aria2.tellStatus","params":["token:<token>","0000000000000001"]}'
+```
+
+- **Auth**: `X-Artery-Token: <token>` header, or aria2-style `"token:<token>"` as the first param
+  (object params may carry `"token"`). Because the token is the credential and JSON-RPC never uses
+  browser cookies, any `Origin` is accepted when the token matches (AriaNg runs on a web origin).
+  A missing/wrong token returns a JSON-RPC error `{"code":1,"message":"Unauthorized"}`.
+- **Methods**: `aria2.getVersion`, `aria2.addUri` (`dir`, `out`, `header` array of `"Name: value"`,
+  `split` / `max-connection-per-server`, `referer`, `user-agent`), `aria2.tellStatus`,
+  `aria2.tellActive`, `aria2.tellWaiting`, `aria2.tellStopped`, `aria2.getGlobalStat`,
+  `aria2.pause`, `aria2.forcePause`, `aria2.unpause`, `aria2.remove`, `aria2.forceRemove`,
+  `aria2.purgeDownloadResult`. `keys` filters are accepted and ignored (extra fields are returned).
+- **Gids**: job ids formatted as 16 lowercase hex digits (`0000000000000001`); decimal ids and
+  `0x`-hex are accepted on input. `aria2.addUri` returns the next expected gid (`max job id + 1`);
+  the job shows up in `tellStatus`/`tellActive` once the engine picks it up.
+- **Status mapping**: `Queued` → `waiting`, `Connecting`/`Downloading` → `active`, `Paused` →
+  `paused`, `Completed` → `complete`, `Failed` → `error` (errorCode `12`, errorMessage = job error),
+  `Cancelled` → `removed`. `purgeDownloadResult` maps to `ClearCompleted` (failed/cancelled rows
+  stay until removed in the UI).
+- **Batches & `system.multicall`** are supported; unknown methods return JSON-RPC `-32601`,
+  malformed JSON returns `-32700` (HTTP 400).
 
 ## HLS / live streams
 

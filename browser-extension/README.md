@@ -17,8 +17,11 @@ token automatically.
   does. Toggle it in the popup or options page.
 - **Popup link grabber** — click the toolbar icon to scan the active tab for downloadable links
   (`a[href]` to archives, media, documents and installers; `video`/`audio`/`source`/`img` sources;
-  and media/archive resources seen by `performance.getEntriesByType("resource")`). Pick the ones you
-  want and click **Download N selected with Artery**.
+  and media/archive resources seen by `performance.getEntriesByType("resource")`). Each link is
+  classified **HLS / Video / Audio / Image / Archive / Document / File** with a type badge, and
+  filter chips (**All / HLS / Video / Audio / Files**) narrow the list. Pick the ones you want and
+  click **Download N selected with Artery**. A **Recent handoffs** section lists the last 20
+  handoffs (ok/fail, time, error tooltip, **Again** button).
 - **Context menu** — right-click a link → **Download with Artery**, or right-click the page →
   **Download all links on page with Artery** (up to 50 links).
 - **Error surfacing** — failures show a red `!` badge, a browser notification with the app's

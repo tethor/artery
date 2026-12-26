@@ -114,6 +114,7 @@ pub const VERSION: str = "0.1.0"
     Jobs,
     Logs { tail: u64 },
     Cancel { id: u64 },
+    JsonRpc { body: str },
 }
 
 @derive(Eq) pub struct RequestHead {
@@ -345,6 +346,13 @@ pub fn error_response(e: ApiError) -> Response {
 /// Routes one HTTP request. Pure: the transport loop performs the returned action.
 /// `port`, `paired`, `active` and `queued` are reported by `GET /v1/health`.
 pub fn route(method: str, path: str, query: str, headers: Vec<AddHeader>, body: str, token: str, port: u64, paired: bool, active: u64, queued: u64) -> Action {
+    if path == "/jsonrpc" {
+        // aria2-compatible JSON-RPC: auth is the token (header or `token:` param), so any Origin
+        // is accepted; the RPC layer returns JSON-RPC error objects, not the API error envelope.
+        if method != "POST" { return Action.Respond(Response { status: 405, body: "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Method not allowed\"}}" }) }
+        if body.len() > MAX_BODY_BYTES { return Action.Respond(Response { status: 413, body: "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request too large\"}}" }) }
+        return Action.JsonRpc { body: body.clone() }
+    }
     if path == "/v1/health" {
         if method != "GET" { return Action.Respond(error_response(.MethodNotAllowed)) }
         let pstr = if paired { "true" } else { "false" }
@@ -837,6 +845,34 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
             std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
             artery.log.write_event(paths.log_path, "info", "api", "cancel requested", "{\"id\":${id}}")
             Response { status: 200, body: "{\"ok\":true,\"cancelled\":true}" }
+        },
+        .JsonRpc { body } => {
+            let state = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> artery.rpc.RpcState {
+                artery.rpc.RpcState {
+                    jobs: s.downloads.clone(),
+                    active: s.active_count,
+                    queued: s.queued_count,
+                    completed: s.completed_count,
+                    failed: s.failed_count,
+                    total_speed_bps: s.total_speed_bps,
+                }
+            })
+            let htoken = header_get(head.headers, "X-Artery-Token")
+            let rpc = artery.rpc.rpc_handle(body, htoken, token, state)
+            for c in rpc.commands {
+                std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(c.clone()) })
+            }
+            if !rpc.authorized {
+                set_snapshot_api_error(snap, "HTTP 200 UNAUTHORIZED")
+            } else if rpc.error_code.len() > 0 {
+                set_snapshot_api_error(snap, "HTTP ${rpc.http_status} ${rpc.error_code}")
+            } else {
+                set_snapshot_api_error(snap, "")
+            }
+            let auth_str = if rpc.authorized { "true" } else { "false" }
+            let rpc_level = if rpc.authorized && rpc.error_code.len() == 0 { "info" } else { "warn" }
+            artery.log.write_event(paths.log_path, rpc_level, "rpc", "jsonrpc", "{\"authorized\":${auth_str},\"error_code\":\"${json_escape(rpc.error_code)}\"}")
+            Response { status: rpc.http_status, body: rpc.body }
         },
     }
     let final_resp = finish_request(snap, paths.log_path, head.method, head.path, origin, resp, started)
