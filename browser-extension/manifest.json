@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Artery Download Helper",
+  "version": "0.1.0",
+  "description": "Hand browser downloads and links to the local Artery download manager.",
+  "permissions": ["contextMenus", "cookies", "downloads", "webRequest", "storage", "activeTab"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Artery Download Helper" },
+  "options_page": "options.html"
+}
