@@ -56,7 +56,7 @@ function renderStatus(st) {
   } else {
     connCard.className = "card bad";
     connTitle.textContent = st.lastError ? `Not connected — ${st.lastError}` : "Not connected";
-    connHint.textContent = st.lastErrorHint || "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect.";
+    connHint.textContent = st.lastErrorHint || "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect. Run `artery.exe --install-native-host` once so the extension can start Artery automatically.";
     connectBtn.textContent = "Connect";
   }
   interceptEl.checked = !!st.interceptDownloads;

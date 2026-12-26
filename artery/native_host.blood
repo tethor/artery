@@ -1,0 +1,339 @@
+/// Chrome/Firefox native-messaging host for Artery: lets the browser extension launch Artery when
+/// it is not running (`--native-host`), plus the install/uninstall helpers for the host manifest
+/// (`--install-native-host` / `--uninstall-native-host`).
+///
+/// Protocol (Chrome native messaging): stdin/stdout frames are a 4-byte little-endian length
+/// followed by a UTF-8 JSON message. Nothing but framed responses is written to stdout.
+namespace artery.native_host
+
+pub const HOST_NAME: str = "com.artery.host"
+/// Pinned Firefox extension id (manifest `browser_specific_settings.gecko.id`).
+pub const FIREFOX_EXTENSION_ID: str = "artery@tethor.dev"
+/// Pinned Chrome/Edge/Chromium/Brave extension id derived from the manifest `key` public key
+/// (first 32 hex chars of SHA-256 of the DER public key mapped 0-9a-f -> a-p).
+pub const CHROME_EXTENSION_ID: str = "jhloablmkhkpcfibnfhldjmhkgmaakdd"
+
+/// A decoded native-messaging frame: the JSON text and the bytes that follow it.
+pub struct NativeFrame {
+    pub message: str,
+    pub rest: Vec<u8>,
+}
+
+/// Encodes one native-messaging frame: 4-byte little-endian length + UTF-8 JSON bytes.
+pub fn encode_native_message(json: str) -> Vec<u8> {
+    let bytes: [u8] = json
+    let n = bytes.len()
+    let out: Vec<u8> = []
+    out.push((n & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 24u64) & 255u64).to_u8())
+    let i: u64 = 0
+    while i < n {
+        out.push(bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Decodes the first frame from `buf`. Returns `None` when the buffer is incomplete (fewer than 4
+/// length bytes or fewer than `length` payload bytes) or the length is invalid (`0` or > 1 MiB).
+pub fn decode_native_message(buf: Vec<u8>) -> Option<NativeFrame> {
+    if buf.len() < 4u64 { return Option<NativeFrame>.None }
+    let b = buf.view_of()
+    let len = b[0].to_u64() | (b[1].to_u64() << 8u64) | (b[2].to_u64() << 16u64) | (b[3].to_u64() << 24u64)
+    if len == 0u64 || len > 1_048_576u64 { return Option<NativeFrame>.None }
+    if buf.len() < 4u64 + len { return Option<NativeFrame>.None }
+    let message = std.bytes.to_str(buf.view_range(4u64, 4u64 + len)) catch { _ => return Option<NativeFrame>.None }
+    let rest: Vec<u8> = []
+    let total = buf.len()
+    let i: u64 = 4u64 + len
+    while i < total {
+        rest.push(b[i])
+        i += 1u64
+    }
+    Option.Some(NativeFrame { message, rest })
+}
+
+/// Chrome extension id from a 32-hex-char digest prefix: each hex digit `0-9a-f` maps to `a-p`.
+pub fn extension_id_from_hex(hex: str) -> str {
+    let out = ""
+    let n = if hex.len() > 32u64 { 32u64 } else { hex.len() }
+    let i: u64 = 0
+    while i < n {
+        let c = hex.byte(i)
+        let v: u8 = if c >= 48u8 && c <= 57u8 {
+            c - 48u8
+        } else if c >= 97u8 && c <= 102u8 {
+            c - 87u8
+        } else if c >= 65u8 && c <= 70u8 {
+            c - 55u8
+        } else {
+            0u8
+        }
+        std.text.push_byte(mut out, 97u8 + v)
+        i += 1u64
+    }
+    out
+}
+
+/// Chrome/Edge/Chromium/Brave native-messaging host manifest JSON (pins the extension origin).
+pub fn chrome_manifest_json(exe_path: str, extension_id: str) -> str {
+    "{\"name\":\"${HOST_NAME}\",\"description\":\"Artery native messaging host\",\"path\":\"${artery.log.json_escape(exe_path)}\",\"type\":\"stdio\",\"allowed_origins\":[\"chrome-extension://${extension_id}/\"]}"
+}
+
+/// Firefox native-messaging host manifest JSON (`allowed_extensions` with the pinned gecko id).
+pub fn firefox_manifest_json(exe_path: str) -> str {
+    "{\"name\":\"${HOST_NAME}\",\"description\":\"Artery native messaging host\",\"path\":\"${artery.log.json_escape(exe_path)}\",\"type\":\"stdio\",\"allowed_extensions\":[\"${FIREFOX_EXTENSION_ID}\"]}"
+}
+
+/// Chromium-family registry keys (under HKCU) that point at the host manifest on Windows.
+pub fn registry_keys() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("Software\\Google\\Chrome\\NativeMessagingHosts\\${HOST_NAME}")
+    out.push("Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST_NAME}")
+    out.push("Software\\Chromium\\NativeMessagingHosts\\${HOST_NAME}")
+    out.push("Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\${HOST_NAME}")
+    out
+}
+
+/// Firefox registry key (under HKCU) on Windows.
+pub fn firefox_registry_key() -> str {
+    "Software\\Mozilla\\NativeMessagingHosts\\${HOST_NAME}"
+}
+
+/// Windows manifest path: `%LOCALAPPDATA%\\Artery\\native-host\\com.artery.host.json`.
+pub fn windows_manifest_path(localappdata: str) -> str {
+    "${localappdata}\\Artery\\native-host\\${HOST_NAME}.json"
+}
+
+/// Windows Firefox manifest path (same folder, `-firefox` suffix).
+pub fn windows_firefox_manifest_path(localappdata: str) -> str {
+    "${localappdata}\\Artery\\native-host\\${HOST_NAME}-firefox.json"
+}
+
+/// Per-user manifest directories under `home` for the Linux or macOS layout.
+pub fn unix_manifest_dirs(home: str, is_mac: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_mac {
+        out.push("${home}/Library/Application Support/Google/Chrome/NativeMessagingHosts")
+        out.push("${home}/Library/Application Support/Chromium/NativeMessagingHosts")
+        out.push("${home}/Library/Application Support/Mozilla/NativeMessagingHosts")
+    } else {
+        out.push("${home}/.config/google-chrome/NativeMessagingHosts")
+        out.push("${home}/.config/chromium/NativeMessagingHosts")
+        out.push("${home}/.mozilla/native-messaging-hosts")
+    }
+    out
+}
+
+// ───────────────────────────── install / uninstall ─────────────────────────────
+
+fn write_manifest(path: str, body: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.write_atomic(path, body) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Writes the native-messaging host manifest(s) and registers them (registry keys on Windows,
+/// per-user manifest directories on Linux/macOS). Returns a human-readable multi-line report.
+pub fn install_report(exe_path: str, extension_id: str, localappdata: str, home: str) -> str needs { std.sys.Fs, artery.sys.SysNative } {
+    let out = ""
+    if std.os.target() is .Windows {
+        let dir = "${localappdata}\\Artery\\native-host"
+        let _ = std.sys.Fs.make_dir_all(dir.clone()) catch { _ => () }
+        let cpath = windows_manifest_path(localappdata.clone())
+        if write_manifest(cpath.clone(), chrome_manifest_json(exe_path.clone(), extension_id.clone())) {
+            std.text.push(mut out, "manifest: ${cpath} (chrome/edge/chromium/brave)\n")
+        } else {
+            std.text.push(mut out, "manifest FAILED: ${cpath}\n")
+        }
+        for k in registry_keys() {
+            if artery.sys.set_registry_string(k.clone(), "", cpath.clone()) {
+                std.text.push(mut out, "registry: HKCU\\${k} -> ${cpath}\n")
+            } else {
+                std.text.push(mut out, "registry FAILED: HKCU\\${k}\n")
+            }
+        }
+        let fpath = windows_firefox_manifest_path(localappdata.clone())
+        if write_manifest(fpath.clone(), firefox_manifest_json(exe_path.clone())) {
+            std.text.push(mut out, "manifest: ${fpath} (firefox)\n")
+        } else {
+            std.text.push(mut out, "manifest FAILED: ${fpath}\n")
+        }
+        let fk = firefox_registry_key()
+        if artery.sys.set_registry_string(fk.clone(), "", fpath.clone()) {
+            std.text.push(mut out, "registry: HKCU\\${fk} -> ${fpath}\n")
+        } else {
+            std.text.push(mut out, "registry FAILED: HKCU\\${fk}\n")
+        }
+    } else {
+        let is_mac = std.os.macos()
+        for d in unix_manifest_dirs(home.clone(), is_mac) {
+            let _ = std.sys.Fs.make_dir_all(d.clone()) catch { _ => () }
+            let mp = "${d}/${HOST_NAME}.json"
+            let firefox = std.text.contains(d.clone(), "mozilla")
+            let body = if firefox { firefox_manifest_json(exe_path.clone()) } else { chrome_manifest_json(exe_path.clone(), extension_id.clone()) }
+            if write_manifest(mp.clone(), body) {
+                std.text.push(mut out, "manifest: ${mp} (${if firefox { "firefox" } else { "chromium" }})\n")
+            } else {
+                std.text.push(mut out, "manifest FAILED: ${mp}\n")
+            }
+        }
+    }
+    out
+}
+
+/// Removes the native-messaging host manifest(s) and registry keys. Returns a report.
+pub fn uninstall_report(localappdata: str, home: str) -> str needs { std.sys.Fs, artery.sys.SysNative } {
+    let out = ""
+    if std.os.target() is .Windows {
+        for p in [windows_manifest_path(localappdata.clone()), windows_firefox_manifest_path(localappdata.clone())] {
+            let existed = std.sys.Fs.exists(p.clone()) catch { _ => false }
+            let _ = std.sys.Fs.remove(p.clone()) catch { _ => () }
+            if existed {
+                std.text.push(mut out, "removed: ${p}\n")
+            } else {
+                std.text.push(mut out, "absent: ${p}\n")
+            }
+        }
+        for k in registry_keys() {
+            if artery.sys.delete_registry_key(k.clone()) {
+                std.text.push(mut out, "registry removed: HKCU\\${k}\n")
+            } else {
+                std.text.push(mut out, "registry FAILED: HKCU\\${k}\n")
+            }
+        }
+        let fk = firefox_registry_key()
+        if artery.sys.delete_registry_key(fk.clone()) {
+            std.text.push(mut out, "registry removed: HKCU\\${fk}\n")
+        } else {
+            std.text.push(mut out, "registry FAILED: HKCU\\${fk}\n")
+        }
+    } else {
+        let is_mac = std.os.macos()
+        for d in unix_manifest_dirs(home.clone(), is_mac) {
+            let mp = "${d}/${HOST_NAME}.json"
+            let existed = std.sys.Fs.exists(mp.clone()) catch { _ => false }
+            let _ = std.sys.Fs.remove(mp.clone()) catch { _ => () }
+            if existed {
+                std.text.push(mut out, "removed: ${mp}\n")
+            } else {
+                std.text.push(mut out, "absent: ${mp}\n")
+            }
+        }
+    }
+    out
+}
+
+// ───────────────────────────── runtime host ─────────────────────────────
+
+@derive(std.Json) struct HostApiInfo {
+    pub port: u64 = 0,
+    pub token: str = "",
+}
+
+@derive(std.Json) struct HealthReply {
+    pub ok: bool = false,
+    pub paired: bool = false,
+}
+
+struct HostProbe {
+    pub port: u64,
+    pub paired: bool,
+}
+
+fn probe_running(sdir: str) -> Option<HostProbe> needs { std.sys.Fs, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let api_path = artery.engine.join_path(sdir.clone(), "api.json")
+    let text = std.sys.Fs.read_text(api_path) catch { _ => return Option<HostProbe>.None }
+    let info = std.json.decode<HostApiInfo>(text) catch { _ => return Option<HostProbe>.None }
+    if info.port == 0u64 { return Option<HostProbe>.None }
+    match artery.rakuten.http_request("http://127.0.0.1:${info.port}/v1/health", [], "") {
+        .Some(r) => {
+            if r.status != 200u16 { return Option<HostProbe>.None }
+            let h = std.json.decode<HealthReply>(r.body.clone()) catch { _ => HealthReply { ok: false, paired: false } }
+            if !h.ok { return Option<HostProbe>.None }
+            Option.Some(HostProbe { port: info.port, paired: h.paired })
+        },
+        .None => Option<HostProbe>.None,
+    }
+}
+
+fn launch_reply(probe: HostProbe, already: bool) -> str {
+    let p = if probe.paired { "true" } else { "false" }
+    let a = if already { ",\"already\":true" } else { "" }
+    "{\"ok\":true,\"port\":${probe.port},\"paired\":${p}${a}}"
+}
+
+/// Handles one decoded host message: `{"type":"launch"}` ensures Artery is running (spawning the
+/// GUI executable when needed) and reports the port; `{"type":"ping"}` returns `{"ok":true}`.
+pub fn handle_message(message: str, exe_path: str, sdir: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, artery.sys.SysNative } {
+    let v = std.json.decode<std.json.Value>(message) catch { _ => return "{\"ok\":false,\"error\":\"invalid json\"}" }
+    let kind = match try std.json.Value.get(v.clone(), "type") {
+        .Ok(t) => match t {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .Err(_) => "",
+    }
+    if kind == "ping" { return "{\"ok\":true}" }
+    if kind == "launch" {
+        match probe_running(sdir.clone()) {
+            .Some(p) => return launch_reply(p, true),
+            .None => (),
+        }
+        if exe_path.len() == 0u64 { return "{\"ok\":false,\"error\":\"cannot resolve the Artery executable\"}" }
+        if !artery.sys.spawn_detached(exe_path.clone(), "".clone()) {
+            return "{\"ok\":false,\"error\":\"could not launch ${artery.log.json_escape(exe_path)}\"}"
+        }
+        let i: u64 = 0
+        while i < 100u64 {
+            let _ = std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+            match probe_running(sdir.clone()) {
+                .Some(p) => return launch_reply(p, false),
+                .None => (),
+            }
+            i += 1u64
+        }
+        return "{\"ok\":false,\"error\":\"Artery did not start within 10 s\"}"
+    }
+    "{\"ok\":false,\"error\":\"unknown message type\"}"
+}
+
+/// Chrome native-messaging stdio loop: reads framed JSON messages from stdin, answers each with a
+/// framed JSON response on stdout, exits on EOF or an invalid frame. `exe_path` is the Artery
+/// executable to launch when a `launch` request arrives and no instance is running.
+pub fn run_native_host(exe_path: str, sdir: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, artery.sys.SysNative } {
+    let pending = std.bytes.Bytes.new()
+    while true {
+        while pending.len() < 4u64 {
+            let n = std.sys.Stdio.read_in_max(mut pending, 4u64 - pending.len()) catch { _ => 0u64 }
+            if n == 0u64 { return 0u8 }
+        }
+        let len = pending.byte(0u64).to_u64() | (pending.byte(1u64).to_u64() << 8u64) | (pending.byte(2u64).to_u64() << 16u64) | (pending.byte(3u64).to_u64() << 24u64)
+        if len == 0u64 || len > 1_048_576u64 { return 1u8 }
+        while pending.len() < 4u64 + len {
+            let n = std.sys.Stdio.read_in_max(mut pending, 4u64 + len - pending.len()) catch { _ => 0u64 }
+            if n == 0u64 { return 0u8 }
+        }
+        let msg = pending.to_str_range(4u64, 4u64 + len) catch { _ => return 1u8 }
+        let rest: Vec<u8> = []
+        let total = pending.len()
+        let i: u64 = 4u64 + len
+        while i < total {
+            rest.push(pending.byte(i))
+            i += 1u64
+        }
+        pending = std.bytes.Bytes.from_vec(move rest)
+        let resp = handle_message(msg.clone(), exe_path.clone(), sdir.clone())
+        let frame = encode_native_message(resp)
+        match try std.sys.Stdio.write_out(frame.view_of()) {
+            .Ok(_) => (),
+            .Err(_) => return 0u8,
+        }
+    }
+    0u8
+}

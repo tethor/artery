@@ -271,3 +271,58 @@ uint64_t blood_artery_free_space(const uint8_t* path, size_t path_len) {
     free(p);
     return result;
 }
+
+// Registry helpers are Windows-only; the Linux native host installs manifest files instead.
+int32_t blood_artery_set_registry_string(const uint8_t* key_path, size_t key_len, const uint8_t* value_name, size_t name_len, const uint8_t* data, size_t data_len) {
+    (void)key_path; (void)key_len; (void)value_name; (void)name_len; (void)data; (void)data_len;
+    return 0;
+}
+
+int32_t blood_artery_delete_registry_key(const uint8_t* key_path, size_t key_len) {
+    (void)key_path; (void)key_len;
+    return 0;
+}
+
+// Launches `exe_path` in a new session with stdio redirected to /dev/null. `args` is an optional
+// space-separated argument string (may be empty). Returns 1 on success.
+int32_t blood_artery_spawn_detached(const uint8_t* exe_path, size_t exe_len, const uint8_t* args, size_t args_len) {
+    char* exe = dup_utf8(exe_path, exe_len);
+    char* a = dup_utf8(args, args_len);
+    if (!exe || !exe[0]) {
+        free(exe);
+        free(a);
+        return 0;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(exe);
+        free(a);
+        return 0;
+    }
+    if (pid == 0) {
+        setsid();
+        char* argv[12];
+        int n = 0;
+        argv[n++] = exe;
+        if (a && a[0]) {
+            char* tok = strtok(a, " ");
+            while (tok && n < 10) {
+                argv[n++] = tok;
+                tok = strtok(NULL, " ");
+            }
+        }
+        argv[n] = NULL;
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            if (devnull > 2) close(devnull);
+        }
+        execv(exe, argv);
+        _exit(127);
+    }
+    free(exe);
+    free(a);
+    return 1;
+}

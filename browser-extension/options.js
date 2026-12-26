@@ -29,7 +29,7 @@ function renderStatus(st) {
     connTitle.textContent = st.lastError ? `Not connected — ${st.lastError}` : "Not connected";
     connDetail.textContent =
       st.lastErrorHint ||
-      "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect. Run artery.exe --doctor for details.";
+      "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect. Run `artery.exe --install-native-host` once so the extension can start Artery automatically; run artery.exe --doctor for details.";
   }
 }
 

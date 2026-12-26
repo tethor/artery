@@ -1855,3 +1855,92 @@ test "should_reveal only for Completed when open_folder_when_done is set" {
     assert !artery.engine.should_reveal(on.clone(), .Downloading)
     assert !artery.engine.should_reveal(off.clone(), .Completed)
 }
+
+test "native messaging frames: encode, decode, partial and invalid" {
+    let frame = artery.native_host.encode_native_message("{\"type\":\"ping\"}")
+    assert frame.len() == 4u64 + 15u64
+    assert frame[0u64] == 15u8 && frame[1u64] == 0u8 && frame[2u64] == 0u8 && frame[3u64] == 0u8
+    match artery.native_host.decode_native_message(frame.clone()) {
+        .Some(f) => {
+            assert f.message == "{\"type\":\"ping\"}"
+            assert f.rest.len() == 0u64
+        },
+        .None => assert false,
+    }
+    // Non-ASCII UTF-8 round-trips (length is the byte count, not the character count).
+    let uni = "{\"type\":\"ping\",\"note\":\"café\"}"
+    let uframe = artery.native_host.encode_native_message(uni.clone())
+    match artery.native_host.decode_native_message(uframe.clone()) {
+        .Some(f) => assert f.message == uni,
+        .None => assert false,
+    }
+    // Two frames back to back: the second is left in `rest` for the next call.
+    let two: Vec<u8> = []
+    for b in frame.clone() { two.push(b) }
+    for b in frame.clone() { two.push(b) }
+    match artery.native_host.decode_native_message(two) {
+        .Some(f) => {
+            assert f.message == "{\"type\":\"ping\"}"
+            assert f.rest.len() == frame.len()
+            match artery.native_host.decode_native_message(f.rest.clone()) {
+                .Some(f2) => assert f2.message == "{\"type\":\"ping\"}",
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    // Incomplete buffers and invalid lengths are rejected.
+    assert artery.native_host.decode_native_message([1u8, 2u8]) is .None
+    let partial: Vec<u8> = []
+    partial.push(10u8); partial.push(0u8); partial.push(0u8); partial.push(0u8); partial.push(123u8)
+    assert artery.native_host.decode_native_message(partial) is .None
+    assert artery.native_host.decode_native_message([0u8, 0u8, 0u8, 0u8]) is .None
+    assert artery.native_host.decode_native_message([255u8, 255u8, 255u8, 255u8, 1u8]) is .None
+    // Empty message encodes to a 4-byte zero length prefix (which decode treats as invalid).
+    assert artery.native_host.encode_native_message("").len() == 4u64
+}
+
+test "native host manifest builders, paths and extension id" {
+    assert artery.native_host.HOST_NAME == "com.artery.host"
+    assert artery.native_host.FIREFOX_EXTENSION_ID == "artery@tethor.dev"
+    assert artery.native_host.CHROME_EXTENSION_ID.len() == 32u64
+    let id = artery.native_host.extension_id_from_hex("0123456789abcdef0123456789abcdef")
+    assert id == "abcdefghijklmnopabcdefghijklmnop"
+    assert artery.native_host.extension_id_from_hex("ffffffffffffffffffffffffffffffff") == "pppppppppppppppppppppppppppppppp"
+    let chrome = artery.native_host.chrome_manifest_json("C:\\Program Files\\Artery\\artery.exe", artery.native_host.CHROME_EXTENSION_ID)
+    assert std.text.contains(chrome, "\"name\":\"com.artery.host\"")
+    assert std.text.contains(chrome, "\"type\":\"stdio\"")
+    assert std.text.contains(chrome, "\"path\":\"C:\\\\Program Files\\\\Artery\\\\artery.exe\"")
+    assert std.text.contains(chrome, "\"allowed_origins\":[\"chrome-extension://${artery.native_host.CHROME_EXTENSION_ID}/\"]")
+    let firefox = artery.native_host.firefox_manifest_json("/usr/bin/artery")
+    assert std.text.contains(firefox, "\"allowed_extensions\":[\"artery@tethor.dev\"]")
+    assert std.text.contains(firefox, "\"path\":\"/usr/bin/artery\"")
+    assert !std.text.contains(firefox, "allowed_origins")
+    let keys = artery.native_host.registry_keys()
+    assert keys.len() == 4u64
+    assert keys[0u64] == "Software\\Google\\Chrome\\NativeMessagingHosts\\com.artery.host"
+    assert keys[1u64] == "Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.artery.host"
+    assert keys[2u64] == "Software\\Chromium\\NativeMessagingHosts\\com.artery.host"
+    assert keys[3u64] == "Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\com.artery.host"
+    assert artery.native_host.firefox_registry_key() == "Software\\Mozilla\\NativeMessagingHosts\\com.artery.host"
+    assert artery.native_host.windows_manifest_path("C:\\Users\\me\\AppData\\Local") == "C:\\Users\\me\\AppData\\Local\\Artery\\native-host\\com.artery.host.json"
+    let linux = artery.native_host.unix_manifest_dirs("/home/me", false)
+    assert linux.len() == 3u64
+    assert linux[0u64] == "/home/me/.config/google-chrome/NativeMessagingHosts"
+    assert linux[1u64] == "/home/me/.config/chromium/NativeMessagingHosts"
+    assert linux[2u64] == "/home/me/.mozilla/native-messaging-hosts"
+    let mac = artery.native_host.unix_manifest_dirs("/Users/me", true)
+    assert mac.len() == 3u64
+    assert mac[0u64] == "/Users/me/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+    assert mac[2u64] == "/Users/me/Library/Application Support/Mozilla/NativeMessagingHosts"
+}
+
+test "cli parses native host flags" {
+    assert artery.cli.parse_cli_args(["--install-native-host"]).action == artery.cli.CliAction.InstallNativeHost
+    assert artery.cli.parse_cli_args(["--uninstall-native-host"]).action == artery.cli.CliAction.UninstallNativeHost
+    assert artery.cli.parse_cli_args(["--native-host"]).action == artery.cli.CliAction.NativeHost
+    let u = artery.cli.usage_text()
+    assert std.text.contains(u, "--install-native-host")
+    assert std.text.contains(u, "--uninstall-native-host")
+    assert std.text.contains(u, "--native-host")
+}

@@ -14,6 +14,9 @@ pub shareable extern service SysNative {
     fn register_protocol(exe_path: [u8]) -> i32 = "blood_artery_register_protocol"
     fn hash_file(algo: i32, path: [u8], mut out: [u8]) -> i32 = "blood_artery_hash_file"
     fn free_space(path: [u8]) -> u64 = "blood_artery_free_space"
+    fn set_registry_string(key_path: [u8], value_name: [u8], data: [u8]) -> i32 = "blood_artery_set_registry_string"
+    fn delete_registry_key(key_path: [u8]) -> i32 = "blood_artery_delete_registry_key"
+    fn spawn_detached(exe_path: [u8], args: [u8]) -> i32 = "blood_artery_spawn_detached"
 }
 
 /// Opens a file with the OS default application. Returns false on unsupported platforms or error.
@@ -209,4 +212,26 @@ pub fn protocol_arg(arg: str) -> str {
     let decoded = percent_decode(rest)
     if valid_http_url(decoded) { return decoded }
     ""
+}
+
+/// Sets a REG_SZ value under `HKCU\<key_path>` (Windows; `value_name == ""` = default value).
+/// Returns false on other platforms or error.
+pub fn set_registry_string(key_path: str, value_name: str, data: str) -> bool needs { SysNative } {
+    if std.os.target() is .Wasm { return false }
+    if key_path.len() == 0u64 { return false }
+    SysNative.set_registry_string(key_path, value_name, data) != 0
+}
+
+/// Deletes `HKCU\<key_path>` (Windows; true when deleted or absent). False elsewhere.
+pub fn delete_registry_key(key_path: str) -> bool needs { SysNative } {
+    if std.os.target() is .Wasm { return false }
+    if key_path.len() == 0u64 { return false }
+    SysNative.delete_registry_key(key_path) != 0
+}
+
+/// Launches `exe_path` detached from this process with optional `args` (best-effort).
+pub fn spawn_detached(exe_path: str, args: str) -> bool needs { SysNative } {
+    if std.os.target() is .Wasm { return false }
+    if exe_path.len() == 0u64 { return false }
+    SysNative.spawn_detached(exe_path, args) != 0
 }

@@ -21,6 +21,7 @@ artery/
   rakuten.blood      Rakuten Drive transfer adapter: URL/JSON parsers, catalog fetch (query + paginated list), signed /view URLs, binary http_get_bytes
   hls.blood          HLS playlists: master/media parsers, variant/audio pick, URI resolution, output naming
   rpc.blood          aria2-compatible JSON-RPC 2.0 (/jsonrpc): auth, gid formatting, method dispatch, batch/multicall
+  native_host.blood  Browser native-messaging host: stdio framing, manifests, install/uninstall, launch/ping handling
   engine_tests.blood Pure unit tests for engine helpers, CLI parsing, API validation and Rakuten parsing (no network, no fs)
   ui_theme.blood     Design tokens (dark/light palettes), canvas icons, styled primitives, formatters
   ui_screen.blood    Pure UI state machine: UiState, Msg, draw, update, on_snapshot, take_commands
@@ -119,7 +120,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 85 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 88 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 33 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -281,6 +282,24 @@ alignment or overflow before claiming the UI is done.
   `Job.checksum_actual` → `DownloadView.checksum` → `/v1/jobs` `checksum`. `artery.sys.SysNative`
   is `shareable` so workers may call `free_space`/`hash_file`. `/v1/status` includes `free_space`.
   CLI: `--limit-kbps N`, `--sha256 <hex>`.
+- **Native messaging auto-launch** (`artery/native_host.blood` + `cli.blood` + `main.blood` +
+  `sys.blood` + `native/sys_*.c`): `com.artery.host` is a Chrome/Firefox native-messaging host.
+  Framing is 4-byte little-endian length + UTF-8 JSON (`encode_native_message` /
+  `decode_native_message` — the latter returns `Option<NativeFrame{message, rest}>`, `None` on
+  partial buffers or invalid length 0/>1 MiB). `CHROME_EXTENSION_ID` (`jhloablmkhkpcfibnfhldjmhkgmaakdd`)
+  is pinned: it is derived from `browser-extension/manifest.json`'s `key` (first 32 hex chars of
+  SHA-256 of the base64-decoded SPKI DER, mapped 0-9a-f→a-p; `extension_id_from_hex`); Firefox uses
+  `browser_specific_settings.gecko.id = artery@tethor.dev`. `--install-native-host` writes
+  `%LOCALAPPDATA%\Artery\native-host\com.artery.host.json` (+ `-firefox.json`) and registers
+  `HKCU\Software\{Google\Chrome,Microsoft\Edge,Chromium,BraveSoftware\Brave-Browser,Mozilla}\NativeMessagingHosts\com.artery.host` via `artery.sys.set_registry_string`; on Linux/macOS it
+  writes `NativeMessagingHosts` folders under `$HOME`. `--uninstall-native-host` removes both.
+  `--native-host` runs `run_native_host(exe, sdir)`: reads frames from stdin with
+  `std.sys.Stdio.read_in_max`, answers `ping` → `{"ok":true}` and `launch` → probes `api.json` +
+  `/v1/health`, spawns `artery.exe` detached (`artery.sys.spawn_detached`), waits up to 10 s and
+  replies `{"ok":true,"port":N,"paired":bool}` (plus `"already":true` when running); nothing but
+  framed responses goes to stdout. Keep stdout clean: diagnostics go to stderr. The extension
+  (`background.js` `tryNativeLaunch`) throttles attempts and keeps the "not running" error with the
+  `--install-native-host` hint when the host is missing.
 - **Settings: categories, reveal, locale/accent** (`model.blood` + `engine.blood` + `api.blood`):
   `Settings` gains defaulted `categories: Vec<CategoryRule>` (`{name, extensions, dir}`),
   `open_folder_when_done: bool`, `locale: str = "en"`, `accent: u64 = 0` — old `state.json` decodes

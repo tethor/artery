@@ -228,6 +228,39 @@ pub fn main() -> u8 {
             let ok = run_doctor(api_path.clone(), paired_path.clone(), log_path.clone(), state_path.clone())
             return if ok { 0u8 } else { 1u8 }
         }
+        if cli.action is .InstallNativeHost {
+            let exe = std.sys.Process.self_path() catch { _ => "" }
+            let local = match std.sys.Env.var("LOCALAPPDATA") {
+                .Some(p) => p,
+                .None => "".clone(),
+            }
+            let home = match std.sys.Env.var("HOME") {
+                .Some(h) => h,
+                .None => "".clone(),
+            }
+            let rep = artery.native_host.install_report(exe, artery.native_host.CHROME_EXTENSION_ID, local, home)
+            print_line(rep)
+            print_line("OK: native messaging host installed (extension id ${artery.native_host.CHROME_EXTENSION_ID})")
+            return 0u8
+        }
+        if cli.action is .UninstallNativeHost {
+            let local = match std.sys.Env.var("LOCALAPPDATA") {
+                .Some(p) => p,
+                .None => "".clone(),
+            }
+            let home = match std.sys.Env.var("HOME") {
+                .Some(h) => h,
+                .None => "".clone(),
+            }
+            let rep = artery.native_host.uninstall_report(local, home)
+            print_line(rep)
+            print_line("OK: native messaging host uninstalled")
+            return 0u8
+        }
+        if cli.action is .NativeHost {
+            let exe = std.sys.Process.self_path() catch { _ => "" }
+            return artery.native_host.run_native_host(exe, sdir)
+        }
         // `--resolve <url>`: print the catalog of a Rakuten Drive transfer and exit.
         if cli.action is .Resolve {
             match artery.rakuten.fetch_catalog(cli.resolve_url) {

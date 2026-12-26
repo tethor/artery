@@ -1,7 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Artery Download Helper",
-  "version": "0.3.0",
+  "version": "0.4.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu0rT34b0LXhDpM7/3VE5P2b+vspKzWCqoIrOP3oF48P7/LCBL919y73barl2MEwV6EaQJ3TwukdDo1AsTsSdu4YydvyU+HIENDQvAOmAI7AsNKrKZwjrAjcLMNkkt0yHfNi8PFGJqC6TPF5XPnTjtxMPYXp1QAOIRHapIySlddYI+NFtRmt3vAIbBlMtTuVDI1TZtQ7q9OzOeeJiyIs5cvMLiL4toNBN9SglHhSUX13oeD5HUMTc/4wwNgQOHLTzC+1qNYnidr7J57EDEHAyRvBCj/JD5670ltLsygDcxtYeeDddsmEqB2VLYboPh9JFmTPYu/4wYy4e9IAbyJf18wIDAQAB",
+  "browser_specific_settings": { "gecko": { "id": "artery@tethor.dev" } },
   "description": "Hand browser downloads and links to the local Artery download manager.",
   "permissions": ["contextMenus", "cookies", "downloads", "webRequest", "storage", "activeTab", "scripting", "notifications"],
   "host_permissions": ["http://127.0.0.1/*"],
