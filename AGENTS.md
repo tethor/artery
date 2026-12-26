@@ -86,6 +86,25 @@ included), otherwise `AddRequest` / `Add`; the detail inspector's Limit segmente
 `Command.SetSpeedLimit` for active/paused/queued jobs and is disabled for terminal jobs; completed
 jobs with `DownloadView.checksum` show a SHA-256 row. `ui_theme.segmented` takes a `disabled` flag.
 
+i18n, accents and the categories editor also stay pure in `ui_screen`:
+- **i18n**: `t(locale, key)` / `tf(locale, key, "{name}", value)` / `replace_all` with `t_en` and
+  `t_es` tables; `norm_locale` maps `es*` → `"es"` and anything else → `"en"` (unknown keys return
+  the key, Spanish misses fall back to English). `i18n_keys()` lists every key for tests. All draw
+  and toast strings go through `t(s.locale, ...)`; engine error messages stay as sent.
+- **Accents**: `ui_theme.accent_tokens(dark, index)` / `accent_spec` define 5 schemes (Crimson
+  `#dc2626`, Azure `#2563eb`, Emerald `#047857`, Amber `#b45309`, Violet `#7c3aed`; hover/pressed
+  per dark/light, soft tint, on-accent ink, focus ring, accent text) and `palette(dark, accent)`
+  takes the index. `relative_luminance(hex)` / `contrast_ratio(a, b)` verify WCAG ratios (white on
+  accent ≥ 4.5:1 for every scheme). `UiState.accent` mirrors `settings.accent`; the Settings
+  swatches (`Msg.SetAccent`) emit `UpdateSettings` immediately with `build_settings`.
+- **Categories editor**: pure `parse_category_extensions` (trims, strips dots, lowercases, dedupes),
+  `validate_category_rule` (returns "" or an error key), `unique_category_name`,
+  `add_category_rule`, `update_category_rule`, `remove_category_rule`, `category_rule_label`.
+  `UiState.set_categories` is the working list; the Settings `Categories` section is collapsible,
+  lists rules with Edit/Remove, opens an inline form (`Msg.CatAdd` / `CatEdit` / `CatSave` /
+  `CatCancel`, folder Browse via `BrowseTarget.CatDir`) and persists on Apply through
+  `UpdateSettings`. `Msg.SetLang` / `Msg.SetAccent` also emit `UpdateSettings` right away.
+
 History and scheduling also stay pure in `ui_screen`: `filter_history`, `history_counts`,
 `history_time_label` (UTC `YYYY-MM-DD HH:MM`), `history_clear_prompt`, `start_offset_ms`,
 `new_start_at_ms`. `DialogKind.History` (`draw_history_dialog`) lists `Snapshot.history` with
@@ -124,7 +143,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
 blood test artery/engine_tests.blood        # 88 pure tests, < 10 s
-blood test artery/ui_tests.blood            # 33 headless UI interaction tests, < 10 s
+blood test artery/ui_tests.blood            # 38 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
 ```
@@ -231,8 +250,8 @@ alignment or overflow before claiming the UI is done.
   `run_job` streams it directly instead of requesting the URL a second time.
 - **Scheduler & speed limit**: the engine loop starts queued jobs with `next_to_start(queued_ids,
   running, settings.max_concurrent)` (FIFO, `max_concurrent` authoritative; `max_active` is kept in
-  sync for older state files). `max_concurrent` and `speed_limit_kbps` are `Settings` fields (UI
-  Settings dialog does not edit them yet); `speed_limit_kbps` is enforced by
+  sync for older state files). `max_concurrent` and `speed_limit_kbps` are `Settings` fields
+  (edited in the Settings dialog); `speed_limit_kbps` is enforced by
   `throttle_delay_ns` over a shared rate window in `Core` (`rate_start_ns`/`rate_bytes`), slept
   outside the core mutex.
 - **Filename safety & duplicates**: `dedupe_name(name, taken)` is pure and tested; `run_job` picks
@@ -307,8 +326,8 @@ alignment or overflow before claiming the UI is done.
   `Settings` gains defaulted `categories: Vec<CategoryRule>` (`{name, extensions, dir}`),
   `open_folder_when_done: bool`, `locale: str = "en"`, `accent: u64 = 0` — old `state.json` decodes
   with defaults and UI `Settings` literals that omit them get defaults, so `ui_screen`'s
-  `ApplySettings`/`ToggleTheme` literals copy the four fields from `s.snap.settings` to avoid
-  wiping persisted values. Pure helpers in `engine.blood`: `extension_of_name` (lowercase ext of a
+  `build_settings` clones `s.snap.settings` and overrides the working fields (and `ToggleTheme`
+  clones it too) to avoid wiping persisted values. Pure helpers in `engine.blood`: `extension_of_name` (lowercase ext of a
   URL path or file name, query/fragment stripped, 1..=16 ASCII alnum), `split_extensions`,
   `sanitize_categories` (trims, drops rules with empty dir/extensions; applied in `UpdateSettings`
   and `load_state`), `pick_category(settings, url, file_name) -> Option<CategoryRule>` (first
