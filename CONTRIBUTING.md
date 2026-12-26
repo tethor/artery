@@ -140,7 +140,7 @@ function return `0`/`-1` (failure) safely. Verify with `blood test artery/sys_te
 | Persistence | `artery/engine.blood` (`PersistState`) | schema version field + migrations, crash-safe journaling, export/import of the queue |
 | Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** Linux builds + tests are green (CI jobs paused behind `ARTERY_CROSS_PLATFORM` for now) — remaining: `tar.gz` release artifact and a real Wayland/X11 + Vulkan GUI run; macOS is unverified (Metal host build, release artifact, `open -R` check) |
 | Benchmarks | `artery/bench.blood` | parallel host matrix, CSV output, automated comparison against `curl` |
-| Docs | `README.md`, `AGENTS.md`, `docs/` | more screenshots, GIFs, a comparison table vs other download managers |
+| Docs | `README.md`, `AGENTS.md`, `docs/` | screenshots/GIFs; keep `docs/API.md`, `docs/CLI.md`, `docs/BROWSER.md`, `docs/HLS.md` and `docs/ENGINE.md` in sync with behavior |
 | Packaging | `.github/workflows/release.yml` | winget/scoop manifest, checksum file, zip bundle with README |
 
 If you are not sure where to start, open an issue with the **Feature request** template or comment on
