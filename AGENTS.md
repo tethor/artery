@@ -107,7 +107,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 77 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 80 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 29 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -269,6 +269,21 @@ alignment or overflow before claiming the UI is done.
   `Job.checksum_actual` → `DownloadView.checksum` → `/v1/jobs` `checksum`. `artery.sys.SysNative`
   is `shareable` so workers may call `free_space`/`hash_file`. `/v1/status` includes `free_space`.
   CLI: `--limit-kbps N`, `--sha256 <hex>`.
+- **Adaptive chunk engine** (`engine.blood`): resumable downloads plan chunks with `plan_chunks`
+  (`chunk_size_for` = clamp(total/(conns*8), 256 KiB, 8 MiB), at least `conns` chunks);
+  `plan_segments` uses it for the fresh multi-segment case and still reuses old `Seg`s on resume
+  (chunks are `Seg`s, so `state.json` from older plans loads unchanged). `run_job` forks `conns`
+  `chunk_worker`s; each calls `claim_chunk(mut c, job_id, gen)` under the core mutex to get the
+  next unfinished, non-busy `Seg` (the `Core.busy: Vec<BusySeg>` set prevents double writes) or,
+  in the endgame, to split a busy chunk with > 256 KiB left (`split_chunk`) — the owner's
+  `chunk_end` shrinks and its writes are clamped to `expected_now - done` so the halves never
+  overlap; `release_busy` after each chunk. Workers with nothing claimable wait 25 ms and retry
+  until every chunk is done (so idle workers can help the tail). `report_progress` clamps `done`
+  to the segment length; `coalesce_segs` merges adjacent fully-done chunks after all workers join
+  (never while workers run — indices are live). `seg_worker` keeps the retry/Retry-After/terminal
+  policy and refreshes the chunk end from the core on every request/loop; non-resumable 200 and
+  HLS paths are unchanged. Pure tests cover `chunk_size_for`, `plan_chunks`, `split_chunk`,
+  `coalesce_segs` and the updated `plan_segments`.
 - **Scheduler** (`model.blood` + `engine.blood` + `api.blood` + `cli.blood`): `Job.start_at_ms` /
   `DownloadView.start_at_ms` (epoch ms, `0` = now); pure `job_ready(job, now_ms)` filters the
   queued ids offered to `next_to_start` in the engine loop (re-checked every 40 ms tick, so

@@ -201,12 +201,22 @@ The file map and contracts live in [`AGENTS.md`](AGENTS.md); the short version:
 - **Probe**: `GET` with `Range: bytes=0-0` and manual redirect following (up to 8 hops). `206` gives
   the total from `Content-Range` and marks the file resumable; `200` means the server ignores ranges
   → single-stream mode with `Content-Length` (or unknown length).
-- **Plan** (`plan_segments`, pure and unit-tested): resumable files ≥ 1 MiB are split into
-  `min(connections, total / 256 KiB)` contiguous ranges; otherwise one segment. Existing progress is
+- **Plan** (`plan_segments` + `plan_chunks`, pure and unit-tested): resumable files ≥ 1 MiB are
+  split into work-stealing chunks of `clamp(total / (connections × 8), 256 KiB, 8 MiB)` (at least
+  one chunk per worker); smaller or non-resumable files use one segment. Existing progress is
   reused on resume and capped to segment length.
-- **Workers**: each segment opens its own HTTP stream with `Range: bytes=<start+done>-<end>` and
-  `Accept-Encoding: identity`, writes 64 KiB chunks at absolute offsets, and reports progress under
-  the core mutex. Transient failures retry up to 6 attempts with 250 ms → 4 s backoff; an idle read
+- **Adaptive chunked engine** (`chunk_worker`, `claim_chunk`): `connections` workers steal chunks
+  from the shared segment list — each worker claims the next unfinished chunk that no other worker
+  owns (a busy set prevents double writes), streams it with `Range: bytes=<start+done>-<end>` and
+  `Accept-Encoding: identity`, writes 16–64 KiB pieces at absolute offsets and reports progress
+  under the core mutex. A slow connection therefore only delays its current small chunk, never the
+  tail of the file.
+- **Endgame**: when every unfinished chunk is already owned by a worker and one has more than
+  256 KiB left, `split_chunk` halves it — the owner keeps the first half (its next range request
+  and writes are clamped to the new end) and an idle worker takes the second half, so all
+  connections stay busy until the last bytes. Completed chunks are coalesced (`coalesce_segs`) when
+  the job finishes so `state.json` stays small.
+- **Workers**: transient failures retry up to 6 attempts with 250 ms → 4 s backoff; an idle read
   (1.5 s) lets the worker observe pause/cancel. `429`/`503`/`408` responses honor `Retry-After`
   (delta-seconds or an HTTP-date, capped at 30 s plus ≤ 150 ms jitter); `401`/`403`/`410` are
   terminal — the job fails fast with `HTTP <status>: <body snippet>` and is never retried.
