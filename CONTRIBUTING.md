@@ -78,6 +78,33 @@ blood build artery.smoke.main -o smoke.exe
 
 Results of the last full run are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
+## Native integration
+
+`artery/sys.blood` wraps the native desktop-integration FFI declared in `package.blood`
+(`blood_artery_*`, implemented in `native/sys_win.c`, `native/sys_mac.m` and `native/sys_linux.c`):
+
+| Symbol | Purpose |
+| --- | --- |
+| `blood_artery_open_file` | Open a file with the OS default application |
+| `blood_artery_reveal_file` | Reveal a file in Explorer / Finder / xdg-open |
+| `blood_artery_open_url` | Open a URL in the default browser |
+| `blood_artery_clipboard_text` | Read the clipboard into a caller buffer (UTF-8 byte length) |
+| `blood_artery_shutdown_pc` | Power off (Windows enables `SE_SHUTDOWN_NAME` first) |
+| `blood_artery_register_protocol` | Register the `artery://` protocol handler |
+
+ABI conventions: strings are passed as UTF-8 `(const uint8_t* ptr, size_t len)` (Blood coerces
+`str` to `[u8]` for the extern service); booleans return `i32` (`0`/`1`); `clipboard_text` writes
+UTF-8 into the caller's buffer and returns the byte length (`0` empty, `<0` error). The Blood wrapper
+copies that buffer into an owned `str`, so no native pointer is returned or freed across the ABI.
+
+Behaviour is best effort: Linux shells out to `xdg-open`, `xclip`/`xsel`/`wl-paste`, `systemctl
+poweroff`/`shutdown`, and `xdg-mime`; macOS uses `NSWorkspace`/`NSPasteboard` and `osascript`, and
+`register_protocol` returns `false` there because it needs an app bundle. To add a platform stub,
+implement the same symbols in a new `native/sys_<platform>.c` (C only, no C++), add it to the
+matching `Link` `c_sources` (and any system `libs`/`frameworks`) in `package.blood`, and have the
+function return `0`/`-1` (failure) safely. Verify with `blood test artery/sys_tests.blood`,
+`blood build artery.sys_smoke.main -o sys_smoke.exe` and `.\sys_smoke.exe`.
+
 ## Where to help
 
 | Area | Files | Ideas |

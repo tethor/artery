@@ -22,8 +22,13 @@ artery/
   ui.blood           Runner wiring: pumps ui.app.Runner, bridges Snapshot/Command, reveal + picker
   picker.blood       Native folder chooser wrapper (Windows SHBrowseForFolderW, macOS NSOpenPanel,
                      Linux zenity/kdialog) behind the `artery.picker.PickerSys` extern service
+  sys.blood          Native desktop integration wrapper (open/reveal file, open URL, clipboard,
+                     shutdown, artery:// protocol registration) behind `artery.sys.SysNative`
+  sys_tests.blood    Pure unit tests for the `first_url` / `protocol_arg` helpers
+  sys_smoke.blood    Smoke check for clipboard FFI + URL helpers (`artery.sys_smoke.main`)
   main.blood         Entry point: boots engine on a worker task, then runs the UI
-native/              C/ObjC FFI sources for the folder picker (picker_win.c, picker_mac.m, picker_linux.c)
+native/              C/ObjC FFI sources: folder picker (picker_win.c, picker_mac.m, picker_linux.c)
+                     and desktop integration (sys_win.c, sys_mac.m, sys_linux.c)
   bench.blood        Engine CLI: benchmark + pause/resume/restart verification (prints BLAKE3)
   smoke.blood        Headless end-to-end: UI state machine -> Command.Add -> engine -> toasts
 package.blood        Blood package manifest (deps: ui, ui.app, http, http.tls)
@@ -33,7 +38,10 @@ package.lock         Verified dependency lock (commit changes when deps change)
 The root `package.blood` declares the `blood_artery_*` FFI symbols and per-platform `Link` entries for
 `native/`. `ui_screen` stays pure: a Browse click sets `UiState.browse_request: Option<BrowseTarget>`;
 `ui.blood` calls `artery.picker.pick_folder(...)` and feeds the result back with
-`artery.ui_screen.apply_browse(mut state, picked)`.
+`artery.ui_screen.apply_browse(mut state, picked)`. Desktop integration (`artery/sys.blood`) uses the
+same ABI conventions: strings cross as UTF-8 (`const uint8_t*` + length), booleans return `i32` 0/1,
+and `blood_artery_clipboard_text` writes into a caller buffer and returns its byte length (0 empty,
+<0 error); the Blood wrapper copies it into an owned `str`.
 
 Rules of the architecture:
 
