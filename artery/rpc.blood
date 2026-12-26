@@ -1,0 +1,484 @@
+/// aria2-compatible JSON-RPC 2.0 endpoint (`POST /jsonrpc`) for AriaNg / aria2 clients.
+///
+/// Auth: `X-Artery-Token` header, or aria2-style `"token:<api token>"` as the first param (or a
+/// `token` field in object params). The token is the credential and the endpoint never relies on
+/// browser cookies, so any `Origin` is accepted when the token matches (AriaNg runs on a web
+/// origin). `system.multicall` and JSON-RPC batches are supported.
+///
+/// Methods map onto the engine command queue and the snapshot; gids are the job id formatted as
+/// 16 lowercase hex digits (decimal ids are also accepted on input). `aria2.addUri` returns the
+/// next expected gid (`max job id + 1`); the job appears in `tellStatus`/`tellActive` once the
+/// engine picks it up.
+namespace artery.rpc
+
+pub struct RpcState {
+    pub jobs: Vec<artery.model.DownloadView>,
+    pub active: u64,
+    pub queued: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub total_speed_bps: u64,
+}
+
+pub struct RpcResult {
+    pub http_status: u16,
+    pub body: str,
+    pub commands: Vec<artery.model.Command>,
+    pub authorized: bool,
+    pub error_code: str,
+}
+
+struct OneResult {
+    pub json: str,
+    pub commands: Vec<artery.model.Command>,
+    pub authorized: bool,
+    pub error_code: str,
+}
+
+struct DispatchOut {
+    pub ok: bool,
+    pub result: str,
+    pub code: i64,
+    pub message: str,
+    pub commands: Vec<artery.model.Command>,
+}
+
+// ───────────────────────────── std.json.Value helpers ─────────────────────────────
+
+fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { .. } => match try std.json.Value.get(v, key) {
+            .Ok(x) => Option.Some(x),
+            .Err(_) => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+fn val_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+fn val_u64(v: std.json.Value) -> u64 {
+    match v {
+        .Number { value } => std.text.parse_u64(value.text) catch { _ => 0u64 },
+        .Str { value } => std.text.parse_u64(value) catch { _ => 0u64 },
+        _ => 0u64,
+    }
+}
+
+fn val_i64(v: std.json.Value) -> i64 {
+    match v {
+        .Number { value } => std.text.parse_i64(value.text) catch { _ => 0i64 },
+        .Str { value } => std.text.parse_i64(value) catch { _ => 0i64 },
+        _ => 0i64,
+    }
+}
+
+fn val_list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items.get(i).clone())
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn id_json_of(req: std.json.Value) -> str {
+    match obj_get(req, "id") {
+        .Some(v) => match v {
+            .Str { value } => "\"${artery.log.json_escape(value)}\"",
+            .Number { value } => value.text.clone(),
+            _ => "null",
+        },
+        .None => "null",
+    }
+}
+
+// ───────────────────────────── ids & responses ─────────────────────────────
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// 16 lowercase hex digits for a job id (aria2 gid shape).
+pub fn gid_of(id: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((id >> shift) & 15u64).to_u8()
+        std.text.push_byte(mut out, hex_digit(nib))
+        i += 1u64
+    }
+    out
+}
+
+fn is_hex_char(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+fn parse_hex(s: str) -> u64 {
+    let v: u64 = 0
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < s.len() && i < 16u64 {
+        let c = b[i]
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            return 0u64
+        }
+        v = v * 16u64 + d
+        i += 1u64
+    }
+    v
+}
+
+/// Parses an aria2 gid: 16 hex digits (the shape `gid_of` emits), `0x`-prefixed hex, or a
+/// decimal job id. Returns `0` when invalid.
+pub fn parse_gid(raw: str) -> u64 {
+    let s = std.text.trim(raw)
+    if s.len() == 0 { return 0u64 }
+    if s.starts_with("0x") || s.starts_with("0X") { return parse_hex(s[2..s.len()]) }
+    if s.len() == 16u64 {
+        let b: [u8] = s
+        let all_hex = true
+        for i in 0..s.len() {
+            if !is_hex_char(b[i]) { all_hex = false }
+        }
+        if all_hex { return parse_hex(s) }
+    }
+    std.text.parse_u64(s) catch { _ => parse_hex(s) }
+}
+
+fn rpc_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+fn rpc_err(id_json: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":\"${artery.log.json_escape(message)}\"}}"
+}
+
+// ───────────────────────────── job JSON ─────────────────────────────
+
+fn aria_status(st: artery.model.Status) -> str {
+    match st {
+        .Queued => "waiting",
+        .Connecting | .Downloading => "active",
+        .Paused => "paused",
+        .Completed => "complete",
+        .Failed => "error",
+        .Cancelled => "removed",
+    }
+}
+
+fn find_job(jobs: Vec<artery.model.DownloadView>, id: u64) -> Option<artery.model.DownloadView> {
+    for j in jobs {
+        if j.id == id { return Option.Some(j.clone()) }
+    }
+    Option.None
+}
+
+fn max_job_id(jobs: Vec<artery.model.DownloadView>) -> u64 {
+    let m: u64 = 0
+    for j in jobs {
+        if j.id > m { m = j.id }
+    }
+    m
+}
+
+/// aria2 `tellStatus` object for one job.
+pub fn job_json(j: artery.model.DownloadView) -> str {
+    let gid = gid_of(j.id)
+    let st = aria_status(j.status)
+    let ec = if j.status == .Failed { "12".clone() } else { "0".clone() }
+    let dir = artery.engine.parent_dir(j.path)
+    let speed = if j.status == .Downloading || j.status == .Connecting { j.speed_bps } else { 0u64 }
+    let files = "[{\"index\":\"1\",\"path\":\"${artery.log.json_escape(j.path)}\",\"length\":${j.total},\"completedLength\":${j.downloaded},\"uris\":[{\"uri\":\"${artery.log.json_escape(j.url)}\",\"status\":\"used\"}]}]"
+    "{\"gid\":\"${gid}\",\"status\":\"${st}\",\"totalLength\":${j.total},\"completedLength\":${j.downloaded},\"downloadSpeed\":${speed},\"connections\":${j.connections},\"dir\":\"${artery.log.json_escape(dir)}\",\"files\":${files},\"errorCode\":\"${ec}\",\"errorMessage\":\"${artery.log.json_escape(j.error)}\"}"
+}
+
+fn jobs_filter_json(jobs: Vec<artery.model.DownloadView>, want: str, offset: u64, num: i64) -> str {
+    let out = "["
+    let count: u64 = 0
+    let skipped: u64 = 0
+    let limit: u64 = if num < 0 { 1_000_000u64 } else { num.to_u64() }
+    for j in jobs {
+        let st = aria_status(j.status)
+        let match_want = want == "all" || (want == "active" && st == "active") || (want == "waiting" && (st == "waiting" || st == "paused")) || (want == "stopped" && (st == "complete" || st == "error" || st == "removed"))
+        if !match_want { continue }
+        if skipped < offset {
+            skipped += 1u64
+            continue
+        }
+        if count >= limit { break }
+        if count > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, job_json(j.clone()))
+        count += 1u64
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+// ───────────────────────────── option parsing ─────────────────────────────
+
+fn header_from_option(raw: str) -> Option<artery.model.Header> {
+    let colon = std.text.find(raw, ":") catch { _ => return Option.None }
+    let name = std.text.trim(raw[0..colon])
+    let value = std.text.trim(raw[colon + 1u64..raw.len()])
+    if !artery.engine.valid_header_name(name) || !artery.engine.valid_header_value(value) { return Option.None }
+    Option.Some(artery.model.Header { name: name.clone(), value: value.clone() })
+}
+
+fn strip_token_prefix(raw: str) -> str {
+    if raw.starts_with("token:") { return raw[6..raw.len()].clone() }
+    raw.clone()
+}
+
+fn d_ok(result: str) -> DispatchOut {
+    DispatchOut { ok: true, result: result.clone(), code: 0i64, message: "", commands: [] }
+}
+
+fn d_ok_cmd(result: str, cmds: Vec<artery.model.Command>) -> DispatchOut {
+    DispatchOut { ok: true, result: result.clone(), code: 0i64, message: "", commands: cmds.clone() }
+}
+
+fn d_err(code: i64, message: str) -> DispatchOut {
+    DispatchOut { ok: false, result: "", code, message: message.clone(), commands: [] }
+}
+
+fn dispatch(method: str, args: Vec<std.json.Value>, state: RpcState, cmds: Vec<artery.model.Command>) -> DispatchOut {
+    let mut_cmds = cmds.clone()
+    if method == "aria2.getVersion" {
+        return d_ok("{\"version\":\"${artery.api.VERSION}\",\"enabledFeatures\":[\"HTTPS\",\"JSON-RPC\"]}")
+    }
+    if method == "aria2.getGlobalStat" {
+        let stopped = state.completed + state.failed
+        return d_ok("{\"downloadSpeed\":${state.total_speed_bps},\"uploadSpeed\":\"0\",\"numActive\":${state.active},\"numWaiting\":${state.queued},\"numStopped\":${stopped},\"numStoppedTotal\":${stopped}}")
+    }
+    if method == "aria2.addUri" {
+        if args.len() == 0 { return d_err(-32602, "Invalid params: URIs required") }
+        let uris = val_list(args[0])
+        if uris.len() == 0 { return d_err(-32602, "Invalid params: URIs required") }
+        let url = val_str(uris[0])
+        if !(url.starts_with("http://") || url.starts_with("https://")) { return d_err(-32602, "Invalid params: only http(s) URIs are supported") }
+        let dir = ""
+        let out = ""
+        let referer = ""
+        let ua = ""
+        let conns: u64 = 0
+        let opt_headers: Vec<artery.model.Header> = []
+        if args.len() > 1 {
+            let opts = args[1]
+            match obj_get(opts, "dir") { .Some(v) => dir = val_str(v), .None => () }
+            match obj_get(opts, "out") { .Some(v) => out = val_str(v), .None => () }
+            match obj_get(opts, "referer") { .Some(v) => referer = val_str(v), .None => () }
+            match obj_get(opts, "user-agent") { .Some(v) => ua = val_str(v), .None => () }
+            let s1 = match obj_get(opts, "split") { .Some(v) => val_u64(v), .None => 0u64 }
+            let s2 = match obj_get(opts, "max-connection-per-server") { .Some(v) => val_u64(v), .None => 0u64 }
+            conns = if s1 > 0u64 { s1 } else { s2 }
+            match obj_get(opts, "header") {
+                .Some(hv) => {
+                    for item in val_list(hv) {
+                        match header_from_option(val_str(item)) {
+                            .Some(h) => opt_headers.push(h),
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        let hs: Vec<artery.model.Header> = []
+        if referer.len() > 0 { hs.push(artery.model.Header { name: "Referer", value: referer.clone() }) }
+        if ua.len() > 0 { hs.push(artery.model.Header { name: "User-Agent", value: ua.clone() }) }
+        for h in opt_headers { hs.push(h.clone()) }
+        let gid = gid_of(max_job_id(state.jobs) + 1u64)
+        mut_cmds.push(artery.model.Command.AddRequest { url: url.clone(), dir: dir.clone(), connections: conns, file_name: out.clone(), headers: hs })
+        return d_ok_cmd("\"${gid}\"", mut_cmds)
+    }
+    if method == "aria2.tellStatus" {
+        if args.len() == 0 { return d_err(-32602, "Invalid params: GID required") }
+        let gid_in = val_str(args[0])
+        let id = parse_gid(gid_in)
+        match find_job(state.jobs, id) {
+            .Some(j) => return d_ok(job_json(j)),
+            .None => return d_err(1, "GID not found: ${gid_in}"),
+        }
+    }
+    if method == "aria2.tellActive" {
+        return d_ok(jobs_filter_json(state.jobs, "active", 0u64, -1i64))
+    }
+    if method == "aria2.tellWaiting" || method == "aria2.tellStopped" {
+        let offset: u64 = if args.len() > 0 { val_u64(args[0]) } else { 0u64 }
+        let num: i64 = if args.len() > 1 { val_i64(args[1]) } else { 1000i64 }
+        let want = if method == "aria2.tellWaiting" { "waiting".clone() } else { "stopped".clone() }
+        return d_ok(jobs_filter_json(state.jobs, want, offset, num))
+    }
+    if method == "aria2.pause" || method == "aria2.forcePause" || method == "aria2.unpause" || method == "aria2.remove" || method == "aria2.forceRemove" {
+        if args.len() == 0 { return d_err(-32602, "Invalid params: GID required") }
+        let gid_in = val_str(args[0])
+        let id = parse_gid(gid_in)
+        match find_job(state.jobs, id) {
+            .Some(_) => (),
+            .None => return d_err(1, "GID not found: ${gid_in}"),
+        }
+        if method == "aria2.pause" || method == "aria2.forcePause" {
+            mut_cmds.push(artery.model.Command.Pause(id))
+        } else if method == "aria2.unpause" {
+            mut_cmds.push(artery.model.Command.Resume(id))
+        } else {
+            mut_cmds.push(artery.model.Command.Cancel(id))
+        }
+        return d_ok_cmd("\"${gid_of(id)}\"", mut_cmds)
+    }
+    if method == "aria2.purgeDownloadResult" {
+        mut_cmds.push(artery.model.Command.ClearCompleted)
+        return d_ok_cmd("\"OK\"", mut_cmds)
+    }
+    d_err(-32601, "Method not found: ${method}")
+}
+
+fn multicall(call_items: Vec<std.json.Value>, token: str, state: RpcState, cmds: Vec<artery.model.Command>) -> DispatchOut {
+    let out = "["
+    let merged = cmds.clone()
+    let i: u64 = 0
+    while i < call_items.len() {
+        let call = call_items[i]
+        let mname = match obj_get(call, "methodName") { .Some(v) => val_str(v), .None => "" }
+        let raw_params = match obj_get(call, "params") { .Some(v) => v, .None => std.json.Value.Null }
+        let inner_args: Vec<std.json.Value> = []
+        let inner_token = ""
+        match raw_params {
+            .List { items } => {
+                let k: u64 = 0
+                while k < items.len() {
+                    let it = items.get(k).clone()
+                    let sv = if it is .Str { .. } { val_str(it.clone()) } else { "" }
+                    if k == 0u64 && sv.starts_with("token:") {
+                        inner_token = strip_token_prefix(sv)
+                    } else {
+                        inner_args.push(it)
+                    }
+                    k += 1u64
+                }
+            },
+            _ => (),
+        }
+        let res = if mname == "system.multicall" || mname.len() == 0 {
+            d_err(-32601, "Method not found: ${mname}")
+        } else if inner_token.len() > 0 && inner_token != token {
+            d_err(1, "Unauthorized")
+        } else {
+            dispatch(mname, inner_args, state.clone(), merged.clone())
+        }
+        for c in res.commands { merged.push(c.clone()) }
+        if i > 0u64 { std.text.push(mut out, ",") }
+        if res.ok {
+            std.text.push(mut out, res.result.clone())
+        } else {
+            std.text.push(mut out, "{\"code\":${res.code},\"message\":\"${artery.log.json_escape(res.message)}\"}")
+        }
+        i += 1u64
+    }
+    std.text.push(mut out, "]")
+    d_ok_cmd(out, merged)
+}
+
+fn handle_one(req: std.json.Value, header_token: str, token: str, state: RpcState, cmds: Vec<artery.model.Command>) -> OneResult {
+    let id_json = id_json_of(req)
+    if !(req is .Object { .. }) {
+        return OneResult { json: rpc_err("null".clone(), -32600, "Invalid Request"), commands: [], authorized: true, error_code: "BAD_REQUEST" }
+    }
+    let method = match obj_get(req, "method") { .Some(v) => val_str(v), .None => "" }
+    if method.len() == 0 {
+        return OneResult { json: rpc_err(id_json, -32600, "Invalid Request"), commands: [], authorized: true, error_code: "BAD_REQUEST" }
+    }
+    let params = match obj_get(req, "params") { .Some(v) => v, .None => std.json.Value.Null }
+    let args: Vec<std.json.Value> = []
+    let param_token = ""
+    match params {
+        .List { items } => {
+            let k: u64 = 0
+            while k < items.len() {
+                let it = items.get(k).clone()
+                let sv = if it is .Str { .. } { val_str(it.clone()) } else { "" }
+                if k == 0u64 && sv.starts_with("token:") {
+                    param_token = strip_token_prefix(sv)
+                } else {
+                    args.push(it)
+                }
+                k += 1u64
+            }
+        },
+        .Object { .. } => {
+            match obj_get(params, "token") {
+                .Some(v) => param_token = strip_token_prefix(val_str(v)),
+                .None => (),
+            }
+        },
+        _ => (),
+    }
+    let ok_auth = token.len() > 0 && ((header_token.len() > 0 && header_token == token) || (param_token.len() > 0 && param_token == token))
+    if !ok_auth {
+        return OneResult { json: rpc_err(id_json, 1, "Unauthorized"), commands: [], authorized: false, error_code: "UNAUTHORIZED" }
+    }
+    let res = if method == "system.multicall" {
+        if args.len() == 0 { d_err(-32602, "Invalid params: calls required") } else { multicall(val_list(args[0]), token, state, cmds) }
+    } else {
+        dispatch(method, args, state, cmds)
+    }
+    if res.ok {
+        OneResult { json: rpc_ok(id_json, res.result), commands: res.commands, authorized: true, error_code: "" }
+    } else {
+        OneResult { json: rpc_err(id_json, res.code, res.message), commands: res.commands, authorized: true, error_code: "BAD_REQUEST" }
+    }
+}
+
+/// Handles a JSON-RPC 2.0 request body (single or batch). Pure: returns the HTTP status, response
+/// body, engine commands to enqueue and auth/error flags for logging.
+pub fn rpc_handle(body: str, header_token: str, token: str, state: RpcState) -> RpcResult {
+    let root = match try std.json.decode<std.json.Value>(body) {
+        .Ok(v) => v,
+        .Err(_) => return RpcResult { http_status: 400, body: rpc_err("null".clone(), -32700, "Parse error"), commands: [], authorized: false, error_code: "BAD_REQUEST" },
+    }
+    let cmds: Vec<artery.model.Command> = []
+    match root {
+        .List { items } => {
+            if items.len() == 0 {
+                return RpcResult { http_status: 400, body: rpc_err("null".clone(), -32600, "Invalid Request"), commands: [], authorized: false, error_code: "BAD_REQUEST" }
+            }
+            let out = "["
+            let auth_ok = true
+            let i: u64 = 0
+            while i < items.len() {
+                let one = handle_one(items.get(i).clone(), header_token, token, state.clone(), cmds.clone())
+                if !one.authorized { auth_ok = false }
+                for c in one.commands { cmds.push(c.clone()) }
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, one.json.clone())
+                i += 1u64
+            }
+            std.text.push(mut out, "]")
+            RpcResult { http_status: 200, body: out, commands: cmds, authorized: auth_ok, error_code: if auth_ok { "" } else { "UNAUTHORIZED".clone() } }
+        },
+        _ => {
+            let one = handle_one(root, header_token, token, state, cmds)
+            RpcResult { http_status: 200, body: one.json, commands: one.commands, authorized: one.authorized, error_code: one.error_code }
+        },
+    }
+}

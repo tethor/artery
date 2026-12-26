@@ -242,6 +242,17 @@ function filenameFromUrl(url) {
   }
 }
 
+async function pushRecent(url, ok, error) {
+  try {
+    const cur = await chrome.storage.local.get({ recent: [] });
+    const list = Array.isArray(cur.recent) ? cur.recent.slice() : [];
+    list.unshift({ url, name: shortUrl(url), ok: !!ok, at: Date.now(), error: error || "" });
+    await chrome.storage.local.set({ recent: list.slice(0, 20) });
+  } catch (e) {
+    // recent history is best-effort
+  }
+}
+
 async function handoff(url, opts = {}) {
   if (!isHttpUrl(url)) {
     await setError("Not an http(s) URL", "Only http:// and https:// links can be sent to Artery.");
@@ -273,8 +284,10 @@ async function handoff(url, opts = {}) {
   if (res.ok) {
     showBadge(true);
     await chrome.storage.local.set({ lastOk: `Queued ${shortUrl(url)}`, lastOkAt: Date.now() });
+    await pushRecent(url, true, "");
     return { ok: true, result: res.data };
   }
+  await pushRecent(url, false, res.error || "failed");
   return { ok: false, error: res.error };
 }
 

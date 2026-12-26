@@ -6,7 +6,7 @@
     <title>Artery Download Helper</title>
     <style>
       :root { color-scheme: light dark; }
-      body { font: 13px/1.45 system-ui, sans-serif; width: 400px; margin: 0; padding: 12px; }
+      body { font: 13px/1.45 system-ui, sans-serif; width: 410px; margin: 0; padding: 12px; }
       header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
       h1 { font-size: 15px; margin: 0; }
       .card { border: 1px solid rgba(127,127,127,0.3); border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
@@ -21,19 +21,35 @@
       button { padding: 5px 10px; font: inherit; cursor: pointer; }
       button.primary { font-weight: 600; }
       button:disabled { opacity: 0.5; cursor: default; }
+      button.chip { padding: 3px 9px; border-radius: 999px; font-size: 12px; }
+      button.chip.active { font-weight: 700; outline: 2px solid currentColor; }
       label.check { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
-      #list { max-height: 260px; overflow: auto; border: 1px solid rgba(127,127,127,0.3); border-radius: 6px; }
+      #list { max-height: 250px; overflow: auto; border: 1px solid rgba(127,127,127,0.3); border-radius: 6px; }
       .row { display: flex; gap: 8px; align-items: flex-start; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,0.15); }
       .row:last-child { border-bottom: 0; }
       .row input { margin-top: 2px; }
       .meta { min-width: 0; flex: 1; }
-      .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; gap: 6px; align-items: center; }
+      .badge { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: rgba(127,127,127,0.25); flex: none; }
+      .badge.HLS { background: #6b21a8; color: #fff; }
+      .badge.Video { background: #1d4ed8; color: #fff; }
+      .badge.Audio { background: #0f766e; color: #fff; }
+      .badge.Image { background: #b45309; color: #fff; }
+      .badge.Archive { background: #374151; color: #fff; }
       .sub { font-size: 11px; opacity: 0.7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .empty { padding: 14px; opacity: 0.75; text-align: center; }
       .result { margin-top: 8px; font-size: 12px; white-space: pre-wrap; }
       a { color: inherit; }
       footer { margin-top: 10px; font-size: 12px; display: flex; justify-content: space-between; }
       code { font-size: 12px; }
+      details.card summary { cursor: pointer; font-weight: 600; }
+      .recent-row { display: flex; gap: 6px; align-items: center; padding: 4px 0; border-top: 1px solid rgba(127,127,127,0.15); font-size: 12px; }
+      .recent-row .dot { width: 10px; flex: none; text-align: center; font-weight: 700; }
+      .recent-row .ok { color: #1f9d55; }
+      .recent-row .fail { color: #c53030; }
+      .recent-row .rname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .recent-row .rtime { opacity: 0.65; flex: none; }
+      .recent-row button { padding: 2px 7px; font-size: 11px; }
     </style>
   </head>
   <body>
@@ -57,7 +73,12 @@
       <span>Intercept browser downloads (hand them to Artery)</span>
     </label>
 
-    <div class="toolbar">
+    <div class="toolbar" id="filters">
+      <button class="chip active" data-filter="All" type="button">All</button>
+      <button class="chip" data-filter="HLS" type="button">HLS</button>
+      <button class="chip" data-filter="Video" type="button">Video</button>
+      <button class="chip" data-filter="Audio" type="button">Audio</button>
+      <button class="chip" data-filter="Files" type="button">Files</button>
       <button id="selectAll" type="button">All</button>
       <button id="selectNone" type="button">None</button>
       <span id="count" class="status" style="margin: 0"></span>
@@ -69,6 +90,11 @@
       <button id="download" class="primary" type="button" disabled>Download selected with Artery</button>
     </div>
     <div id="result" class="result"></div>
+
+    <details id="recentBox" class="card">
+      <summary>Recent handoffs</summary>
+      <div id="recentList"></div>
+    </details>
 
     <footer>
       <span>No token needed: the extension pairs automatically.</span>

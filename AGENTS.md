@@ -20,6 +20,7 @@ artery/
   cli.blood          Pure CLI parser: Gui | ApiOnly | Add | Resolve | Logs | Doctor | Unpair | Help | HeadlessRender
   rakuten.blood      Rakuten Drive transfer adapter: URL/JSON parsers, catalog fetch (query + paginated list), signed /view URLs, binary http_get_bytes
   hls.blood          HLS playlists: master/media parsers, variant/audio pick, URI resolution, output naming
+  rpc.blood          aria2-compatible JSON-RPC 2.0 (/jsonrpc): auth, gid formatting, method dispatch, batch/multicall
   engine_tests.blood Pure unit tests for engine helpers, CLI parsing, API validation and Rakuten parsing (no network, no fs)
   ui_theme.blood     Design tokens (dark/light palettes), canvas icons, styled primitives, formatters
   ui_screen.blood    Pure UI state machine: UiState, Msg, draw, update, on_snapshot, take_commands
@@ -91,7 +92,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 48 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 55 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 18 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -232,6 +233,13 @@ alignment or overflow before claiming the UI is done.
   saved as `<stem>.audio.m4a`/`.aac`. `POST /v1/cancel {"id":N}` maps to `Command.Cancel`. Keep the
   parsers pure and tested; encrypted playlists must fail with the clear `encrypted HLS (METHOD=…)`
   message. HLS jobs are not resumable.
+- **JSON-RPC** (`artery/rpc.blood` + `POST /jsonrpc` in `api.blood`): pure `rpc_handle(body,
+  header_token, token, RpcState) -> RpcResult` using `std.json.Value` DOM access (params can be a
+  mixed-type array or object), returning JSON-RPC errors (never the API error envelope). Auth is
+  the token header or `token:` param; any Origin is allowed when the token matches. Gids are
+  16-hex job ids (`gid_of`/`parse_gid`); `addUri` returns `max job id + 1` as the next expected gid.
+  Commands map to `Command.AddRequest/Pause/Resume/Cancel/ClearCompleted`. Keep dispatch pure and
+  tested; the transport only enqueues `RpcResult.commands` and logs an `rpc` event.
 - **UTF-8 names**: `std.text.push_byte` requires bytes < 128. When sanitizing/lowercasing strings
   that may contain non-ASCII UTF-8 (file names, directories, JSON), push ASCII runs with
   `std.text.push` and only use `push_byte` for ASCII bytes (`sanitize_file_name`, `norm_dir`,
