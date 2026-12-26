@@ -447,6 +447,47 @@ expired or does not exist.`. The catalog is also exposed to the UI as `Snapshot.
 `link_catalog_error` / `link_catalog_url` via `Command.ResolveLink`, `Command.AddResolved` and
 `Command.ClearCatalog` (the file picker UI comes in a separate PR).
 
+### Browser-assisted resolution (optional, Blood Browser)
+
+Some landing pages only reveal their file URL after JavaScript runs or after a few clicks (SPA
+transfer portals, "Download" → "Save to Computer" menus, ...). Artery rejects HTML pages as
+non-files, so [`tools/blood-resolve.mjs`](tools/blood-resolve.mjs) drives a real browser session
+through [Blood Browser](https://bloodbrowser.context.dev) (an independent headless browser with a
+DevTools/CDP endpoint), captures the network responses and DOM links the page produces, and prints
+or queues the direct file URLs it finds — with filename, size, referrer and the browser session
+cookies Artery needs.
+
+Blood Browser has no native Windows binary yet: install it on Linux/macOS/WSL
+(`curl -fsSL https://raw.githubusercontent.com/context-dot-dev/blood-browser/main/install.sh | sh`)
+or use the Docker image `ghcr.io/context-dot-dev/blood-browser`. On Windows the helper
+auto-detects `~/.local/bin/blood-browser` inside WSL (or pass `--bb`); it needs Node 22+ (built-in
+WebSocket) and has no npm dependencies. You can also attach to a listener you started yourself
+(`blood-browser serve --cdp --port 9222`) with `--cdp 9222`.
+
+```bash
+# List the direct file URLs found while the page loads
+node tools/blood-resolve.mjs "https://example.com/transfer/ABC123" --json
+
+# Click through a JavaScript flow, then queue the files with Artery
+node tools/blood-resolve.mjs "https://www.rakuten-drive.com/transfer/download/<KEY>" \
+  --actions '[{"click":"text=Accept All Cookies"},{"click":"text=Download"},{"click":"text=Save to Computer"}]' \
+  --add
+# queued: rakuten-drive.zip -> HTTP 201
+```
+
+`--actions` is a JSON array of `{"click":"text=..."}` (or `"css=#id"` / `{selector}`),
+`{"wait":1000}` / `{"wait":{"selector":"#ready"}}` / `{"wait":{"text":"..."}}`,
+`{"fill":{"selector":"#q","value":"..."}}`, `{"eval":"..."}` and `{"navigate":"https://..."}`.
+`--add` posts each candidate to `POST /v1/add` (`url`, `filename`, `referrer`, `user_agent`,
+`cookies`); port/token come from `api.json` unless `--api` / `--token` are given.
+
+Limitations: candidates include any direct file the page itself loads (images, media, assets), so
+review the list before `--add`; Blood Browser's JS/DOM engine is still pre-alpha (heavy frameworks,
+bot protection or reCAPTCHA gates may not render or may need extra `--actions`); on Windows the
+browser runs in WSL/Docker and cannot reach Windows `127.0.0.1` pages (use the machine's LAN
+address or serve the page inside WSL). `--bb` overrides the browser command, e.g.
+`--bb "wsl -e ~/.local/bin/blood-browser"`.
+
 ## HLS / live streams
 
 Artery records HLS (`.m3u8`) streams itself — pass the playlist URL to `--add`, the UI, the
