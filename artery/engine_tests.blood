@@ -1284,3 +1284,104 @@ test "api /jsonrpc route accepts POST and rejects other methods" {
         _ => assert false,
     }
 }
+
+test "parse_retry_after_ms handles seconds, HTTP-dates and garbage" {
+    assert artery.engine.parse_retry_after_ms("120", 1000u64) == 120000u64
+    assert artery.engine.parse_retry_after_ms(" 0 ", 1000u64) == 0u64
+    assert artery.engine.parse_retry_after_ms("", 1000u64) == 0u64
+    assert artery.engine.parse_retry_after_ms("soon", 1000u64) == 0u64
+    // Sun, 06 Nov 1994 08:49:37 GMT == 784111777000 ms
+    assert artery.engine.parse_retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", 784111000000u64) == 777000u64
+    assert artery.engine.parse_retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", 784111777000u64) == 0u64
+    assert artery.engine.parse_retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", 784112000000u64) == 0u64
+    assert artery.engine.parse_retry_after_ms("Sun, 99 Foo 1994 08:49:37 GMT", 0u64) == 0u64
+    // retry_wait_ms: max(backoff, Retry-After) capped at 30 s, plus <= 150 ms jitter.
+    let w1 = artery.engine.retry_wait_ms(250u64, "2", 0u64)
+    assert w1 >= 2000u64 && w1 < 2150u64
+    let w2 = artery.engine.retry_wait_ms(5000u64, "1", 0u64)
+    assert w2 >= 5000u64 && w2 < 5150u64
+    let w3 = artery.engine.retry_wait_ms(250u64, "120", 0u64)
+    assert w3 >= 30000u64 && w3 < 30150u64
+    let w4 = artery.engine.retry_wait_ms(250u64, "", 0u64)
+    assert w4 >= 250u64 && w4 < 400u64
+}
+
+test "terminal HTTP policy and error messages" {
+    assert artery.engine.is_terminal_http_status(401u16)
+    assert artery.engine.is_terminal_http_status(403u16)
+    assert artery.engine.is_terminal_http_status(410u16)
+    assert !artery.engine.is_terminal_http_status(429u16)
+    assert !artery.engine.is_terminal_http_status(500u16)
+    assert !artery.engine.is_terminal_http_status(404u16)
+    assert artery.engine.http_error_message(403u16, "Forbidden") == "HTTP 403: Forbidden"
+    assert artery.engine.http_error_message(403u16, "") == "HTTP 403"
+}
+
+test "resume_valid rejects changed ETag, Last-Modified or total" {
+    assert artery.engine.resume_valid("etag-a", "", "etag-a", "", 1000u64, 1000u64)
+    assert !artery.engine.resume_valid("etag-a", "", "etag-b", "", 1000u64, 1000u64)
+    assert !artery.engine.resume_valid("", "Mon, 01 Jan 2024 00:00:00 GMT", "", "Tue, 02 Jan 2024 00:00:00 GMT", 1000u64, 1000u64)
+    assert artery.engine.resume_valid("", "Mon, 01 Jan 2024 00:00:00 GMT", "", "Mon, 01 Jan 2024 00:00:00 GMT", 1000u64, 1000u64)
+    assert !artery.engine.resume_valid("etag-a", "", "", "", 1000u64, 999u64)
+    // ETag wins over Last-Modified when both are stored.
+    assert artery.engine.resume_valid("etag-a", "Mon", "etag-a", "Tue", 1000u64, 1000u64)
+    // No validators on either side: fall back to total comparison.
+    assert artery.engine.resume_valid("", "", "", "", 1000u64, 1000u64)
+    assert !artery.engine.resume_valid("", "", "", "", 1000u64, 2000u64)
+    // Server without validators on the new response: cannot prove a change, allow resume.
+    assert artery.engine.resume_valid("etag-a", "", "", "", 1000u64, 1000u64)
+}
+
+test "api batch add validates urls and routes to AddBatch" {
+    let auth: Vec<artery.api.AddHeader> = []
+    auth.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    auth.push(artery.api.AddHeader { name: "Content-Type", value: "application/json" })
+    let body = "{\"urls\":[\"https://example.com/a.bin\",\"https://example.com/b.bin\"],\"dir\":\"/tmp/out\",\"connections\":4,\"user_agent\":\"Batch/1\"}"
+    match artery.api.route("POST", "/v1/add", "", auth, body, "tok", 17890u64, false, 0u64, 0u64) {
+        .AddBatch(p) => {
+            assert p.urls.len() == 2u64
+            assert p.urls[0u64] == "https://example.com/a.bin"
+            assert p.urls[1u64] == "https://example.com/b.bin"
+            assert p.dir == "/tmp/out"
+            assert p.connections == 4u64
+            assert p.user_agent == "Batch/1"
+        },
+        _ => assert false,
+    }
+    let bad = "{\"urls\":[\"https://example.com/a.bin\",\"ftp://example.com/b.bin\"]}"
+    match artery.api.route("POST", "/v1/add", "", auth, bad, "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => {
+            assert r.status == 400u16
+            assert artery.api.extract_code(r.body) == "BAD_REQUEST"
+        },
+        _ => assert false,
+    }
+    // Empty urls keeps the single-URL behavior.
+    let single = "{\"url\":\"https://example.com/a.bin\",\"urls\":[]}"
+    match artery.api.route("POST", "/v1/add", "", auth, single, "tok", 17890u64, false, 0u64, 0u64) {
+        .Add(p) => assert p.url == "https://example.com/a.bin",
+        _ => assert false,
+    }
+}
+
+test "api pause and resume routes require a job id" {
+    let auth: Vec<artery.api.AddHeader> = []
+    auth.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    auth.push(artery.api.AddHeader { name: "Content-Type", value: "application/json" })
+    match artery.api.route("POST", "/v1/pause", "", auth, "{\"id\":7}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Pause { id } => assert id == 7u64,
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/resume", "", auth, "{\"id\":7}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Resume { id } => assert id == 7u64,
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/pause", "", auth, "{\"id\":0}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 400u16,
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/resume", "", auth, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 405u16,
+        _ => assert false,
+    }
+}

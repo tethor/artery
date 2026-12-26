@@ -37,6 +37,105 @@ fn sleep_ns(ns: u64) needs { std.tasks.Tasks } {
     let _ = std.tasks.sleep(std.time.nanos(ns)) catch { _ => () }
 }
 
+fn month_from_name(m: str) -> i64 {
+    if m.len() < 3u64 { return 0i64 }
+    let a = m.byte(0)
+    let b = m.byte(1)
+    let c = m.byte(2)
+    if a == 74u8 && b == 97u8 && c == 110u8 { return 1i64 }   // Jan
+    if a == 70u8 && b == 101u8 && c == 98u8 { return 2i64 }   // Feb
+    if a == 77u8 && b == 97u8 && c == 114u8 { return 3i64 }   // Mar
+    if a == 65u8 && b == 112u8 && c == 114u8 { return 4i64 }  // Apr
+    if a == 77u8 && b == 97u8 && c == 121u8 { return 5i64 }   // May
+    if a == 74u8 && b == 117u8 && c == 110u8 { return 6i64 }  // Jun
+    if a == 74u8 && b == 117u8 && c == 108u8 { return 7i64 }  // Jul
+    if a == 65u8 && b == 117u8 && c == 103u8 { return 8i64 }  // Aug
+    if a == 83u8 && b == 101u8 && c == 112u8 { return 9i64 }  // Sep
+    if a == 79u8 && b == 99u8 && c == 116u8 { return 10i64 }  // Oct
+    if a == 78u8 && b == 111u8 && c == 118u8 { return 11i64 } // Nov
+    if a == 68u8 && b == 101u8 && c == 99u8 { return 12i64 }  // Dec
+    0i64
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2i64 { y - 1i64 } else { y }
+    let era = if yy >= 0i64 { yy / 400i64 } else { (yy - 399i64) / 400i64 }
+    let yoe = yy - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Parses a `Retry-After` header value: delta-seconds (`120`) or an HTTP-date
+/// (`Sun, 06 Nov 1994 08:49:37 GMT`). Returns milliseconds to wait from `now_ms`; `0` when the
+/// value is empty/unparseable or the date is in the past.
+pub fn parse_retry_after_ms(value: str, now_ms: u64) -> u64 {
+    let v = std.text.trim(value)
+    if v.len() == 0 { return 0u64 }
+    let digits_only = true
+    let vb: [u8] = v
+    for i in 0..v.len() {
+        if vb[i] < 48u8 || vb[i] > 57u8 { digits_only = false }
+    }
+    if digits_only {
+        let secs = std.text.parse_u64(v) catch { _ => 0u64 }
+        return secs.wrapping_mul(1000u64)
+    }
+    let comma = std.text.find(v, ",") catch { _ => return 0u64 }
+    let rest = std.text.trim(v[comma + 1u64..v.len()])
+    let sp1 = std.text.find(rest, " ") catch { _ => return 0u64 }
+    let day_s = rest[0..sp1]
+    let r2 = std.text.trim(rest[sp1 + 1u64..rest.len()])
+    let sp2 = std.text.find(r2, " ") catch { _ => return 0u64 }
+    let mon_s = r2[0..sp2]
+    let r3 = std.text.trim(r2[sp2 + 1u64..r2.len()])
+    let sp3 = std.text.find(r3, " ") catch { _ => return 0u64 }
+    let year_s = r3[0..sp3]
+    let r4 = std.text.trim(r3[sp3 + 1u64..r3.len()])
+    let sp4 = std.text.find(r4, " ") catch { _ => r4.len() }
+    let time_s = r4[0..sp4]
+    let day = std.text.parse_u64(day_s) catch { _ => return 0u64 }
+    let year = std.text.parse_u64(year_s) catch { _ => return 0u64 }
+    let mon = month_from_name(mon_s)
+    if mon < 1i64 || mon > 12i64 || day < 1u64 || day > 31u64 { return 0u64 }
+    let c1 = std.text.find(time_s, ":") catch { _ => return 0u64 }
+    let hh = std.text.parse_u64(time_s[0..c1]) catch { _ => return 0u64 }
+    let t2 = time_s[c1 + 1u64..time_s.len()]
+    let c2 = std.text.find(t2, ":") catch { _ => return 0u64 }
+    let mm = std.text.parse_u64(t2[0..c2]) catch { _ => return 0u64 }
+    let ss = std.text.parse_u64(t2[c2 + 1u64..t2.len()]) catch { _ => return 0u64 }
+    let days = days_from_civil(year.to_i64(), mon, day.to_i64())
+    let epoch_s = days * 86400i64 + hh.to_i64() * 3600i64 + mm.to_i64() * 60i64 + ss.to_i64()
+    if epoch_s <= 0i64 { return 0u64 }
+    let target_ms = epoch_s.to_u64().wrapping_mul(1000u64)
+    if target_ms > now_ms { target_ms - now_ms } else { 0u64 }
+}
+
+/// Retry delay for a failed attempt: `max(backoff, Retry-After)` capped at 30 s plus <= 150 ms
+/// of jitter so parallel workers do not retry in lockstep.
+pub fn retry_wait_ms(backoff: u64, retry_after: str, now_ms: u64) -> u64 {
+    let ra = parse_retry_after_ms(retry_after, now_ms)
+    let capped = if ra > 30_000u64 { 30_000u64 } else { ra }
+    let base = if backoff > capped { backoff } else { capped }
+    base + (std.perf.now_ns() % 150u64)
+}
+
+/// Terminal HTTP statuses that must not be retried: auth failures and gone/forbidden resources.
+pub fn is_terminal_http_status(status: u16) -> bool {
+    status == 401u16 || status == 403u16 || status == 410u16
+}
+
+/// True when saved partial progress can be resumed: the total must match and, when both the
+/// stored and new responses carry validators, the ETag (preferred) or Last-Modified must match.
+pub fn resume_valid(stored_etag: str, stored_lm: str, new_etag: str, new_lm: str, stored_total: u64, new_total: u64) -> bool {
+    if new_total > 0u64 && stored_total != new_total { return false }
+    if stored_etag.len() > 0 && new_etag.len() > 0 && stored_etag != new_etag { return false }
+    if stored_etag.len() == 0 && stored_lm.len() > 0 && new_lm.len() > 0 && stored_lm != new_lm { return false }
+    true
+}
+
 fn resolve_url(base: str, loc: str) -> str fails { DlError } {
     let b = http.parse_url(base) catch { _ => fail DlError { message: "invalid base url", retryable: false } }
     let u = http.resolve_location(b, loc) catch { _ => fail DlError { message: "invalid redirect location", retryable: false } }
@@ -680,7 +779,7 @@ pub fn parent_dir(path: str) -> str {
 
 // ───────────────────────────── HTTP streaming ─────────────────────────────
 
-pub fn open_stream(url: str, range: Option<str>, headers: Vec<artery.model.Header>) -> http.HttpStream from {}
+pub fn open_stream(url: str, range: Option<str>, headers: Vec<artery.model.Header>, if_range: str) -> http.HttpStream from {}
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
     fails { DlError } {
     let cur = url.clone()
@@ -691,9 +790,14 @@ pub fn open_stream(url: str, range: Option<str>, headers: Vec<artery.model.Heade
         let req1 = req0.with_header("User-Agent", "Artery/0.1 (Blood)") catch { _ => fail DlError { message: "bad header", retryable: false } }
         let req2 = apply_headers(req1, hs.clone())?
         let req3 = req2.with_header("Accept-Encoding", "identity") catch { _ => fail DlError { message: "bad header", retryable: false } }
+        let req3b = if if_range.len() > 0 {
+            req3.with_header("If-Range", if_range) catch { _ => fail DlError { message: "bad if-range header", retryable: false } }
+        } else {
+            req3
+        }
         let req4 = match range {
-            .Some(r) => req3.with_header("Range", r) catch { _ => fail DlError { message: "bad range header", retryable: false } },
-            .None => req3,
+            .Some(r) => req3b.with_header("Range", r) catch { _ => fail DlError { message: "bad range header", retryable: false } },
+            .None => req3b,
         }
         let req = req4.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 0, idle_ms: 1_500 })
         let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 65_536 }
@@ -773,6 +877,7 @@ pub struct Probe {
     pub filename: str
     pub disposition: str,
     pub etag: str,
+    pub last_modified: str = "",
     /// True when the response is an HLS playlist (content type or `.m3u8` URL).
     pub hls: bool = false,
     pub stream: Option<http.HttpStream>,
@@ -785,10 +890,11 @@ fn close_probe_stream(move s: Option<http.HttpStream>) needs { http.Tls, std.sys
     }
 }
 
-pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { DlError } {
+pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { DlError } {
     let cur = url.clone()
     let hs = sanitize_headers(headers)
     let depth: u64 = 0
+    let attempt: u64 = 0
     while true {
         let req0 = http.ClientRequest.get(cur)
         let req1 = req0.with_header("User-Agent", "Artery/0.1 (Blood)") catch { _ => fail DlError { message: "bad header", retryable: false } }
@@ -816,25 +922,39 @@ pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.
             fail DlError { message: "This link is a web page, not a direct file. Open it in a browser to get the file.", retryable: false }
         }
         let etag = header_text_s(s, "etag")
+        let last_modified = header_text_s(s, "last-modified")
         let name_cd = file_name_from_disposition(cd)
         if artery.hls.is_hls_content_type(ct) {
             let name = if name_cd.len() > 0 { name_cd } else { artery.hls.output_name(cur, false) }
             http.HttpStream.close(move s)
-            return Probe { final_url: cur, total: 0, resumable: false, filename: name, disposition: cd, etag, hls: true, stream: Option<http.HttpStream>.None }
+            return Probe { final_url: cur, total: 0, resumable: false, filename: name, disposition: cd, etag, last_modified, hls: true, stream: Option<http.HttpStream>.None }
         }
         let name = effective_file_name("", cd, cur)
         if st == 206 {
             let cr = header_text_s(s, "content-range")
             let total = parse_content_range_total(cr)
             http.HttpStream.close(move s)
-            return Probe { final_url: cur, total, resumable: total > 0, filename: name, disposition: cd, etag, stream: Option<http.HttpStream>.None }
+            return Probe { final_url: cur, total, resumable: total > 0, filename: name, disposition: cd, etag, last_modified, stream: Option<http.HttpStream>.None }
         }
         if st == 200 {
             let cl = header_text_s(s, "content-length")
             let total = parse_u64_trim(cl)
-            return Probe { final_url: cur, total, resumable: false, filename: name, disposition: cd, etag, stream: Option.Some(s) }
+            return Probe { final_url: cur, total, resumable: false, filename: name, disposition: cd, etag, last_modified, stream: Option.Some(s) }
         }
+        // Terminal HTTP policy: auth failures and 403/410 fail fast with the body snippet;
+        // 408/429/5xx retry up to 4 times honoring Retry-After (capped at 30 s).
         let retry = st >= 500 || st == 429 || st == 408
+        let retry_after = header_text_s(s, "retry-after")
+        if is_terminal_http_status(st) {
+            let msg = error_body_snippet(move s, st)
+            fail DlError { message: msg, retryable: false }
+        }
+        if retry && attempt < 4u64 {
+            http.HttpStream.close(move s)
+            attempt += 1
+            sleep_ms(retry_wait_ms(backoff_ms(attempt), retry_after, now_ms()))
+            continue
+        }
         let msg = error_body_snippet(move s, st)
         fail DlError { message: msg, retryable: retry }
     }
@@ -871,6 +991,9 @@ pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.
     pub eta_s: u64,
     pub cancel_gen: u64,
     pub headers: Vec<artery.model.Header> = [],
+    /// Validators from the probe response, used to reject stale partial files on resume.
+    pub etag: str = "",
+    pub last_modified: str = "",
     /// `Direct` downloads `url`; `Rakuten` re-resolves a signed CDN URL on demand.
     pub source: artery.model.Source = artery.model.Source.Direct,
     /// How many times an expiring Rakuten signed URL was re-resolved (bounded to 2).
@@ -1085,7 +1208,7 @@ fn stream_to_file(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_
     SegResult { ok: true, cancelled: false, message: "" }
 }
 
-fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx: u64, gen: u64, url: str, path: str, start: u64, end: u64, initial_done: u64, use_range: bool, headers: Vec<artery.model.Header>) -> SegResult
+fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx: u64, gen: u64, url: str, path: str, start: u64, end: u64, initial_done: u64, use_range: bool, headers: Vec<artery.model.Header>, if_range: str) -> SegResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch { _ => return SegResult { ok: false, cancelled: false, message: "cannot open destination file" } }
     defer std.sys.Fs.close_quiet(move fd)
@@ -1096,7 +1219,7 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
         if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
         if expected > 0 && done >= expected { return SegResult { ok: true, cancelled: false, message: "" } }
         let range_opt: Option<str> = if use_range { .Some("bytes=${start + done}-$end") } else { .None }
-        let s = match try open_stream(url, range_opt, headers.clone()) {
+        let s = match try open_stream(url, range_opt, headers.clone(), if_range.clone()) {
             .Ok(v) => v,
             .Err(e) => {
                 if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
@@ -1111,19 +1234,27 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
         let st = http.HttpStream.status(s)
         let good = if use_range { st == 206 } else { st == 200 }
         if !good {
-            if !job_alive(core, job_id, gen) { http.HttpStream.close(move s); return SegResult { ok: false, cancelled: true, message: "" } }
-            let retry = st >= 500 || st == 429 || st == 408
-            if retry && attempt < 6 {
-                http.HttpStream.close(move s)
-                attempt += 1
-                sleep_ms(backoff_ms(attempt))
-                continue
-            }
             if use_range && st == 200 {
                 http.HttpStream.close(move s)
+                if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
                 return SegResult { ok: false, cancelled: false, message: "server ignored range request (HTTP 200)" }
             }
+            let retry = st >= 500 || st == 429 || st == 408
+            let retry_after = header_text_s(s, "retry-after")
+            if is_terminal_http_status(st) {
+                let msg = error_body_snippet(move s, st)
+                if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+                return SegResult { ok: false, cancelled: false, message: msg }
+            }
+            if retry && attempt < 6 {
+                http.HttpStream.close(move s)
+                if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+                attempt += 1
+                sleep_ms(retry_wait_ms(backoff_ms(attempt), retry_after, now_ms()))
+                continue
+            }
             let msg = error_body_snippet(move s, st)
+            if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
             return SegResult { ok: false, cancelled: false, message: msg }
         }
         if !use_range && st == 200 {
@@ -1770,6 +1901,8 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
     let p_total = p.total
     let p_resumable = p.resumable
     let p_disposition = p.disposition.clone()
+    let p_etag = p.etag.clone()
+    let p_last_modified = p.last_modified.clone()
     if !job_alive(core, job_id, gen) { close_probe_stream(move probe_stream); return }
     if p_hls {
         close_probe_stream(move probe_stream)
@@ -1784,6 +1917,12 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
     })
     let old_total = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].total, .None => 0 }
+    })
+    let old_etag = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].etag.clone(), .None => "" }
+    })
+    let old_lm = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].last_modified.clone(), .None => "" }
     })
     let old_file_name = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].file_name.clone(), .None => "" }
@@ -1803,8 +1942,15 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
     }
     let path = if old_path.len() > 0 { old_path.clone() } else { join_path(dir, choose_path(core, job_id, dir, name.clone())) }
     let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
-    // Validate the partial file state for resume.
-    let fresh = old_path.len() == 0 || old_total != p_total
+    // Validate the partial file state for resume: the total must match and, when the server
+    // sent validators, the ETag (preferred) or Last-Modified must be unchanged; otherwise the
+    // partial file is discarded and the download restarts from zero.
+    let validators_ok = if old_path.len() > 0 {
+        resume_valid(old_etag.clone(), old_lm.clone(), p_etag.clone(), p_last_modified.clone(), old_total, p_total)
+    } else {
+        true
+    }
+    let fresh = old_path.len() == 0 || old_total != p_total || !validators_ok
     let needs_trunc = fresh || !p_resumable
     if !fresh {
         let exists = std.sys.Fs.exists(path) catch { _ => false }
@@ -1847,6 +1993,8 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                 c.jobs[ji].path = reserved.clone()
                 c.jobs[ji].total = p_total
                 c.jobs[ji].resumable = p_resumable
+                c.jobs[ji].etag = p_etag.clone()
+                c.jobs[ji].last_modified = p_last_modified.clone()
                 c.jobs[ji].segs = segs.clone()
                 c.jobs[ji].downloaded = recompute_downloaded(c, ji)
                 c.jobs[ji].last_bytes = c.jobs[ji].downloaded
@@ -1862,6 +2010,9 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
     })
     if final_path.len() == 0 { close_probe_stream(move probe_stream); return }
     let path = final_path
+    // When resuming, send `If-Range` with the stored validator so a changed remote answers 200
+    // (handled below by restarting from zero) instead of mixing bytes of two versions.
+    let if_range = if !fresh { if old_etag.len() > 0 { old_etag.clone() } else { old_lm.clone() } } else { "" }
     let results: Vec<SegResult> = if p_resumable {
         close_probe_stream(move probe_stream)
         // Resumable (206): fan out ranged segment workers.
@@ -1879,7 +2030,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                 let t = fork {
                     let c2 = core.share()
                     defer std.sync.Shared.release_mutex(move c2)
-                    seg_worker(c2, job_id, i, gen, p_final_url, path.clone(), seg_start, seg_end, seg_done, use_range, headers.clone())
+                    seg_worker(c2, job_id, i, gen, p_final_url, path.clone(), seg_start, seg_end, seg_done, use_range, headers.clone(), if_range.clone())
                 }
                 tasks.push_linear(move t)
                 i += 1
@@ -1898,7 +2049,7 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         let out: Vec<SegResult> = []
         match probe_stream {
             .Some(s) => out.push(stream_to_file(core, job_id, 0u64, gen, path.clone(), p_total, move s)),
-            .None => out.push(seg_worker(core, job_id, 0u64, gen, p_final_url.clone(), path.clone(), 0u64, if p_total > 0 { p_total - 1u64 } else { 0u64 }, 0u64, false, headers.clone())),
+            .None => out.push(seg_worker(core, job_id, 0u64, gen, p_final_url.clone(), path.clone(), 0u64, if p_total > 0 { p_total - 1u64 } else { 0u64 }, 0u64, false, headers.clone(), "".clone())),
         }
         out
     }
@@ -1938,6 +2089,36 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         artery.log.write_event(core_log_path(core), "info", "engine", "job completed", "{\"id\":${job_id},\"bytes\":${done_bytes},\"elapsed_ms\":${elapsed}}")
     } else {
         let msg = if err_msg.len() > 0 { err_msg } else { "download failed" }
+        // A resumed segment got HTTP 200 despite `If-Range` (the remote changed between the
+        // probe and the workers): reset the job's progress and requeue it as a fresh download.
+        if !fresh && std.text.contains(msg, "ignored range") {
+            let reset_ok = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool {
+                match find_job_idx(c, job_id) {
+                    .Some(ji) => {
+                        if c.jobs[ji].cancel_gen != gen { return false }
+                        if c.jobs[ji].re_resolves >= 2u64 { return false }
+                        c.jobs[ji].re_resolves += 1
+                        c.jobs[ji].total = 0
+                        c.jobs[ji].downloaded = 0
+                        c.jobs[ji].segs = []
+                        c.jobs[ji].etag = ""
+                        c.jobs[ji].last_modified = ""
+                        c.jobs[ji].status = .Queued
+                        c.jobs[ji].error = ""
+                        c.jobs[ji].speed_bps = 0
+                        c.jobs[ji].eta_s = 0
+                        c.dirty = true
+                        c.version += 1
+                        true
+                    },
+                    .None => false,
+                }
+            })
+            if reset_ok {
+                artery.log.write_event(core_log_path(core), "warn", "engine", "job restarted", "{\"id\":${job_id},\"reason\":\"remote changed during resume (If-Range)\"}")
+                return
+            }
+        }
         fail_or_requeue(core, job_id, gen, msg, source is .Rakuten { .. })
     }
 }

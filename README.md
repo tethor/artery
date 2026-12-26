@@ -165,14 +165,20 @@ The file map and contracts live in [`AGENTS.md`](AGENTS.md); the short version:
 - **Workers**: each segment opens its own HTTP stream with `Range: bytes=<start+done>-<end>` and
   `Accept-Encoding: identity`, writes 64 KiB chunks at absolute offsets, and reports progress under
   the core mutex. Transient failures retry up to 6 attempts with 250 ms → 4 s backoff; an idle read
-  (1.5 s) lets the worker observe pause/cancel.
+  (1.5 s) lets the worker observe pause/cancel. `429`/`503`/`408` responses honor `Retry-After`
+  (delta-seconds or an HTTP-date, capped at 30 s plus ≤ 150 ms jitter); `401`/`403`/`410` are
+  terminal — the job fails fast with `HTTP <status>: <body snippet>` and is never retried.
 - **Cancellation**: each job carries a `cancel_gen`; Pause/Cancel/Remove bump it. Workers check it
   before every open and after every chunk (and on idle timeout), close their streams, and return —
   partial bytes stay in the file and in `segs[].done`.
 - **Persistence**: `PersistState { settings, jobs, next_id }` is JSON-encoded and written via
   `Fs.write_atomic`. On load, `Downloading`/`Connecting` jobs become `Paused` and keep their segment
   map; `Queued` jobs auto-start. The file is re-validated on resume (exists, size == total) and
-  restarted from zero if it was modified.
+  restarted from zero if it was modified. The probe's `ETag` (preferred) or `Last-Modified` and
+  total are stored on the job; on resume they must match the new probe (`resume_valid`), otherwise
+  the partial file is discarded and the download restarts from zero. Ranged resume requests send
+  `If-Range: <etag|last-modified>`, and a `200` answer to a range request triggers the same clean
+  restart.
 - **Metrics**: 100 ms tick computes per-job instant speed, EMA-smoothed speed (α = 0.2), ETA, total
   speed, peak, session bytes and a 60-sample history (one sample per 200 ms). Snapshots are published
   only when the version changes.
@@ -267,8 +273,10 @@ Endpoints:
 | `GET` | `/v1/status` | `X-Artery-Token` | Paths, pairing, counts, jobs, `last_error`, last 30 log lines |
 | `GET` | `/v1/jobs` | `X-Artery-Token` | `{"ok":true,"jobs":[...]}` (status, bytes, error, source, header names) |
 | `GET` | `/v1/logs?tail=N` | `X-Artery-Token` | Last `N` lines of `artery.log` (default 100, cap 500) |
-| `POST` | `/v1/add` | `X-Artery-Token` | Enqueue a download; returns `201 {"id":0,"queued":true}` |
+| `POST` | `/v1/add` | `X-Artery-Token` | Enqueue a download; returns `201 {"id":0,"queued":true}`. Batch: `{"urls":[...]}` (same options for every URL) → `200 {"ok":true,"queued":<n>}` |
 | `POST` | `/v1/cancel` | `X-Artery-Token` | Cancel a job by id: `{"id":<n>}` → `{"ok":true,"cancelled":true}` |
+| `POST` | `/v1/pause` | `X-Artery-Token` | Pause a job by id: `{"id":<n>}` → `{"ok":true,"paused":true}` |
+| `POST` | `/v1/resume` | `X-Artery-Token` | Resume a paused job by id: `{"id":<n>}` → `{"ok":true,"resumed":true}` |
 | `POST` | `/v1/resolve` | `X-Artery-Token` | Resolve a Rakuten Drive transfer link into its file catalog |
 
 All errors share one envelope (with the usual HTTP status):
@@ -294,7 +302,8 @@ Codes: `UNAUTHORIZED` (401), `FORBIDDEN_ORIGIN` / `ALREADY_PAIRED` (403), `BAD_R
   "dir": "optional destination folder",
   "connections": 8,
   "indices": [0, 3],
-  "path": "optional catalog path or file name"
+  "path": "optional catalog path or file name",
+  "urls": ["optional", "batch of http(s) urls; url is ignored when non-empty"]
 }
 ```
 
@@ -645,8 +654,9 @@ Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry po
   reacts to the first `http(s)://` URL in the text; `artery://` protocol registration is
   Windows-focused (other platforms report `Failed` in Settings). Shut down when done uses the OS
   power-off command and is skipped when any job failed.
-- Resume assumes the remote file did not change (`ETag`/`Last-Modified` are not sent as `If-Range`;
-  a changed size triggers a clean restart).
+- Resume validates the stored `ETag`/`Last-Modified` and total against the new probe and sends
+  `If-Range` on ranged requests; a changed remote restarts from zero (servers that send no
+  validators at all can only be checked by size).
 - No checksum verification in the app (the bench harness computes BLAKE3; the UI does not).
 
 ## License
