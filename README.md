@@ -36,13 +36,20 @@ retained UI toolkit (`pkg/ui`).
   them when due and a slot is free. Set it at add time (`start_at_ms`, or `start_in` seconds in
   `POST /v1/add`, `--start-at <epoch_ms | +Nm>` in the CLI) or later on a queued job with
   `POST /v1/schedule {"id":<n>,"at_ms":<n>}` (`at_ms: 0` clears the schedule). `start_at_ms` is
-  exposed in `/v1/jobs`.
+  exposed in `/v1/jobs`. In the UI, **New download** has a **Start** row with `Now / +15 min /
+  +1 hour / +6 hours` chips (the hint shows "Starts at <time>") that send `Command.AddChecked` with
+  `start_at_ms`; a scheduled queued row reads **Scheduled**, and the inspector shows
+  "Scheduled for <time>" with **Start now** and **Delay 1h** buttons (`Command.SetStartAt`).
 - **History archive** — every job that ends in `Completed`, `Failed` or `Cancelled` is appended to
   `history.json` next to `state.json` (newest first, capped at 500, deduplicated by job id, survives
   `ClearCompleted` and app restarts). Entries keep id, url, file name, path, dir, bytes, status,
   error, timestamps, checksum, source and host. Read it with `GET /v1/history?limit=N` or
   `artery.exe --history [--limit N]` (UTC time, status, size, name, path/error); clear it with
-  `POST /v1/history/clear` (the UI Clear-completed action does not touch history).
+  `POST /v1/history/clear` (the UI Clear-completed action does not touch history). The sidebar
+  **LIBRARY → History** entry (with the archive count) opens the in-app **History** dialog: a
+  search box (file name, host or status), status pills, host/size/finished time, error snippets for
+  failed jobs, **Reveal** and **Download again** row actions, and an inline **Clear history**
+  confirmation (`Clear N entries?` → `Command.ClearHistory`).
 - **Categories (auto folders by type)** — `Settings.categories` is a list of `{name, extensions,
   dir}` rules. When a job is added **without an explicit destination** (`dir` empty — the UI "use
   default folder" path, `POST /v1/add` without `dir`, or the CLI without `--dir`), the first rule
@@ -69,7 +76,8 @@ retained UI toolkit (`pkg/ui`).
   **Retry all failed** and **Clear completed**. The inspector shows a source chip (`Rakuten Drive` /
   `HLS`), the custom header names sent with the request, a visible error box for failed transfers,
   the computed **SHA-256** for completed jobs and a per-task **Limit** control (Off / 1 / 5 / 10
-  MB/s, disabled for finished jobs) that emits `Command.SetSpeedLimit`.
+  MB/s, disabled for finished jobs) that emits `Command.SetSpeedLimit`; queued jobs also get
+  **Start now** / **Delay 1h** scheduling controls.
 - **Safe filenames & duplicate detection** — existing files and other jobs' reserved paths are never
   overwritten (`file.zip`, `file (1).zip`, `file (2).zip`, keeping the extension); re-adding a URL
   that is already queued, downloading or paused in the same folder is ignored.
@@ -135,7 +143,9 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
    becomes its own download; or click **Paste** to pull the first link from the clipboard), pick
    connections (1 / 4 / 8 / 16, default 8) and Start. Up to 3 downloads run at once by default; the
    rest queue. The destination row shows how much space is free on that volume, and `.m3u8` links
-   get a small "HLS stream — recorded segment by segment (VOD or live)" hint. Expand **Advanced** to
+   get a small "HLS stream — recorded segment by segment (VOD or live)" hint. The **Start** row
+   schedules the download with `Now` / `+15 min` / `+1 hour` / `+6 hours` chips (the hint reads
+   "Starts at <time>" and the primary button becomes **Schedule download**). Expand **Advanced** to
    send custom `Referer`, `User-Agent` or `Cookie` headers, require a **SHA-256** (64 hex chars —
    an invalid digest shows a red hint and disables Start) or cap this download with a per-task
    **Speed limit** (Default = global cap, 1 / 5 / 10 MB/s); the dialog body scrolls while Advanced
@@ -149,9 +159,11 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
    completed job has one, and a visible error box when a transfer failed), Pause / Resume / Cancel /
    Retry / Open file / Show in folder / Remove. A compact **Limit** segmented control (Off / 1 / 5 /
    10 MB/s) sets or clears the job's per-task speed limit on the fly; it is disabled for completed,
-   failed and cancelled jobs. The list toolbar can **Pause all** active/queued jobs, **Resume all**
-   paused/failed/cancelled jobs, **Retry all failed** and **Clear completed** rows (finished files
-   stay on disk).
+   failed and cancelled jobs. For a **Queued** job, **Delay 1h** pushes its start out by an hour and
+   a scheduled job shows "Scheduled for <time>" with **Start now**; the row itself reads
+   **Scheduled** instead of "Waiting in queue". The list toolbar can **Pause all** active/queued
+   jobs, **Resume all** paused/failed/cancelled jobs, **Retry all failed** and **Clear completed**
+   rows (finished files stay on disk).
 5. Open **Settings** to change max concurrent downloads, the global speed limit (shown as
    `limit N MB/s` in the status bar; the hint notes that per-task limits are set per download),
    theme, notifications, **Watch clipboard for links** (copying a new link opens New download
@@ -162,7 +174,12 @@ More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`
    **Browser & diagnostics** card shows
    whether the browser extension is paired, whether the local API is listening (and on which port)
    and the last API error.
-6. Close the window and reopen it: active downloads come back as **Paused** with their progress and
+6. Open **History** in the sidebar **LIBRARY** section (the badge shows the archive count) to browse
+   finished jobs newest first: status pill, file name, host, size and finished time, plus the error
+   snippet for failed transfers. Filter with the search box (file name, host or status), use
+   **Reveal** to show a file in its folder or **Download again** to re-queue it, and **Clear
+   history** to wipe the archive (asks "Clear N entries?" inline first).
+7. Close the window and reopen it: active downloads come back as **Paused** with their progress and
    resume where they stopped.
 
 ### Categories (auto folders by type)
@@ -776,6 +793,11 @@ Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry po
 - The per-task speed limit is a cooperative token-bucket-style window (1 s window); expect brief
   bursts at the start of a window rather than strict shaping. The UI offers the 0 / 1 / 5 / 10 MB/s
   presets; arbitrary values are available through the CLI (`--limit-kbps`) and `POST /v1/speed`.
+- The New download **Start** chips offer `Now / +15 min / +1 hour / +6 hours` and **Delay 1h** adds
+  one hour; arbitrary start times are available through `POST /v1/schedule`, `start_at_ms` /
+  `start_in` in `POST /v1/add` and `--start-at` on the CLI. Scheduled times are displayed in UTC
+  (`YYYY-MM-DD HH:MM`). The History dialog lists the newest 100 matching entries (the archive keeps
+  up to 500; `GET /v1/history` and `--history` expose the rest).
 
 ## License
 

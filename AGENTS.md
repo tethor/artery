@@ -77,10 +77,22 @@ calls `artery.sys.free_space(path)` and returns the bytes (0 hides the hint).
 
 Checksum, per-task limits and HLS hints stay in `ui_screen`: `is_hls_url`, `parse_sha256` /
 `sha256_valid` / `sha256_invalid`, `free_space_label`, `detail_limit_choice`. `add_cmd_for` emits
-`Command.AddChecked` when `sha256` or `speed_limit_kbps` is set (headers still included), otherwise
-`AddRequest` / `Add`; the detail inspector's Limit segmented control emits `Command.SetSpeedLimit`
-for active/paused/queued jobs and is disabled for terminal jobs; completed jobs with
-`DownloadView.checksum` show a SHA-256 row. `ui_theme.segmented` takes a `disabled` flag.
+`Command.AddChecked` when `sha256`, `speed_limit_kbps` or `start_at_ms` is set (headers still
+included), otherwise `AddRequest` / `Add`; the detail inspector's Limit segmented control emits
+`Command.SetSpeedLimit` for active/paused/queued jobs and is disabled for terminal jobs; completed
+jobs with `DownloadView.checksum` show a SHA-256 row. `ui_theme.segmented` takes a `disabled` flag.
+
+History and scheduling also stay pure in `ui_screen`: `filter_history`, `history_counts`,
+`history_time_label` (UTC `YYYY-MM-DD HH:MM`), `history_clear_prompt`, `start_offset_ms`,
+`new_start_at_ms`. `DialogKind.History` (`draw_history_dialog`) lists `Snapshot.history` with
+search, Reveal (via `reveal_request`), Download again (`Command.Add`) and an inline clear
+confirmation (`history_confirm` → `Command.ClearHistory`). Wall-clock time is never read inside
+`ui_screen`: `ui.blood` samples `std.time.wall_ns()` (`std.sys.Clock`) at startup, on every fresh
+snapshot and when `UiState.wall_request` is set (opening New download, picking a Start chip,
+selecting a row) and feeds it through `apply_wall_now`; `Msg.NewStart` stores a chip index and
+`SubmitNew` passes `new_start_at_ms(s)` into `AddChecked.start_at_ms`. Queued rows read
+"Scheduled" when `start_at_ms > 0`; the detail inspector shows "Scheduled for <time>" with
+**Start now** (`SetStartAt at_ms: 0`) and **Delay 1h** (`SetStartAt at_ms: wall_now_ms + 3_600_000`).
 
 Rules of the architecture:
 
@@ -108,7 +120,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
 blood test artery/engine_tests.blood        # 85 pure tests, < 10 s
-blood test artery/ui_tests.blood            # 29 headless UI interaction tests, < 10 s
+blood test artery/ui_tests.blood            # 33 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
 ```

@@ -537,6 +537,9 @@ test "advanced headers emit AddRequest and Paste fills the URL from clipboard" {
     w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_advanced() }, artery.ui_screen.draw, on)
     let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
     assert app.new_advanced
+    // Scroll the dialog body so the Advanced fields are on screen.
+    w.input_with(mut app, .Wheel { x: 600.0, y: 420.0, dy: 220.0 }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
     assert w.a11y.node(artery.ui_screen.id_new_ref()) is .Some(_)
     type_into(mut w, mut app, artery.ui_screen.id_new_ref(), "https://ref.example/page")
     type_into(mut w, mut app, artery.ui_screen.id_new_ua(), "ArteryTest/1.0")
@@ -1241,4 +1244,243 @@ test "detail shows checksum, per-task limit control and settings hint" {
     let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
     assert w.a11y.node(artery.ui_screen.id_set_speed_hint()) is .Some(_)
     assert std.text.contains(w.a11y.speak(artery.ui_screen.id_set_speed_hint()), "Global cap; per-task limits are set per download.")
+}
+
+fn h_entry(id: u64, move name: str, move host: str, move status: str, total: u64, completed_ms: u64) -> artery.model.HistoryEntry {
+    let failed = status == "Failed"
+    artery.model.HistoryEntry {
+        id: id
+        url: "https://${host}/${name}"
+        file_name: name
+        path: "D:\\Downloads\\${name}"
+        dir: "D:\\Downloads".clone()
+        total: total
+        downloaded: if failed { total / 2u64 } else { total }
+        status: status
+        error: if failed { "Connection reset by peer (10054)".clone() } else { "" }
+        added_ms: if completed_ms > 600_000u64 { completed_ms - 600_000u64 } else { 0u64 }
+        completed_ms: completed_ms
+        checksum: ""
+        source_kind: "Direct".clone()
+        host: host
+    }
+}
+
+fn demo_history() -> Vec<artery.model.HistoryEntry> {
+    let out: Vec<artery.model.HistoryEntry> = [
+        h_entry(3u64, "interstellar.mkv", "archive.org", "Completed", 15_246_000_000u64, 1_800_000_000_000u64),
+        h_entry(2u64, "godot.exe", "downloads.tuxfamily.org", "Failed", 123_731_968u64, 1_799_999_400_000u64),
+        h_entry(1u64, "ubuntu.iso", "releases.ubuntu.com", "Cancelled", 4_689_162_496u64, 1_799_998_800_000u64),
+    ]
+    out
+}
+
+test "history and schedule pure helpers" {
+    assert artery.ui_screen.start_offset_ms(0u64) == 0u64
+    assert artery.ui_screen.start_offset_ms(1u64) == 900_000u64
+    assert artery.ui_screen.start_offset_ms(2u64) == 3_600_000u64
+    assert artery.ui_screen.start_offset_ms(3u64) == 21_600_000u64
+    assert artery.ui_screen.start_offset_ms(9u64) == 0u64
+    assert artery.ui_screen.history_time_label(1_800_000_000_000u64) == "2027-01-15 08:00"
+    assert artery.ui_screen.history_time_label(1_800_007_200_000u64) == "2027-01-15 10:00"
+    assert artery.ui_screen.history_time_label(0u64) == ""
+
+    let entries = demo_history()
+    let (total, ok_n, fail_n, cancel_n) = artery.ui_screen.history_counts(entries.clone())
+    assert total == 3u64 && ok_n == 1u64 && fail_n == 1u64 && cancel_n == 1u64
+    let all = artery.ui_screen.filter_history(entries.clone(), "")
+    assert all.len() == 3u64 && all[0u64] == 0u64 && all[2u64] == 2u64
+    let by_status = artery.ui_screen.filter_history(entries.clone(), "FAILED")
+    assert by_status.len() == 1u64 && by_status[0u64] == 1u64
+    let by_host = artery.ui_screen.filter_history(entries.clone(), "archive")
+    assert by_host.len() == 1u64 && by_host[0u64] == 0u64
+    let by_name = artery.ui_screen.filter_history(entries.clone(), "UBUNTU")
+    assert by_name.len() == 1u64 && by_name[0u64] == 2u64
+    assert artery.ui_screen.filter_history(entries.clone(), "zzz").len() == 0u64
+    assert artery.ui_screen.history_clear_prompt(1u64) == "Clear 1 entry?"
+    assert artery.ui_screen.history_clear_prompt(4u64) == "Clear 4 entries?"
+
+    let s = artery.ui_screen.initial(empty_snap())
+    s.new_start = 2u64
+    artery.ui_screen.apply_wall_now(mut s, 1_800_000_000_000u64)
+    assert artery.ui_screen.new_start_at_ms(s) == 1_800_003_600_000u64
+    s.new_start = 0u64
+    assert artery.ui_screen.new_start_at_ms(s) == 0u64
+    s.new_start = 3u64
+    artery.ui_screen.apply_wall_now(mut s, 0u64)
+    assert artery.ui_screen.new_start_at_ms(s) == 0u64
+}
+
+test "history dialog filters, reveals, re-queues and clears with inline confirm" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let snap = snap_of(mixed_snap().downloads.clone())
+    snap.history = demo_history()
+    let app = artery.ui_screen.initial(snap)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_history()) is .Some(_)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_history() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .History && app.wall_request
+    assert w.a11y.node(artery.ui_screen.id_history_search()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_history_count()), "3 finished")
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_history_count()), "1 failed")
+    assert w.a11y.node(artery.ui_screen.id_history_row(0u64)) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_history_row(2u64)) is .Some(_)
+
+    // Reveal uses the existing host hook; Download again re-queues the URL.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_history_reveal(0u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.reveal_request is .Some("D:\\Downloads\\interstellar.mkv")
+    app.reveal_request = .None
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_history_again(1u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let again = artery.ui_screen.take_commands(mut app)
+    assert again.len() == 1u64
+    match again[0u64].clone() {
+        .Add { url, dir, connections, file_name } => {
+            assert url == "https://downloads.tuxfamily.org/godot.exe"
+            assert dir == "D:\\Downloads"
+            assert connections == 8u64
+            assert file_name == "godot.exe"
+        }
+        _ => assert false
+    }
+    assert app.toasts[app.toasts.len() - 1u64].title == "Added to queue"
+
+    // Search filters by status.
+    type_into(mut w, mut app, artery.ui_screen.id_history_search(), "failed")
+    assert w.a11y.node(artery.ui_screen.id_history_row(1u64)) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_history_row(0u64)) is .None
+
+    // Inline clear confirmation: Cancel keeps entries, Yes clears and emits ClearHistory.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_history_clear() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.history_confirm
+    assert w.a11y.node(artery.ui_screen.id_history_clear_yes()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_history_clear_prompt()), "Clear 3 entries?")
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_history_clear_no() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert !app.history_confirm
+    assert w.a11y.node(artery.ui_screen.id_history_clear()) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_history_clear() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_history_clear_yes() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert !app.history_confirm && app.snap.history.len() == 0u64
+    let cleared = artery.ui_screen.take_commands(mut app)
+    assert cleared.len() == 1u64
+    match cleared[0u64].clone() { .ClearHistory => (), _ => assert false }
+    assert app.toasts[app.toasts.len() - 1u64].title == "History cleared"
+    assert w.a11y.node(artery.ui_screen.id_history_empty()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_history_empty()), "No finished downloads yet.")
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_history_close() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None && app.history_search.value == ""
+
+    // Esc also closes the dialog.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_history() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .History
+    w.input_with(mut app, .Key { key: ui.KeyIn.Escape }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+}
+
+test "new download schedule chips emit AddChecked with start_at_ms" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(empty_snap())
+    artery.ui_screen.apply_wall_now(mut app, 1_800_000_000_000u64)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.wall_request
+    type_into(mut w, mut app, artery.ui_screen.id_new_url(), "https://example.com/a.zip")
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start_opt("+1 hour") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.new_start == 2u64 && app.wall_request
+    artery.ui_screen.apply_wall_now(mut app, 1_800_000_000_000u64)
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_new_start_hint()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_new_start_hint()), "Starts at 2027-01-15 09:00")
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    let cmds = artery.ui_screen.take_commands(mut app)
+    assert cmds.len() == 1u64
+    match cmds[0u64].clone() {
+        .AddChecked { url, dir, connections, file_name, headers, sha256, speed_limit_kbps, start_at_ms } => {
+            assert url == "https://example.com/a.zip"
+            assert dir == "D:\\Downloads"
+            assert connections == 8u64
+            assert file_name == ""
+            assert headers.len() == 0u64
+            assert sha256 == ""
+            assert speed_limit_kbps == 0u64
+            assert start_at_ms == 1_800_003_600_000u64
+        }
+        _ => assert false
+    }
+    assert app.toasts[0u64].title == "Added to queue"
+    assert app.new_start == 0u64
+}
+
+test "detail scheduling controls emit SetStartAt and row shows Scheduled" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    artery.ui_screen.apply_wall_now(mut app, 1_800_000_000_000u64)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_detail_delay()) is .None
+    assert w.a11y.node(artery.ui_screen.id_detail_start_now()) is .None
+
+    app.snap.downloads[3u64].status = .Queued
+    app.snap.downloads[3u64].start_at_ms = 1_800_007_200_000u64
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_row_line(4u64)), "Scheduled")
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row(4u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_detail_delay()) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_detail_start_now()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_detail_sched_text()), "Scheduled for 2027-01-15 10:00")
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_detail_state()), "Auto-start when due")
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_detail_start_now() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c1 = artery.ui_screen.take_commands(mut app)
+    assert c1.len() == 1u64
+    match c1[0u64].clone() { .SetStartAt { id, at_ms } => assert id == 4u64 && at_ms == 0u64, _ => assert false }
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_detail_delay() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c2 = artery.ui_screen.take_commands(mut app)
+    assert c2.len() == 1u64
+    match c2[0u64].clone() { .SetStartAt { id, at_ms } => assert id == 4u64 && at_ms == 1_800_003_600_000u64, _ => assert false }
+
+    // Unscheduled queued job: Delay 1h only, waiting state, row reads "Waiting in queue".
+    app.snap.downloads[3u64].start_at_ms = 0u64
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_detail_start_now()) is .None
+    assert w.a11y.node(artery.ui_screen.id_detail_delay()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_detail_state()), "Waiting for a free slot")
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_row_line(4u64)), "Waiting in queue")
+
+    // Non-queued jobs hide the scheduling controls.
+    app.snap.downloads[3u64].status = .Completed
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_detail_delay()) is .None
+    assert w.a11y.node(artery.ui_screen.id_detail_start_now()) is .None
 }
