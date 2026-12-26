@@ -25,6 +25,14 @@ token automatically.
   `message` + `hint` (for example "Another browser extension is already paired… Reset pairing…"), and
   the same text in the popup/options connection card. Every request is logged by Artery in
   `artery.log`.
+- **Download interception** (enabled by default) — downloads started by the browser are cancelled
+  and handed off to Artery with the same cookies/referrer/User-Agent and the browser's suggested
+  filename (`downloads.onDeterminingFilename`, with an `onCreated` fallback). Single-use signed
+  links that a page loads in a hidden iframe (for example Rakuten Drive's "Save to Computer" ZIP)
+  are caught by the main-world `hook.js` *before* the browser's own request consumes the one-time
+  token, then handed off with the page URL as `Referer`. This is what makes session-protected flows
+  work: the browser already computed the session URL and cookies, and Artery reuses them.
+- **Badge feedback** — a green `✓` or red `!` appears on the toolbar icon after a handoff.
 
 ## Install (Chrome / Edge / Brave)
 
@@ -77,7 +85,7 @@ and pick `manifest.json`.
 | `activeTab` | Read the current tab URL as `Referer` and talk to the tab |
 | `scripting` | Inject the link collector into tabs opened before the extension was installed |
 | `notifications` | Show a desktop notification with the error message + hint when a handoff fails |
-| `content_scripts` (`<all_urls>`) | Collect downloadable links on the active page |
+| `content_scripts` (`<all_urls>`) | Collect downloadable links on the active page; relay single-use download URLs caught by `hook.js` |
 | `host_permissions` (`http://127.0.0.1/*`) | Call the local Artery API |
 
 ## Security notes

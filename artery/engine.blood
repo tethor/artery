@@ -131,10 +131,63 @@ pub fn sanitize_headers(headers: Vec<artery.model.Header>) -> Vec<artery.model.H
     out
 }
 
-/// Headers safe to forward across a redirect. When the host changes, credentials (`Cookie` and
-/// `Authorization`) are stripped so they never leak to a third-party origin.
+fn is_ip_literal(h: str) -> bool {
+    if std.text.contains(h, ":") { return true }
+    if h.len() == 0 { return false }
+    let bytes: [u8] = h
+    let digits: u64 = 0
+    for i in 0..h.len() {
+        let b = bytes[i]
+        if b >= 48u8 && b <= 57u8 { digits += 1 } else if b != 46u8 { return false }
+    }
+    digits > 0
+}
+
+fn last_labels(h: str, n: u64) -> str {
+    let idx = h.len()
+    let count: u64 = 0
+    while count < n {
+        if idx == 0 { return h.clone() }
+        let d = std.text.rfind(h[0..idx], ".") catch { _ => return h.clone() }
+        if d == 0u64 { return h.clone() }
+        idx = d
+        count += 1u64
+    }
+    h[idx + 1u64..h.len()].clone()
+}
+
+fn is_second_level_tld(second: str, tld: str) -> bool {
+    let multi: [str] = ["co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go"]
+    let cc: [str] = ["uk", "au", "jp", "br", "kr", "nz", "za", "in", "cn", "mx", "ar", "tr", "il", "id", "th", "sg", "hk", "tw", "pl", "gr", "pt", "es", "it", "se", "no", "fi", "dk", "nl", "be", "at", "ch", "cz", "ru", "ua"]
+    let a = false
+    for m in multi { if second == m { a = true } }
+    let b = false
+    for c in cc { if tld == c { b = true } }
+    a && b
+}
+
+/// Registrable-ish site for a host: lowercased, with common two-label public suffixes
+/// (`co.uk`, `com.au`, `co.jp`, ...) kept together. IP literals and single-label hosts are
+/// returned as-is. Used to decide whether a redirect stays on the same site.
+pub fn site_of(host: str) -> str {
+    let t = ascii_lower(std.text.trim(host))
+    let h = if t.len() > 0 && t.ends_with(".") { t[0..t.len() - 1u64].clone() } else { t }
+    if h.len() == 0 { return "" }
+    if is_ip_literal(h) || !std.text.contains(h, ".") { return h }
+    let two = last_labels(h, 2u64)
+    let dot = std.text.find(two, ".") catch { _ => return two }
+    let second = two[0..dot]
+    let tld = two[dot + 1u64..two.len()]
+    if is_second_level_tld(second, tld) { return last_labels(h, 3u64) }
+    two
+}
+
+/// Headers safe to forward across a redirect. Credentials (`Cookie` and `Authorization`) are
+/// kept when the redirect stays on the same site (same registrable domain, e.g.
+/// `a.sendycloud.com` -> `b.sendycloud.com`) and stripped when it crosses sites so they never
+/// leak to a third-party origin.
 pub fn redirect_headers(headers: Vec<artery.model.Header>, from_host: str, to_host: str) -> Vec<artery.model.Header> {
-    if eq_ci(from_host, to_host) { return headers.clone() }
+    if eq_ci(from_host, to_host) || site_of(from_host) == site_of(to_host) { return headers.clone() }
     let out: Vec<artery.model.Header> = []
     for h in headers {
         let secret = eq_ci(h.name, "cookie") || eq_ci(h.name, "authorization")
@@ -386,7 +439,20 @@ pub fn sanitize_file_name(name: str) -> str {
     t
 }
 
-pub fn file_name_from_url(url: str) -> str {
+/// True when `name` ends with a non-empty `.ext` (the dot is not the first character).
+pub fn has_extension(name: str) -> bool {
+    let dot = std.text.rfind(name, ".") catch { _ => name.len() }
+    dot > 0u64 && dot + 1u64 < name.len()
+}
+
+/// Extension of `name` including the leading dot, or `""` when it has none.
+pub fn extension_of(name: str) -> str {
+    let dot = std.text.rfind(name, ".") catch { _ => name.len() }
+    if dot > 0u64 && dot + 1u64 < name.len() { name[dot..name.len()].clone() } else { "" }
+}
+
+/// Last path segment of `url` (percent-decoded and sanitized), or `""` when the URL has none.
+pub fn url_file_name(url: str) -> str {
     let frag = std.text.find(url, "#") catch { _ => url.len() }
     let no_frag = url[0..frag]
     let qm = std.text.find(no_frag, "?") catch { _ => no_frag.len() }
@@ -394,10 +460,37 @@ pub fn file_name_from_url(url: str) -> str {
     let scheme = std.text.find(no_query, "://") catch { _ => no_query.len() }
     let path_start = if scheme < no_query.len() { scheme + 3 } else { 0 }
     let rest = no_query[path_start..no_query.len()]
-    let slash = std.text.rfind(rest, "/") catch { _ => return "download.bin" }
+    let slash = std.text.rfind(rest, "/") catch { _ => return "" }
     let raw = rest[slash + 1..rest.len()].clone()
-    if raw.len() == 0 { return "download.bin" }
+    if raw.len() == 0 { return "" }
     sanitize_file_name(percent_decode(raw))
+}
+
+pub fn file_name_from_url(url: str) -> str {
+    let n = url_file_name(url)
+    if n.len() == 0 { "download.bin" } else { n }
+}
+
+/// Resolves the destination file name for a download: an explicit name (from `/v1/add` or a
+/// catalog) wins, then the server's `Content-Disposition`, then a URL basename that looks like
+/// a file name (has an extension), else `download.bin`. When the explicit name has no extension
+/// and the disposition or URL name has one, that extension is appended.
+pub fn effective_file_name(explicit: str, disposition: str, url: str) -> str {
+    let exp_raw = std.text.trim(explicit)
+    let exp = if exp_raw.len() > 0 { sanitize_file_name(exp_raw) } else { "" }
+    let disp = file_name_from_disposition(disposition)
+    let uraw = url_file_name(url)
+    let u = if has_extension(uraw) { uraw } else { "" }
+    if exp.len() > 0 {
+        if !has_extension(exp) {
+            let ext = if has_extension(disp) { extension_of(disp) } else if has_extension(u) { extension_of(u) } else { "" }
+            if ext.len() > 0 { return "${exp}${ext}" }
+        }
+        return exp
+    }
+    if disp.len() > 0 { return disp }
+    if u.len() > 0 { return u }
+    "download.bin"
 }
 
 fn header_text_s(h: http.HttpStream, name: str) -> str {
@@ -452,17 +545,98 @@ pub fn is_html_landing(content_type: str, content_disposition: str, url: str) ->
     true
 }
 
+struct DispParam {
+    pub name: str,
+    pub value: str,
+    pub extended: bool,
+}
+
+fn bytes_to_text(buf: Vec<u8>) -> str {
+    std.bytes.to_str(buf.view_of()) catch { _ => std.text.from_utf8_lossy(buf.view_of()) }
+}
+
+/// Decodes an RFC 5987 extended value (`charset'language'percent-encoded`). A value without the
+/// two leading `'` separators is treated as percent-encoded text.
+fn decode_extended_value(v: str) -> str {
+    let first = std.text.find(v, "'") catch { _ => return percent_decode(v) }
+    let rest = v[first + 1u64..v.len()]
+    let second = std.text.find(rest, "'") catch { _ => return percent_decode(v) }
+    percent_decode(rest[second + 1u64..rest.len()])
+}
+
+/// Splits `Content-Disposition` parameters on `;` outside quoted strings, unescapes `\"` / `\\`
+/// inside quotes, and percent-decodes RFC 5987 `name*=charset'lang'value` parameters.
+fn parse_disposition_params(cd: str) -> Vec<DispParam> {
+    let out: Vec<DispParam> = []
+    let n = cd.len()
+    let bytes: [u8] = cd
+    let i: u64 = 0
+    // Skip the disposition type (`attachment`, `inline`, ...) up to the first `;`.
+    while i < n && bytes[i] != 59u8 { i += 1u64 }
+    while i < n {
+        while i < n && (bytes[i] == 59u8 || bytes[i] == 32u8 || bytes[i] == 9u8) { i += 1u64 }
+        if i >= n { break }
+        let name_start = i
+        while i < n && bytes[i] != 61u8 && bytes[i] != 59u8 { i += 1u64 }
+        let name_lower = ascii_lower(std.text.trim(cd[name_start..i]))
+        if name_lower.len() == 0 || i >= n || bytes[i] != 61u8 {
+            while i < n && bytes[i] != 59u8 { i += 1u64 }
+            continue
+        }
+        i += 1u64
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8) { i += 1u64 }
+        let buf: Vec<u8> = []
+        if i < n && bytes[i] == 34u8 {
+            i += 1u64
+            while i < n {
+                let b = bytes[i]
+                if b == 92u8 && i + 1u64 < n {
+                    let nxt = bytes[i + 1u64]
+                    if nxt == 34u8 || nxt == 92u8 { buf.push(nxt) } else { buf.push(b); buf.push(nxt) }
+                    i += 2u64
+                    continue
+                }
+                if b == 34u8 { i += 1u64; break }
+                buf.push(b)
+                i += 1u64
+            }
+            while i < n && bytes[i] != 59u8 { i += 1u64 }
+        } else {
+            let vstart = i
+            while i < n && bytes[i] != 59u8 { i += 1u64 }
+            let raw = std.text.trim(cd[vstart..i])
+            for k in 0..raw.len() { buf.push(raw.byte(k)) }
+        }
+        let value = bytes_to_text(buf)
+        let extended = name_lower.ends_with("*")
+        let base = if extended { name_lower[0..name_lower.len() - 1u64].clone() } else { name_lower }
+        let decoded = if extended { decode_extended_value(value) } else { value }
+        out.push(DispParam { name: base, value: decoded, extended })
+    }
+    out
+}
+
+/// Extracts the file name from a `Content-Disposition` header per RFC 6266: `filename*`
+/// (RFC 5987, percent-decoded) wins over `filename`; quoted strings may contain `;` and `\"`.
+/// Returns `""` when no usable name is present.
 pub fn file_name_from_disposition(cd: str) -> str {
     if cd.len() == 0 { return "" }
-    let lower = std.text.replace(cd, "FILENAME=", "filename=")
-    let fpos = std.text.find(lower, "filename=") catch { _ => return "" }
-    let pos = fpos + 9
-    let rest = lower[pos..lower.len()]
-    let semi = std.text.find(rest, ";") catch { _ => rest.len() }
-    let raw = std.text.trim(rest[0..semi])
-    let unq = if raw.len() >= 2 && raw.byte(0) == 34u8 && raw.byte(raw.len() - 1) == 34u8 { raw[1..raw.len() - 1].clone() } else { raw }
-    if unq.len() == 0 { return "" }
-    sanitize_file_name(unq)
+    let params = parse_disposition_params(cd)
+    let plain = ""
+    let star = ""
+    for p in params {
+        if p.name != "filename" { continue }
+        let t = std.text.trim(p.value)
+        if t.len() == 0 { continue }
+        if p.extended {
+            if star.len() == 0 { star = t.clone() }
+        } else {
+            if plain.len() == 0 { plain = t.clone() }
+        }
+    }
+    let chosen = if star.len() > 0 { star } else { plain }
+    if chosen.len() == 0 { return "" }
+    sanitize_file_name(chosen)
 }
 
 fn parse_u64_trim(s: str) -> u64 {
@@ -540,14 +714,75 @@ pub fn open_stream(url: str, range: Option<str>, headers: Vec<artery.model.Heade
     fail DlError { message: "unreachable", retryable: false }
 }
 
+/// Collapses a response body into a short printable-ASCII snippet for error messages: control
+/// bytes become spaces, whitespace is collapsed, and the result is capped at 160 characters.
+pub fn sanitize_error_snippet(body: str) -> str {
+    let out = ""
+    let bytes: [u8] = body
+    let last_space = true
+    let i: u64 = 0
+    while i < body.len() && out.len() < 160u64 {
+        let b = bytes[i]
+        let c = if b >= 32u8 && b <= 126u8 { b } else { 32u8 }
+        if c == 32u8 {
+            if !last_space && out.len() > 0u64 { std.text.push_byte(mut out, 32u8) }
+            last_space = true
+        } else {
+            std.text.push_byte(mut out, c)
+            last_space = false
+        }
+        i += 1u64
+    }
+    let t = std.text.trim(out)
+    if t.len() > 160u64 { t[0..160u64].clone() } else { t.clone() }
+}
+
+/// `HTTP <status>: <snippet>` (or just `HTTP <status>` when the body is empty).
+pub fn http_error_message(status: u16, body: str) -> str {
+    let snip = sanitize_error_snippet(body)
+    if snip.len() > 0 { "HTTP ${status}: ${snip}" } else { "HTTP ${status}" }
+}
+
+/// Reads a small error body snippet from `s` and closes the stream.
+fn error_body_snippet(move s: http.HttpStream, status: u16) -> str needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let body = ""
+    let tries: u64 = 0
+    while tries < 4u64 && body.len() < 160u64 {
+        tries += 1u64
+        let chunk: Option<Vec<u8>> = http.HttpStream.next_chunk(mut s) catch { _ => Option<Vec<u8>>.None }
+        let .Some(bytes) = chunk else { break }
+        if bytes.len() == 0 { continue }
+        let take = if bytes.len() > 160u64 { 160u64 } else { bytes.len() }
+        let buf: Vec<u8> = []
+        let k: u64 = 0
+        while k < take { buf.push(bytes[k]); k += 1u64 }
+        std.text.push(mut body, bytes_to_text(buf))
+    }
+    http.HttpStream.close(move s)
+    http_error_message(status, body)
+}
+
+/// Result of probing a URL. A non-resumable `200` response keeps its open stream in `stream`
+/// so the caller can download it in one request: some signed URLs are single-use (a second GET
+/// returns 400) and many streaming endpoints use `Transfer-Encoding: chunked` without a
+/// `Content-Length`, so closing the probe response and reopening it would lose the download.
 pub struct Probe {
     pub final_url: str
     pub total: u64
     pub resumable: bool
     pub filename: str
+    pub disposition: str,
     pub etag: str,
     /// True when the response is an HLS playlist (content type or `.m3u8` URL).
     pub hls: bool = false,
+    pub stream: Option<http.HttpStream>,
+}
+
+fn close_probe_stream(move s: Option<http.HttpStream>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    match s {
+        .Some(v) => http.HttpStream.close(move v),
+        .None => (),
+    }
 }
 
 pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { DlError } {
@@ -560,7 +795,7 @@ pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.
         let req2 = apply_headers(req1, hs.clone())?
         let req3 = req2.with_header("Accept-Encoding", "identity") catch { _ => fail DlError { message: "bad header", retryable: false } }
         let req4 = req3.with_header("Range", "bytes=0-0") catch { _ => fail DlError { message: "bad range header", retryable: false } }
-        let req = req4.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 20_000, total_ms: 0, idle_ms: 20_000 })
+        let req = req4.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 60_000, total_ms: 0, idle_ms: 20_000 })
         let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 16_384 }
         let s = http.HttpStream.open(req, cfg) catch { e => fail map_net_err(e) }
         let st = http.HttpStream.status(s)
@@ -585,24 +820,23 @@ pub fn probe(url: str, headers: Vec<artery.model.Header>) -> Probe needs { http.
         if artery.hls.is_hls_content_type(ct) {
             let name = if name_cd.len() > 0 { name_cd } else { artery.hls.output_name(cur, false) }
             http.HttpStream.close(move s)
-            return Probe { final_url: cur, total: 0, resumable: false, filename: name, etag, hls: true }
+            return Probe { final_url: cur, total: 0, resumable: false, filename: name, disposition: cd, etag, hls: true, stream: Option<http.HttpStream>.None }
         }
-        let name = if name_cd.len() > 0 { name_cd } else { file_name_from_url(cur) }
+        let name = effective_file_name("", cd, cur)
         if st == 206 {
             let cr = header_text_s(s, "content-range")
             let total = parse_content_range_total(cr)
             http.HttpStream.close(move s)
-            return Probe { final_url: cur, total, resumable: total > 0, filename: name, etag }
+            return Probe { final_url: cur, total, resumable: total > 0, filename: name, disposition: cd, etag, stream: Option<http.HttpStream>.None }
         }
         if st == 200 {
             let cl = header_text_s(s, "content-length")
             let total = parse_u64_trim(cl)
-            http.HttpStream.close(move s)
-            return Probe { final_url: cur, total, resumable: false, filename: name, etag }
+            return Probe { final_url: cur, total, resumable: false, filename: name, disposition: cd, etag, stream: Option.Some(s) }
         }
-        http.HttpStream.close(move s)
         let retry = st >= 500 || st == 429 || st == 408
-        fail DlError { message: "HTTP $st", retryable: retry }
+        let msg = error_body_snippet(move s, st)
+        fail DlError { message: msg, retryable: retry }
     }
     fail DlError { message: "unreachable", retryable: false }
 }
@@ -792,6 +1026,65 @@ fn report_progress(mut c: Core, job_id: u64, seg_idx: u64, done_total: u64, delt
 
 // ───────────────────────────── segment worker ─────────────────────────────
 
+/// Streams an already-open non-resumable response (`200`) straight to disk at offset 0. Used
+/// instead of `seg_worker` for probe responses that must not be requested a second time (single-
+/// use signed URLs, `Transfer-Encoding: chunked` without a `Content-Length`).
+fn stream_to_file(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx: u64, gen: u64, path: str, total: u64, move s: http.HttpStream) -> SegResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch { _ => {
+        http.HttpStream.close(move s)
+        return SegResult { ok: false, cancelled: false, message: "cannot open destination file" }
+    } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let done: u64 = 0
+    let io_err = false
+    let io_msg = ""
+    let cancelled = false
+    let idle = false
+    while true {
+        if !job_alive(core, job_id, gen) { cancelled = true; break }
+        let chunk_opt: Option<Vec<u8>> = http.HttpStream.next_chunk(mut s) catch { e => {
+            if e is http.ClientError.Request { kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Idle }, .. } {
+                idle = true
+            } else {
+                io_err = true
+                io_msg = http.ClientError.describe(e)
+            }
+            Option.None
+        } }
+        if idle { idle = false; continue }
+        if io_err { break }
+        let .Some(bytes) = chunk_opt else { break }
+        let n: u64 = bytes.len()
+        if n == 0 { continue }
+        let wrote = std.sys.Fs.write_at(fd, done, bytes) catch { _ => { io_err = true; io_msg = "write failed"; 0 } }
+        if wrote != n {
+            io_err = true
+            io_msg = "short write"
+            break
+        }
+        done += n
+        let keep = std.sync.Shared.with_mutex(core, |mut c: Core| -> bool { report_progress(mut c, job_id, seg_idx, done, n, gen) })
+        if !keep { cancelled = true; break }
+        let delay_ns = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+            if c.settings.speed_limit_kbps == 0 { return 0u64 }
+            let now = std.perf.now_ns()
+            if c.rate_start_ns == 0 || now < c.rate_start_ns || now - c.rate_start_ns >= 1_000_000_000u64 {
+                c.rate_start_ns = now
+                c.rate_bytes = 0
+            }
+            c.rate_bytes += n
+            throttle_delay_ns(c.settings.speed_limit_kbps, c.rate_bytes, now - c.rate_start_ns)
+        })
+        if delay_ns > 0 { sleep_ns(delay_ns) }
+    }
+    http.HttpStream.close(move s)
+    if cancelled || !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+    if io_err { return SegResult { ok: false, cancelled: false, message: io_msg } }
+    if total > 0 && done < total { return SegResult { ok: false, cancelled: false, message: "connection closed early" } }
+    SegResult { ok: true, cancelled: false, message: "" }
+}
+
 fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx: u64, gen: u64, url: str, path: str, start: u64, end: u64, initial_done: u64, use_range: bool, headers: Vec<artery.model.Header>) -> SegResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch { _ => return SegResult { ok: false, cancelled: false, message: "cannot open destination file" } }
@@ -818,16 +1111,20 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
         let st = http.HttpStream.status(s)
         let good = if use_range { st == 206 } else { st == 200 }
         if !good {
-            http.HttpStream.close(move s)
-            if !job_alive(core, job_id, gen) { return SegResult { ok: false, cancelled: true, message: "" } }
+            if !job_alive(core, job_id, gen) { http.HttpStream.close(move s); return SegResult { ok: false, cancelled: true, message: "" } }
             let retry = st >= 500 || st == 429 || st == 408
             if retry && attempt < 6 {
+                http.HttpStream.close(move s)
                 attempt += 1
                 sleep_ms(backoff_ms(attempt))
                 continue
             }
-            if use_range && st == 200 { return SegResult { ok: false, cancelled: false, message: "server ignored range request (HTTP 200)" } }
-            return SegResult { ok: false, cancelled: false, message: "HTTP $st" }
+            if use_range && st == 200 {
+                http.HttpStream.close(move s)
+                return SegResult { ok: false, cancelled: false, message: "server ignored range request (HTTP 200)" }
+            }
+            let msg = error_body_snippet(move s, st)
+            return SegResult { ok: false, cancelled: false, message: msg }
         }
         if !use_range && st == 200 {
             let ct = header_text_s(s, "content-type")
@@ -1466,13 +1763,21 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
             return
         },
     }
-    if !job_alive(core, job_id, gen) { return }
-    if p.hls {
-        run_hls_job(core, job_id, gen, p.final_url.clone(), headers.clone())
+    let p_filename = p.filename.clone()
+    let p_hls = p.hls
+    let probe_stream = p.stream
+    let p_final_url = p.final_url.clone()
+    let p_total = p.total
+    let p_resumable = p.resumable
+    let p_disposition = p.disposition.clone()
+    if !job_alive(core, job_id, gen) { close_probe_stream(move probe_stream); return }
+    if p_hls {
+        close_probe_stream(move probe_stream)
+        run_hls_job(core, job_id, gen, p_final_url.clone(), headers.clone())
         return
     }
     let src_kind = if source is .Rakuten { .. } { "Rakuten".clone() } else { "Direct".clone() }
-    artery.log.write_event(core_log_path(core), "info", "engine", "job started", "{\"id\":${job_id},\"name\":\"${artery.log.json_escape(p.filename)}\",\"source\":\"${src_kind}\",\"total\":${p.total}}")
+    artery.log.write_event(core_log_path(core), "info", "engine", "job started", "{\"id\":${job_id},\"name\":\"${artery.log.json_escape(p_filename)}\",\"source\":\"${src_kind}\",\"total\":${p_total}}")
     // Decide destination path, file size and segment plan.
     let old_path = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].path.clone(), .None => "" }
@@ -1489,35 +1794,41 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
     let conns = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].connections, .None => 1 }
     })
-    let name = if old_file_name.len() > 0 { old_file_name.clone() } else { p.filename.clone() }
+    // Resume keeps the path from the previous attempt; a fresh attempt resolves the name from
+    // the explicit add-time name, then Content-Disposition, then the URL basename.
+    let name = if old_path.len() > 0 {
+        if old_file_name.len() > 0 { old_file_name.clone() } else { base_name(old_path) }
+    } else {
+        effective_file_name(old_file_name.clone(), p_disposition.clone(), p_final_url.clone())
+    }
     let path = if old_path.len() > 0 { old_path.clone() } else { join_path(dir, choose_path(core, job_id, dir, name.clone())) }
     let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
     // Validate the partial file state for resume.
-    let fresh = old_path.len() == 0 || old_total != p.total
-    let needs_trunc = fresh || !p.resumable
+    let fresh = old_path.len() == 0 || old_total != p_total
+    let needs_trunc = fresh || !p_resumable
     if !fresh {
         let exists = std.sys.Fs.exists(path) catch { _ => false }
         if !exists {
             needs_trunc = true
         } else {
             let sz = match try std.sys.Fs.stat(path) { .Ok(st) => st.len, .Err(_) => 0 }
-            if p.resumable && sz != p.total { needs_trunc = true }
+            if p_resumable && sz != p_total { needs_trunc = true }
         }
     }
     if needs_trunc {
         match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) {
             .Ok(fd) => {
-                let _ = std.sys.Fs.truncate(fd, p.total) catch { _ => () }
+                let _ = std.sys.Fs.truncate(fd, p_total) catch { _ => () }
                 std.sys.Fs.close_quiet(move fd)
             },
-            .Err(_) => { set_status(core, job_id, .Failed, "cannot create destination file"); return },
+            .Err(_) => { close_probe_stream(move probe_stream); set_status(core, job_id, .Failed, "cannot create destination file"); return },
         }
     }
-    let reset = fresh || needs_trunc || !p.resumable
+    let reset = fresh || needs_trunc || !p_resumable
     let old_segs = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<Seg> {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].segs.clone(), .None => [] }
     })
-    let segs = plan_segments(p.total, conns, p.resumable, old_segs, reset)
+    let segs = plan_segments(p_total, conns, p_resumable, old_segs, reset)
     // Publish plan into core. The path is reserved here, under the lock: if another job claimed
     // the same name between `choose_path` and now, bump to the next `name (n)` suffix.
     let final_path = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
@@ -1531,11 +1842,11 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                 }
                 let bn = base_name(reserved)
                 if name_taken(bn, taken) { reserved = join_path(dir, dedupe_name(bn, taken)) }
-                c.jobs[ji].final_url = p.final_url.clone()
+                c.jobs[ji].final_url = p_final_url.clone()
                 c.jobs[ji].file_name = base_name(reserved)
                 c.jobs[ji].path = reserved.clone()
-                c.jobs[ji].total = p.total
-                c.jobs[ji].resumable = p.resumable
+                c.jobs[ji].total = p_total
+                c.jobs[ji].resumable = p_resumable
                 c.jobs[ji].segs = segs.clone()
                 c.jobs[ji].downloaded = recompute_downloaded(c, ji)
                 c.jobs[ji].last_bytes = c.jobs[ji].downloaded
@@ -1549,35 +1860,46 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
             .None => "",
         }
     })
-    if final_path.len() == 0 { return }
+    if final_path.len() == 0 { close_probe_stream(move probe_stream); return }
     let path = final_path
-    // Fan out segment workers.
-    let count = segs.len()
-    let use_range = p.resumable && p.total > 0
-    let results: Vec<SegResult> = scope {
-        let out: Vec<SegResult> = []
-        let tasks = Vec.new_linear<std.tasks.Task<SegResult, std.tasks.NoError>>()
-        let i: u64 = 0
-        while i < count {
-            let sg = segs[i]
-            let seg_start = sg.start
-            let seg_end = sg.end
-            let seg_done = sg.done
-            let t = fork {
-                let c2 = core.share()
-                defer std.sync.Shared.release_mutex(move c2)
-                seg_worker(c2, job_id, i, gen, p.final_url, path.clone(), seg_start, seg_end, seg_done, use_range, headers.clone())
+    let results: Vec<SegResult> = if p_resumable {
+        close_probe_stream(move probe_stream)
+        // Resumable (206): fan out ranged segment workers.
+        let count = segs.len()
+        let use_range = p_total > 0
+        scope {
+            let out: Vec<SegResult> = []
+            let tasks = Vec.new_linear<std.tasks.Task<SegResult, std.tasks.NoError>>()
+            let i: u64 = 0
+            while i < count {
+                let sg = segs[i]
+                let seg_start = sg.start
+                let seg_end = sg.end
+                let seg_done = sg.done
+                let t = fork {
+                    let c2 = core.share()
+                    defer std.sync.Shared.release_mutex(move c2)
+                    seg_worker(c2, job_id, i, gen, p_final_url, path.clone(), seg_start, seg_end, seg_done, use_range, headers.clone())
+                }
+                tasks.push_linear(move t)
+                i += 1
             }
-            tasks.push_linear(move t)
-            i += 1
+            let k: u64 = 0
+            while k < count {
+                let t = tasks.pop_linear() catch { _ => break }
+                out.push(t.join_ok())
+                k += 1
+            }
+            tasks.drain_with { move t => std.tasks.Task.cancel(move t) }
+            out
         }
-        let k: u64 = 0
-        while k < count {
-            let t = tasks.pop_linear() catch { _ => break }
-            out.push(t.join_ok())
-            k += 1
+    } else {
+        // Non-resumable (200): reuse the probe's open response instead of requesting it again.
+        let out: Vec<SegResult> = []
+        match probe_stream {
+            .Some(s) => out.push(stream_to_file(core, job_id, 0u64, gen, path.clone(), p_total, move s)),
+            .None => out.push(seg_worker(core, job_id, 0u64, gen, p_final_url.clone(), path.clone(), 0u64, if p_total > 0 { p_total - 1u64 } else { 0u64 }, 0u64, false, headers.clone())),
         }
-        tasks.drain_with { move t => std.tasks.Task.cancel(move t) }
         out
     }
     if !job_alive(core, job_id, gen) { return }
