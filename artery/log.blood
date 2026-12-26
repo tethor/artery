@@ -1,0 +1,100 @@
+/// Append-only JSONL diagnostics log (`artery.log` next to `state.json`), rotated to
+/// `artery.log.1` once it grows past 512 KiB. Lines never contain tokens, cookies or
+/// Authorization values.
+namespace artery.log
+
+pub const MAX_LOG_BYTES: u64 = 524_288
+
+fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Escapes `"`, `\` and control characters for a JSON string. UTF-8 runs are copied verbatim
+/// (never pushed through the ASCII-only `std.text.push_byte`).
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = bytes[i]
+        if b == 34u8 || b == 92u8 || b < 32u8 {
+            if i > run_start { std.text.push(mut out, s[run_start..i]) }
+            if b == 34u8 {
+                std.text.push(mut out, "\\\"")
+            } else if b == 92u8 {
+                std.text.push(mut out, "\\\\")
+            } else {
+                std.text.push(mut out, "\\u00")
+                std.text.push_byte(mut out, hex_nibble(b >> 4u8))
+                std.text.push_byte(mut out, hex_nibble(b & 15u8))
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < s.len() { std.text.push(mut out, s[run_start..s.len()]) }
+    out
+}
+
+/// One JSONL record: `{"ts":<ms>,"level":"info","src":"api","msg":"...","detail":{...}}`.
+/// `detail_json` must be a JSON object text (`"{}"` when there is nothing to add).
+pub fn log_line(ts_ms: u64, level: str, src: str, msg: str, detail_json: str) -> str {
+    let d = if detail_json.len() > 0 { detail_json.clone() } else { "{}" }
+    "{\"ts\":${ts_ms},\"level\":\"${json_escape(level)}\",\"src\":\"${json_escape(src)}\",\"msg\":\"${json_escape(msg)}\",\"detail\":${d}}\n"
+}
+
+/// Appends one pre-formatted line, rotating to `<log_path>.1` when the file exceeds
+/// `MAX_LOG_BYTES`. Best-effort: I/O errors are ignored. `log_path == ""` disables logging.
+pub fn append(log_path: str, line: str) needs { std.sys.Fs } {
+    if log_path.len() == 0 { return }
+    let rotate = false
+    match try std.sys.Fs.stat(log_path) {
+        .Ok(st) => { if st.len > MAX_LOG_BYTES { rotate = true } },
+        .Err(_) => (),
+    }
+    if rotate {
+        let old = "${log_path}.1"
+        let _ = std.sys.Fs.remove(old) catch { _ => () }
+        let _ = std.sys.Fs.rename(log_path, old) catch { _ => () }
+    }
+    match try std.sys.Fs.open(log_path, std.sys.OpenHow.Append) {
+        .Ok(fd) => {
+            let bytes: [u8] = line
+            let _ = std.sys.Fs.write_all(fd, bytes) catch { _ => () }
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Formats a line with the current wall clock and appends it.
+pub fn write_event(log_path: str, level: str, src: str, msg: str, detail_json: str) needs { std.sys.Fs, std.sys.Clock } {
+    if log_path.len() == 0 { return }
+    let ms = std.time.wall_ns().to_u64() / 1_000_000u64
+    append(log_path, log_line(ms, level, src, msg, detail_json))
+}
+
+/// Last `n` non-empty lines of the log file, oldest first. Missing file → empty.
+pub fn tail(log_path: str, n: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if log_path.len() == 0 || n == 0u64 { return out }
+    let text = std.sys.Fs.read_text(log_path) catch { _ => return out }
+    let pos: u64 = 0
+    let len = text.len()
+    while pos < len {
+        let nl = std.text.find_from(text, "\n", pos) catch { _ => len }
+        let line = text[pos..nl]
+        if line.len() > 0 { out.push(line.clone()) }
+        pos = if nl < len { nl + 1u64 } else { len }
+    }
+    if out.len() <= n { return out }
+    let start = out.len() - n
+    let res: Vec<str> = []
+    let i = start
+    while i < out.len() {
+        res.push(out[i].clone())
+        i += 1u64
+    }
+    res
+}

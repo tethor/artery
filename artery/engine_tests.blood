@@ -205,7 +205,7 @@ test "api request head parsing splits request line and headers" {
 
 test "api health route and method checks" {
     let empty: Vec<artery.api.AddHeader> = []
-    match artery.api.route("GET", "/v1/health", empty, "", "tok", 2u64, 5u64) {
+    match artery.api.route("GET", "/v1/health", "", empty, "", "tok", 17890u64, true, 2u64, 5u64) {
         .Respond(r) => {
             assert r.status == 200u16
             assert std.text.contains(r.body, "\"ok\":true")
@@ -215,15 +215,15 @@ test "api health route and method checks" {
         },
         _ => assert false,
     }
-    match artery.api.route("POST", "/v1/health", empty, "", "tok", 0u64, 0u64) {
+    match artery.api.route("POST", "/v1/health", "", empty, "", "tok", 17890u64, false, 0u64, 0u64) {
         .Respond(r) => assert r.status == 405u16,
         _ => assert false,
     }
-    match artery.api.route("GET", "/nope", empty, "", "tok", 0u64, 0u64) {
+    match artery.api.route("GET", "/nope", "", empty, "", "tok", 17890u64, false, 0u64, 0u64) {
         .Respond(r) => assert r.status == 404u16,
         _ => assert false,
     }
-    match artery.api.route("GET", "/v1/add", empty, "", "tok", 0u64, 0u64) {
+    match artery.api.route("GET", "/v1/add", "", empty, "", "tok", 17890u64, false, 0u64, 0u64) {
         .Respond(r) => assert r.status == 405u16,
         _ => assert false,
     }
@@ -624,29 +624,29 @@ test "api routes Rakuten transfer URLs to AddResolved and /v1/resolve" {
 
     // /v1/resolve: method + URL validation are pure.
     let empty: Vec<artery.api.AddHeader> = []
-    match artery.api.route("GET", "/v1/resolve", empty, "", "tok", 0u64, 0u64) {
+    match artery.api.route("GET", "/v1/resolve", "", empty, "", "tok", 17890u64, false, 0u64, 0u64) {
         .Respond(r) => assert r.status == 405u16,
         _ => assert false,
     }
     let bad = "{\"url\":\"https://example.com/file.zip\"}"
-    match artery.api.route("POST", "/v1/resolve", headers, bad, "tok", 0u64, 0u64) {
+    match artery.api.route("POST", "/v1/resolve", "", headers, bad, "tok", 17890u64, false, 0u64, 0u64) {
         .Respond(r) => assert r.status == 400u16,
         _ => assert false,
     }
     let good = "{\"url\":\"https://www.rakuten-drive.com/transfer/download/KEY1\"}"
-    match artery.api.route("POST", "/v1/resolve", headers, good, "tok", 0u64, 0u64) {
+    match artery.api.route("POST", "/v1/resolve", "", headers, good, "tok", 17890u64, false, 0u64, 0u64) {
         .Resolve { url } => assert url == "https://www.rakuten-drive.com/transfer/download/KEY1",
         _ => assert false,
     }
     // Wrong token still wins over URL validation.
-    match artery.api.route("POST", "/v1/resolve", headers, good, "nope", 0u64, 0u64) {
+    match artery.api.route("POST", "/v1/resolve", "", headers, good, "nope", 17890u64, false, 0u64, 0u64) {
         .Respond(r) => assert r.status == 401u16,
         _ => assert false,
     }
 
     // /v1/add with a Rakuten URL becomes AddResolved carrying indices/path/dir/connections.
     let add = "{\"url\":\"https://www.rakuten-drive.com/transfer/download/KEY1\",\"indices\":[0,2],\"path\":\"\",\"dir\":\"/tmp/x\",\"connections\":4}"
-    match artery.api.route("POST", "/v1/add", headers, add, "tok", 0u64, 0u64) {
+    match artery.api.route("POST", "/v1/add", "", headers, add, "tok", 17890u64, false, 0u64, 0u64) {
         .AddResolved { url, indices, path, dir, connections } => {
             assert url == "https://www.rakuten-drive.com/transfer/download/KEY1"
             assert indices.len() == 2u64
@@ -660,7 +660,7 @@ test "api routes Rakuten transfer URLs to AddResolved and /v1/resolve" {
     }
     // A plain URL still becomes Add.
     let plain = "{\"url\":\"https://example.com/file.zip\"}"
-    match artery.api.route("POST", "/v1/add", headers, plain, "tok", 0u64, 0u64) {
+    match artery.api.route("POST", "/v1/add", "", headers, plain, "tok", 17890u64, false, 0u64, 0u64) {
         .Add(p) => assert p.url == "https://example.com/file.zip",
         _ => assert false,
     }
@@ -690,4 +690,191 @@ test "UTF-8 file names and JSON escaping survive non-ASCII bytes" {
     let body = artery.api.resolve_json(cat)
     assert std.text.contains(body, "사진")
     assert std.text.contains(body, "\\\"1\\\"")
+}
+
+test "pairing extension id validation accepts extension origins and chrome ids only" {
+    assert artery.pairing.extension_id_from("chrome-extension://abcdefghijklmnopabcdefghijklmnop", "") == Option.Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop")
+    assert artery.pairing.extension_id_from("moz-extension://12345678-1234-1234-1234-123456789abc", "") == Option.Some("moz-extension://12345678-1234-1234-1234-123456789abc")
+    assert artery.pairing.extension_id_from("", "abcdefghijklmnopabcdefghijklmnop") == Option.Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop")
+    assert artery.pairing.extension_id_from("https://evil.example", "") == Option.None
+    assert artery.pairing.extension_id_from("null", "") == Option.None
+    assert artery.pairing.extension_id_from("", "") == Option.None
+    assert artery.pairing.extension_id_from("chrome-extension://short", "") == Option.None
+    assert artery.pairing.extension_id_from("", "short") == Option.None
+    assert artery.pairing.extension_id_from("", "abcdefghijklmnopabcdefghijklmnq") == Option.None
+    assert artery.pairing.extension_id_from("chrome-extension://abcdefghijklmnopabcdefghijklmnop/extra", "") == Option.None
+}
+
+test "pairing decision approves first, re-approves same id, rejects another id" {
+    let ext = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+    match artery.pairing.pair_decision(Option.None, ext.clone(), "Artery Download Helper", "0.3.0", 1000u64, "s1") {
+        .Approved { pairing, kind } => {
+            assert kind == "new"
+            assert pairing.secret == "s1"
+            assert pairing.paired_at_ms == 1000u64
+            assert pairing.extension_id == ext
+        },
+        .AlreadyPaired => assert false,
+    }
+    let existing = artery.pairing.Pairing { extension_id: ext.clone(), name: "Old", version: "0.1.0", secret: "keepme", paired_at_ms: 500u64 }
+    match artery.pairing.pair_decision(Option.Some(existing.clone()), ext.clone(), "Artery Download Helper", "0.3.0", 2000u64, "s2") {
+        .Approved { pairing, kind } => {
+            assert kind == "known"
+            assert pairing.secret == "keepme"
+            assert pairing.paired_at_ms == 500u64
+            assert pairing.version == "0.3.0"
+        },
+        .AlreadyPaired => assert false,
+    }
+    match artery.pairing.pair_decision(Option.Some(existing), "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Other", "1.0", 2000u64, "s2") {
+        .AlreadyPaired => (),
+        _ => assert false,
+    }
+}
+
+test "api error envelope has code, message and hint" {
+    let r = artery.api.error_response(.Unauthorized)
+    assert r.status == 401u16
+    assert std.text.contains(r.body, "\"ok\":false")
+    assert std.text.contains(r.body, "\"code\":\"UNAUTHORIZED\"")
+    assert std.text.contains(r.body, "\"message\":\"Not paired")
+    assert std.text.contains(r.body, "\"hint\":\"")
+    let ap = artery.api.error_response(.AlreadyPaired)
+    assert ap.status == 403u16
+    assert std.text.contains(ap.body, "\"code\":\"ALREADY_PAIRED\"")
+    assert std.text.contains(ap.body, "artery.exe --unpair")
+    let bad = artery.api.error_response(.BadRequest("invalid json"))
+    assert bad.status == 400u16
+    assert std.text.contains(bad.body, "\"code\":\"BAD_REQUEST\"")
+    assert std.text.contains(bad.body, "\"message\":\"invalid json\"")
+    let nf = artery.api.error_response(.NotFound)
+    assert nf.status == 404u16
+    assert std.text.contains(nf.body, "\"code\":\"NOT_FOUND\"")
+    let ma = artery.api.error_response(.MethodNotAllowed)
+    assert ma.status == 405u16
+    assert artery.api.extract_code(ma.body) == "METHOD_NOT_ALLOWED"
+    assert artery.api.extract_message(ma.body) == "Method not allowed for this endpoint."
+}
+
+test "api health reports port and paired flag; pair validates origin; token routes validate token" {
+    let empty: Vec<artery.api.AddHeader> = []
+    match artery.api.route("GET", "/v1/health", "", empty, "", "tok", 17891u64, true, 1u64, 2u64) {
+        .Respond(r) => {
+            assert r.status == 200u16
+            assert std.text.contains(r.body, "\"port\":17891")
+            assert std.text.contains(r.body, "\"paired\":true")
+            assert std.text.contains(r.body, "\"active\":1")
+            assert std.text.contains(r.body, "\"queued\":2")
+        },
+        _ => assert false,
+    }
+    let web: Vec<artery.api.AddHeader> = []
+    web.push(artery.api.AddHeader { name: "Origin", value: "https://evil.example" })
+    let body = "{\"name\":\"Artery Download Helper\",\"version\":\"0.3.0\",\"extension_id\":\"abcdefghijklmnopabcdefghijklmnop\"}"
+    match artery.api.route("POST", "/v1/pair", "", web, body, "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => {
+            assert r.status == 403u16
+            assert artery.api.extract_code(r.body) == "FORBIDDEN_ORIGIN"
+        },
+        _ => assert false,
+    }
+    let ext: Vec<artery.api.AddHeader> = []
+    ext.push(artery.api.AddHeader { name: "Origin", value: "chrome-extension://abcdefghijklmnopabcdefghijklmnop" })
+    match artery.api.route("POST", "/v1/pair", "", ext, body, "tok", 17890u64, false, 0u64, 0u64) {
+        .Pair { payload, ext_id } => {
+            assert ext_id == "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+            assert payload.version == "0.3.0"
+        },
+        _ => assert false,
+    }
+    let hdr: Vec<artery.api.AddHeader> = []
+    hdr.push(artery.api.AddHeader { name: "X-Artery-Extension-Id", value: "abcdefghijklmnopabcdefghijklmnop" })
+    match artery.api.route("POST", "/v1/pair", "", hdr, body, "tok", 17890u64, false, 0u64, 0u64) {
+        .Pair { ext_id, .. } => assert ext_id == "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/status", "", empty, "", "wrong", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 401u16,
+        _ => assert false,
+    }
+    let auth: Vec<artery.api.AddHeader> = []
+    auth.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    match artery.api.route("GET", "/v1/status", "", auth, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Status => (),
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/jobs", "", auth, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Jobs => (),
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/logs", "tail=25", auth, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Logs { tail } => assert tail == 25u64,
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/logs", "", auth, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Logs { tail } => assert tail == 100u64,
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/logs", "tail=9999", auth, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Logs { tail } => assert tail == 500u64,
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/unpair", "", auth, "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Unpair => (),
+        _ => assert false,
+    }
+}
+
+test "log_line formats JSONL and escapes messages" {
+    let line = artery.log.log_line(1234u64, "info", "api", "request \"x\"", "{\"status\":200}")
+    assert std.text.contains(line, "\"ts\":1234")
+    assert std.text.contains(line, "\"level\":\"info\"")
+    assert std.text.contains(line, "\"src\":\"api\"")
+    assert std.text.contains(line, "\"msg\":\"request \\\"x\\\"\"")
+    assert std.text.contains(line, "\"detail\":{\"status\":200}")
+    assert std.text.ends_with(line, "\n")
+    assert artery.log.json_escape("사진 \"1\"\n") == "사진 \\\"1\\\"\\u000a"
+    let empty = artery.log.log_line(1u64, "warn", "pair", "rejected", "")
+    assert std.text.contains(empty, "\"detail\":{}")
+}
+
+test "api status_json includes paths, paired, counts, jobs and log tail" {
+    let paths = artery.api.ApiPaths { api_path: "/s/api.json", paired_path: "/s/paired.json", log_path: "/s/artery.log", state_path: "/s/state.json" }
+    let dls: Vec<artery.model.DownloadView> = []
+    dls.push(artery.model.DownloadView { id: 7u64, url: "https://example.com/a.bin?token=secret", file_name: "a.bin", host: "example.com", path: "/dl/a.bin", total: 100u64, downloaded: 50u64, speed_bps: 10u64, eta_s: 5u64, status: .Downloading, error: "", connections: 4u64, segments: [], added_ms: 1u64, completed_ms: 0u64, resumable: true, source_kind: "Rakuten", header_names: ["Cookie", "Referer"] })
+    let data = artery.api.StatusData { active: 1u64, queued: 2u64, completed: 3u64, failed: 4u64, downloads: dls, last_error: "HTTP 401 UNAUTHORIZED" }
+    let paired = artery.pairing.Pairing { extension_id: "chrome-extension://abc", name: "Artery Download Helper", version: "0.3.0", secret: "do-not-leak", paired_at_ms: 99u64 }
+    let lines: Vec<str> = ["{\"ts\":1}", "{\"ts\":2}"]
+    let body = artery.api.status_json(17890u64, paths, data, Option.Some(paired), lines)
+    assert std.text.contains(body, "\"api_json\":\"/s/api.json\"")
+    assert std.text.contains(body, "\"state_path\":\"/s/state.json\"")
+    assert std.text.contains(body, "\"log_path\":\"/s/artery.log\"")
+    assert std.text.contains(body, "\"extension_id\":\"chrome-extension://abc\"")
+    assert std.text.contains(body, "\"counts\":{\"active\":1,\"queued\":2,\"completed\":3,\"failed\":4}")
+    assert std.text.contains(body, "\"name\":\"a.bin\"")
+    assert std.text.contains(body, "\"status\":\"Downloading\"")
+    assert std.text.contains(body, "\"source\":\"Rakuten\"")
+    assert std.text.contains(body, "\"headers\":[\"Cookie\",\"Referer\"]")
+    assert std.text.contains(body, "\"url\":\"https://example.com/a.bin\"")
+    assert !std.text.contains(body, "token=secret")
+    assert !std.text.contains(body, "do-not-leak")
+    assert std.text.contains(body, "\"log_tail\":[\"{\\\"ts\\\":1}\",\"{\\\"ts\\\":2}\"]")
+    let body2 = artery.api.status_json(17890u64, paths, data, Option.None, [])
+    assert std.text.contains(body2, "\"paired\":null")
+}
+
+test "parse_cli_args supports --logs/--tail/--doctor/--unpair" {
+    let logs: Vec<str> = ["--logs", "--tail", "20"]
+    let l = artery.cli.parse_cli_args(logs)
+    assert l.action == artery.cli.CliAction.Logs
+    assert l.tail == 20u64
+    let logs_def: Vec<str> = ["--logs"]
+    assert artery.cli.parse_cli_args(logs_def).tail == 0u64
+    let doc: Vec<str> = ["--doctor"]
+    assert artery.cli.parse_cli_args(doc).action == artery.cli.CliAction.Doctor
+    let unp: Vec<str> = ["--unpair"]
+    assert artery.cli.parse_cli_args(unp).action == artery.cli.CliAction.Unpair
+    assert std.text.contains(artery.cli.usage_text(), "--doctor")
+    assert std.text.contains(artery.cli.usage_text(), "--logs")
+    assert std.text.contains(artery.cli.usage_text(), "--unpair")
 }

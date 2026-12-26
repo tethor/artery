@@ -57,6 +57,10 @@ pub struct DownloadView {
     pub added_ms: u64
     pub completed_ms: u64
     pub resumable: bool
+    /// `"Direct"` or `"Rakuten"` (read by `/v1/status` and `/v1/jobs`; UI may show it later).
+    pub source_kind: str = "Direct"
+    /// Names of the custom request headers attached to the job (never the values).
+    pub header_names: Vec<str> = []
 }
 
 pub struct Snapshot {
@@ -76,6 +80,12 @@ pub struct Snapshot {
     pub link_catalog: Option<artery.rakuten.Catalog> = Option<artery.rakuten.Catalog>.None
     pub link_catalog_error: str = ""
     pub link_catalog_url: str = ""
+    /// Loopback API state for the UI/diagnostics: bound port, whether the API task is up,
+    /// the paired extension label and the last API error (short, never a secret).
+    pub api_port: u64 = 0
+    pub api_online: bool = true
+    pub paired_extension: str = ""
+    pub last_api_error: str = ""
 }
 
 pub enum Command {

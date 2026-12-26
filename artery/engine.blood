@@ -643,6 +643,7 @@ pub struct Core {
     pub catalog: Option<artery.rakuten.Catalog>,
     pub catalog_error: str,
     pub catalog_url: str,
+    pub log_path: str,
 }
 
 pub struct Running {
@@ -656,7 +657,7 @@ pub struct SegResult {
     pub message: str,
 }
 
-pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64) -> Core {
+pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64, log_path: str) -> Core {
     Core {
         jobs: jobs.clone(),
         settings: settings.clone(),
@@ -674,7 +675,23 @@ pub fn core_new(settings: artery.model.Settings, jobs: Vec<Job>, next_id: u64) -
         catalog: Option<artery.rakuten.Catalog>.None,
         catalog_error: "",
         catalog_url: "",
+        log_path: log_path.clone(),
     }
+}
+
+fn core_log_path(core: std.sync.Shared<std.sync.Mutex<Core>>) -> str {
+    std.sync.Shared.with_mutex(core, |mut c: Core| -> str { c.log_path.clone() })
+}
+
+/// URL without query/fragment, truncated for log lines and `/v1/status`.
+fn log_short_url(url: str, max: u64) -> str {
+    let u = std.text.trim(url)
+    let q = std.text.find(u, "?") catch { _ => u.len() }
+    let h = std.text.find(u, "#") catch { _ => u.len() }
+    let end = if q < h { q } else { h }
+    let clean = u[0..end]
+    if clean.len() <= max { return clean.clone() }
+    "${clean[0..max]}..."
 }
 
 fn find_job_idx(c: Core, id: u64) -> Option<u64> {
@@ -868,8 +885,9 @@ fn seg_worker(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, seg_idx:
 /// Marks a job Failed, or (for Rakuten jobs whose signed URL expired with HTTP 403/410) bumps
 /// `re_resolves` and puts it back in `Queued` so the next supervisor run re-resolves `/view` and
 /// resumes from the preserved segment progress. At most 2 re-resolves per job.
-fn fail_or_requeue(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64, msg: str, allow_requeue: bool) {
+fn fail_or_requeue(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64, msg: str, allow_requeue: bool) needs { std.sys.Fs, std.sys.Clock } {
     let requeued = false
+    let logp = core_log_path(core)
     std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
         match find_job_idx(c, job_id) {
             .Some(ji) => {
@@ -896,6 +914,11 @@ fn fail_or_requeue(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen
             .None => (),
         }
     })
+    if requeued {
+        artery.log.write_event(logp, "warn", "engine", "job requeued", "{\"id\":${job_id},\"reason\":\"${artery.log.json_escape(msg)}\"}")
+    } else if logp.len() > 0 {
+        artery.log.write_event(logp, "error", "engine", "job failed", "{\"id\":${job_id},\"error\":\"${artery.log.json_escape(msg)}\"}")
+    }
 }
 
 fn set_status(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, status: artery.model.Status, error: str) {
@@ -941,6 +964,9 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].url.clone(), .None => "" }
     })
     if url.len() == 0 { return }
+    let added_ms = std.sync.Shared.with_mutex(core, |mut c: Core| -> u64 {
+        match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].added_ms, .None => 0 }
+    })
     let headers = std.sync.Shared.with_mutex(core, |mut c: Core| -> Vec<artery.model.Header> {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].headers.clone(), .None => [] }
     })
@@ -972,6 +998,8 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
         },
     }
     if !job_alive(core, job_id, gen) { return }
+    let src_kind = if source is .Rakuten { .. } { "Rakuten".clone() } else { "Direct".clone() }
+    artery.log.write_event(core_log_path(core), "info", "engine", "job started", "{\"id\":${job_id},\"name\":\"${artery.log.json_escape(p.filename)}\",\"source\":\"${src_kind}\",\"total\":${p.total}}")
     // Decide destination path, file size and segment plan.
     let old_path = std.sync.Shared.with_mutex(core, |mut c: Core| -> str {
         match find_job_idx(c, job_id) { .Some(ji) => c.jobs[ji].path.clone(), .None => "" }
@@ -1110,6 +1138,9 @@ fn run_job(core: std.sync.Shared<std.sync.Mutex<Core>>, job_id: u64, gen: u64)
                 .None => (),
             }
         })
+        let elapsed = if ms >= added_ms { ms - added_ms } else { 0u64 }
+        let done_bytes = if final_done > 0 { final_done } else { 0u64 }
+        artery.log.write_event(core_log_path(core), "info", "engine", "job completed", "{\"id\":${job_id},\"bytes\":${done_bytes},\"elapsed_ms\":${elapsed}}")
     } else {
         let msg = if err_msg.len() > 0 { err_msg } else { "download failed" }
         fail_or_requeue(core, job_id, gen, msg, source is .Rakuten { .. })
@@ -1178,6 +1209,9 @@ fn build_snapshot(c: Core) -> artery.model.Snapshot {
                 active: j.status == .Downloading && s.done < seg_len(s),
             })
         }
+        let hnames: Vec<str> = []
+        for h in j.headers { hnames.push(h.name.clone()) }
+        let sk = if j.source is .Rakuten { .. } { "Rakuten".clone() } else { "Direct".clone() }
         dls.push(artery.model.DownloadView {
             id: j.id,
             url: j.url.clone(),
@@ -1195,6 +1229,8 @@ fn build_snapshot(c: Core) -> artery.model.Snapshot {
             added_ms: j.added_ms,
             completed_ms: j.completed_ms,
             resumable: j.resumable,
+            source_kind: sk,
+            header_names: hnames,
         })
         match j.status {
             .Downloading | .Connecting => active += 1,
@@ -1285,6 +1321,7 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
             let u = std.text.trim(url)
             if !(u.starts_with("http://") || u.starts_with("https://")) { return }
             let now = now_ms()
+            let new_id: u64 = 0
             std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
                 let id = c.next_id
                 c.next_id += 1
@@ -1318,15 +1355,25 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                     cancel_gen: 0,
                     headers: [],
                 })
+                new_id = id
                 c.dirty = true
                 c.version += 1
             })
+            if new_id > 0u64 {
+                artery.log.write_event(core_log_path(core), "info", "engine", "job queued", "{\"id\":${new_id},\"url\":\"${artery.log.json_escape(log_short_url(u, 120u64))}\",\"source\":\"Direct\"}")
+            }
         },
         .AddRequest { url, dir, connections, file_name, headers } => {
             let u = std.text.trim(url)
             if !(u.starts_with("http://") || u.starts_with("https://")) { return }
             let now = now_ms()
             let clean = sanitize_headers(headers)
+            let hjson = ""
+            for h in clean {
+                if hjson.len() > 0 { std.text.push(mut hjson, ",") }
+                std.text.push(mut hjson, "\"${artery.log.json_escape(h.name)}\"")
+            }
+            let new_id: u64 = 0
             std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
                 let id = c.next_id
                 c.next_id += 1
@@ -1361,22 +1408,32 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                     cancel_gen: 0,
                     headers: clean.clone(),
                 })
+                new_id = id
                 c.dirty = true
                 c.version += 1
             })
+            if new_id > 0u64 {
+                artery.log.write_event(core_log_path(core), "info", "engine", "job queued", "{\"id\":${new_id},\"url\":\"${artery.log.json_escape(log_short_url(u, 120u64))}\",\"source\":\"Direct\",\"headers\":[${hjson}]}")
+            }
         },
         .ResolveLink { url } => {
             let u = std.text.trim(url)
             let res = artery.rakuten.fetch_catalog(u)
+            let err_msg = ""
             std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
                 c.catalog_url = u.clone()
                 match res {
                     .Ok(cat) => { c.catalog = Option.Some(cat.clone()); c.catalog_error = "" },
-                    .Err(e) => { c.catalog = Option<artery.rakuten.Catalog>.None; c.catalog_error = e.message.clone() },
+                    .Err(e) => { c.catalog = Option<artery.rakuten.Catalog>.None; c.catalog_error = e.message.clone(); err_msg = e.message.clone() },
                 }
                 c.dirty = true
                 c.version += 1
             })
+            if err_msg.len() > 0 {
+                artery.log.write_event(core_log_path(core), "warn", "engine", "catalog error", "{\"error\":\"${artery.log.json_escape(err_msg)}\"}")
+            } else {
+                artery.log.write_event(core_log_path(core), "info", "engine", "catalog resolved", "{\"url\":\"${artery.log.json_escape(log_short_url(u, 120u64))}\"}")
+            }
         },
         .AddResolved { url, indices, dir, connections } => {
             let u = std.text.trim(url)
@@ -1406,6 +1463,7 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                 },
             }
             let now = now_ms()
+            let added: u64 = 0
             std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
                 let out = add_resolved_jobs(c.jobs.clone(), c.next_id, cat.clone(), indices.clone(), u.clone(), dir.clone(), connections, c.settings.dir.clone(), c.settings.connections, now)
                 c.jobs = out.jobs
@@ -1415,7 +1473,9 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
                 c.catalog_error = ""
                 c.dirty = true
                 c.version += 1
+                added = out.added
             })
+            artery.log.write_event(core_log_path(core), "info", "engine", "jobs queued", "{\"url\":\"${artery.log.json_escape(log_short_url(u, 120u64))}\",\"source\":\"Rakuten\",\"added\":${added}}")
         },
         .ClearCatalog => {
             std.sync.Shared.with_mutex(core, |mut c: Core| -> () {
@@ -1552,10 +1612,11 @@ fn handle_cmd(cmd: artery.model.Command, core: std.sync.Shared<std.sync.Mutex<Co
 
 // ───────────────────────────── engine loop ─────────────────────────────
 
-pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, defaults: artery.model.Settings, state_path: str)
+pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, snap: std.sync.Shared<std.sync.Mutex<artery.model.Snapshot>>, defaults: artery.model.Settings, state_path: str, log_path: str)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup } {
     let ps = load_state(state_path, defaults)
-    let core = std.sync.Shared.new_mutex<Core>(core_new(ps.settings, ps.jobs, ps.next_id))
+    let core = std.sync.Shared.new_mutex<Core>(core_new(ps.settings, ps.jobs, ps.next_id, log_path.clone()))
+    artery.log.write_event(log_path, "info", "engine", "engine started", "{\"jobs\":${ps.jobs.len()}}")
     publish(core, snap)
     scope {
         let done_ch = std.sync.Channel.new<u64>(0u64)
@@ -1651,5 +1712,6 @@ pub fn engine_main(cmds: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command
         save_state(core, state_path)
         publish(core, snap)
     }
+    artery.log.write_event(log_path, "info", "engine", "engine stopped", "{}")
     std.sync.Shared.release_mutex(move core)
 }

@@ -32,7 +32,7 @@ pub fn main() -> u8 {
         let code = 1u8
         scope {
             let eng = fork {
-                artery.engine.engine_main(cmds_q, snap, settings.clone(), state_path.clone())
+                artery.engine.engine_main(cmds_q, snap, settings.clone(), state_path.clone(), "".clone())
             }
             let _ = std.tasks.sleep(std.time.millis(150)) catch { _ => () }
             let initial = std.sync.Shared.with_mutex(snap, |mut s: artery.model.Snapshot| -> artery.model.Snapshot { s.clone() })

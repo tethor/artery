@@ -115,7 +115,8 @@ function return `0`/`-1` (failure) safely. Verify with `blood test artery/sys_te
 | Engine | `artery/engine.blood` | `If-Range` / ETag validation on resume, per-job speed history, configurable retry policy, HTTP/1.1 keep-alive reuse across segments, proxy support, checksum verification (BLAKE3) after completion |
 | Queue & throughput | `artery/engine.blood`, `artery/cli.blood`, `artery/model.blood` | queue priorities and reordering, per-job speed limits, CLI pause/resume/status commands, wiring `clipboard_watch` and `shutdown_when_done` into the UI |
 | Engine tests | `artery/engine_tests.blood` | pure tests for retry classification, range parsing edge cases (`Content-Range: bytes */N`, `416`), state migration |
-| Browser integration | `artery/api.blood`, `browser-extension/`, `tools/` | site-specific helpers on the loopback API, clipboard URL watching, native-messaging fallback, more transfer-site helpers like `tools/rakuten-drive.mjs` |
+| Browser integration | `artery/api.blood`, `artery/pairing.blood`, `browser-extension/`, `tools/` | site-specific helpers on the loopback API, clipboard URL watching, native-messaging fallback, more transfer-site helpers like `tools/rakuten-drive.mjs` |
+| Diagnostics | `artery/log.blood`, `artery/main.blood` (`--doctor`, `--logs`) | log export, per-job log filtering, more `--doctor` checks (disk space, permissions, port conflicts) |
 | Transfer adapters | `artery/rakuten.blood`, `artery/engine.blood` | more host adapters (Mega/Google Drive/OneDrive style links), catalog picker UI on top of `Snapshot.link_catalog`, parallel `/view` prefetch |
 | UI | `artery/ui_screen.blood`, `artery/ui_theme.blood` | column sorting, multi-select, per-row hover tooltips, keyboard navigation in the list, bulk pause/resume |
 | Persistence | `artery/engine.blood` (`PersistState`) | schema version field + migrations, crash-safe journaling, export/import of the queue |
