@@ -67,6 +67,18 @@ pub const VERSION: str = "0.4.0"
     pub kbps: u64 = 0,
 }
 
+/// JSON body of `POST /v1/priority` (`priority > 0` = high: front of the queue, `0` = back).
+@derive(std.Json, Eq, Show) pub struct PriorityPayload {
+    pub id: u64 = 0,
+    pub priority: u64 = 0,
+}
+
+/// JSON body of `POST /v1/move` (`up: true` = one position earlier in the queue).
+@derive(std.Json, Eq, Show) pub struct MovePayload {
+    pub id: u64 = 0,
+    pub up: bool = false,
+}
+
 /// JSON body of `POST /v1/resolve`.
 @derive(std.Json, Eq, Show) pub struct ResolvePayload {
     pub url: str = ""
@@ -144,6 +156,8 @@ pub const VERSION: str = "0.4.0"
     Pause { id: u64 },
     Resume { id: u64 },
     SetSpeed { id: u64, kbps: u64 },
+    SetPriority { id: u64, priority: u64 },
+    MoveJob { id: u64, up: bool },
     AddBatch(AddPayload),
     History { limit: u64 },
     ClearHistory,
@@ -542,6 +556,42 @@ pub fn route(method: str, path: str, query: str, headers: Vec<AddHeader>, body: 
             return Action.Respond(error_response(.BadRequest("kbps is too large")))
         }
         return Action.SetSpeed { id: p.id, kbps: p.kbps }
+    }
+    if path == "/v1/priority" {
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        let ct = header_get(headers, "Content-Type")
+        match validate_envelope(token, htoken, origin, ct, body.len()) {
+            .Ok(_) => (),
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+        let p = match try std.json.decode<PriorityPayload>(body) {
+            .Ok(v) => v,
+            .Err(_) => return Action.Respond(error_response(.BadRequest("invalid json"))),
+        }
+        if p.id == 0u64 {
+            return Action.Respond(error_response(.BadRequest("id must be a job id")))
+        }
+        return Action.SetPriority { id: p.id, priority: p.priority }
+    }
+    if path == "/v1/move" {
+        if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
+        let htoken = header_get(headers, "X-Artery-Token")
+        let origin = header_get(headers, "Origin")
+        let ct = header_get(headers, "Content-Type")
+        match validate_envelope(token, htoken, origin, ct, body.len()) {
+            .Ok(_) => (),
+            .Err(e) => return Action.Respond(error_response(e)),
+        }
+        let p = match try std.json.decode<MovePayload>(body) {
+            .Ok(v) => v,
+            .Err(_) => return Action.Respond(error_response(.BadRequest("invalid json"))),
+        }
+        if p.id == 0u64 {
+            return Action.Respond(error_response(.BadRequest("id must be a job id")))
+        }
+        return Action.MoveJob { id: p.id, up: p.up }
     }
     if path == "/v1/schedule" {
         if method != "POST" { return Action.Respond(error_response(.MethodNotAllowed)) }
@@ -1138,6 +1188,18 @@ fn conn_handle(conn: std.os.Fd, token: str, port: u64, paths: ApiPaths, cmds: st
             std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
             artery.log.write_event(paths.log_path, "info", "api", "speed limit requested", "{\"id\":${id},\"kbps\":${kbps}}")
             Response { status: 200, body: "{\"ok\":true,\"id\":${id},\"speed_limit_kbps\":${kbps}}" }
+        },
+        .SetPriority { id, priority } => {
+            let cmd = artery.model.Command.SetPriority { id, priority }
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+            artery.log.write_event(paths.log_path, "info", "api", "priority requested", "{\"id\":${id},\"priority\":${priority}}")
+            Response { status: 200, body: "{\"ok\":true,\"id\":${id},\"priority\":${priority}}" }
+        },
+        .MoveJob { id, up } => {
+            let cmd = artery.model.Command.MoveJob { id, up }
+            std.sync.Shared.with_mutex(cmds, |mut q: Vec<artery.model.Command>| -> () { q.push(move cmd) })
+            artery.log.write_event(paths.log_path, "info", "api", "move requested", "{\"id\":${id},\"up\":${up}}")
+            Response { status: 200, body: "{\"ok\":true,\"id\":${id},\"up\":${up}}" }
         },
         .AddBatch(p) => {
             let count = p.urls.len()

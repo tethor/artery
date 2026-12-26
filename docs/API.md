@@ -41,6 +41,8 @@ Codes: `UNAUTHORIZED` (401), `FORBIDDEN_ORIGIN` / `ALREADY_PAIRED` (403), `BAD_R
 | `POST` | `/v1/resume` | `X-Artery-Token` | Resume a paused/failed/cancelled job: `{"id":<n>}` |
 | `POST` | `/v1/speed` | `X-Artery-Token` | Per-task speed limit: `{"id":<n>,"kbps":<n>}` (0 clears it) |
 | `POST` | `/v1/schedule` | `X-Artery-Token` | Schedule a queued job: `{"id":<n>,"at_ms":<epoch_ms>}` (0 = now) |
+| `POST` | `/v1/priority` | `X-Artery-Token` | Move a queued job to the front (`priority > 0`) or back (`0`) of the queue: `{"id":<n>,"priority":<n>}` |
+| `POST` | `/v1/move` | `X-Artery-Token` | Move a queued job one position earlier/later: `{"id":<n>,"up":true}` |
 | `GET` | `/v1/history?limit=N` | `X-Artery-Token` | Finished jobs, newest first (default 100, cap 500) |
 | `POST` | `/v1/history/clear` | `X-Artery-Token` | Clear the history archive |
 | `POST` | `/v1/resolve` | `X-Artery-Token` | Resolve a supported multi-file transfer link into its catalog |

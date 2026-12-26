@@ -2031,3 +2031,85 @@ test "cli parses --zip for Rakuten bulk downloads" {
     let b = artery.cli.parse_cli_args(["--add", "https://example.com/file.zip"])
     assert !b.zip
 }
+
+test "queue order: FIFO by id, move_id swaps, order field sorts ready jobs" {
+    let jobs: Vec<artery.engine.Job> = []
+    jobs.push(mk_job(1u64, "https://example.com/a.bin", "/dl", .Queued))
+    jobs.push(mk_job(2u64, "https://example.com/b.bin", "/dl", .Queued))
+    jobs.push(mk_job(3u64, "https://example.com/c.bin", "/dl", .Queued))
+    jobs.push(mk_job(4u64, "https://example.com/d.bin", "/dl", .Completed))
+    assert artery.engine.next_order(jobs.clone()) == 1u64
+    let q = artery.engine.queued_order(jobs.clone())
+    assert q.len() == 3u64
+    assert q[0u64] == 1u64
+    assert q[1u64] == 2u64
+    assert q[2u64] == 3u64
+    let front = artery.engine.move_id(q.clone(), 3u64, 0u64)
+    assert front[0u64] == 3u64
+    assert front[1u64] == 1u64
+    assert front[2u64] == 2u64
+    let back = artery.engine.move_id(q.clone(), 1u64, 2u64)
+    assert back[0u64] == 2u64
+    assert back[1u64] == 3u64
+    assert back[2u64] == 1u64
+    let clamped = artery.engine.move_id(q.clone(), 2u64, 99u64)
+    assert clamped[2u64] == 2u64
+    let noop = artery.engine.move_id(q.clone(), 99u64, 0u64)
+    assert noop[0u64] == 1u64
+    assert noop[2u64] == 3u64
+
+    // Priority rewrite: job 3 gets order 1, job 1 order 2, job 2 order 3.
+    let reordered: Vec<artery.engine.Job> = []
+    let j1 = mk_job(1u64, "https://example.com/a.bin", "/dl", .Queued)
+    j1.order = 2u64
+    let j2 = mk_job(2u64, "https://example.com/b.bin", "/dl", .Queued)
+    j2.order = 3u64
+    let j3 = mk_job(3u64, "https://example.com/c.bin", "/dl", .Queued)
+    j3.order = 1u64
+    reordered.push(j1.clone())
+    reordered.push(j2.clone())
+    reordered.push(j3.clone())
+    let rq = artery.engine.queued_order(reordered.clone())
+    assert rq[0u64] == 3u64
+    assert rq[1u64] == 1u64
+    assert rq[2u64] == 2u64
+    assert artery.engine.next_order(reordered) == 4u64
+    // Ties keep FIFO by id even when the input vector is out of order.
+    let ties: Vec<artery.engine.Job> = []
+    ties.push(mk_job(5u64, "https://example.com/e.bin", "/dl", .Queued))
+    ties.push(mk_job(2u64, "https://example.com/b.bin", "/dl", .Queued))
+    ties.push(mk_job(9u64, "https://example.com/i.bin", "/dl", .Downloading))
+    let tq = artery.engine.queued_order(ties)
+    assert tq.len() == 2u64
+    assert tq[0u64] == 2u64
+    assert tq[1u64] == 5u64
+}
+
+test "api routes priority and move to SetPriority / MoveJob" {
+    let headers: Vec<artery.api.AddHeader> = []
+    headers.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    headers.push(artery.api.AddHeader { name: "Content-Type", value: "application/json" })
+    match artery.api.route("POST", "/v1/priority", "", headers, "{\"id\":7,\"priority\":1}", "tok", 17890u64, false, 0u64, 0u64) {
+        .SetPriority { id, priority } => {
+            assert id == 7u64
+            assert priority == 1u64
+        },
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/move", "", headers, "{\"id\":7,\"up\":true}", "tok", 17890u64, false, 0u64, 0u64) {
+        .MoveJob { id, up } => {
+            assert id == 7u64
+            assert up
+        },
+        _ => assert false,
+    }
+    // Missing token and invalid id are rejected.
+    match artery.api.route("POST", "/v1/priority", "", headers, "{\"id\":0,\"priority\":1}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 400u16,
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/move", "", headers, "{\"id\":7,\"up\":true}", "other", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 401u16,
+        _ => assert false,
+    }
+}
