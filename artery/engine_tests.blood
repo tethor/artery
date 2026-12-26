@@ -1154,7 +1154,7 @@ test "rpc getVersion and auth via token param or header" {
     assert r.http_status == 200u16
     assert r.authorized
     assert std.text.contains(r.body, "\"id\":\"1\"")
-    assert std.text.contains(r.body, "\"version\":\"0.2.0\"")
+    assert std.text.contains(r.body, "\"version\":\"0.3.0\"")
     assert std.text.contains(r.body, "\"result\":{")
     let hdr = artery.rpc.rpc_handle("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"aria2.getVersion\"}", "tok", "tok", st.clone())
     assert hdr.authorized

@@ -192,7 +192,7 @@ pub struct UiState {
     pub prev: Vec<PrevStatus>
 }
 
-pub const APP_VERSION: str = "0.2.0"
+pub const APP_VERSION: str = "0.3.0"
 pub const TOAST_TTL_MS: u64 = 6000u64
 pub const MAX_URL_LIST: u64 = 100u64
 pub const PICKER_MAX_ROWS: u64 = 200u64
