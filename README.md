@@ -21,10 +21,13 @@ retained UI toolkit (`pkg/ui`).
   regardless of connection count.
 - **Expert controls in the UI** — Settings exposes max concurrent downloads (1/2/3/4/6/8), the
   global speed limit (Unlimited / 1 / 5 / 10 MB/s), clipboard watch, shut down when done and
-  one-click `artery://` protocol registration. New download has a collapsible **Advanced** section
-  (Referer / User-Agent / Cookie headers, sent as `Command.AddRequest`) and a **Paste** button; the
-  list toolbar offers **Clear completed** and **Retry all failed**, and completed jobs can be opened
-  or shown in their folder.
+  one-click `artery://` protocol registration, plus a **Browser & diagnostics** card (paired
+  extension, local API port/state, last API error). New download has a collapsible **Advanced**
+  section (Referer / User-Agent / Cookie headers, sent as `Command.AddRequest`), a **Paste** button,
+  multi-URL paste (one command per link, deduplicated, up to 100) and an in-app **Rakuten Drive
+  LinkPicker**; the list toolbar offers **Pause all**, **Resume all**, **Retry all failed** and
+  **Clear completed**. The inspector shows a source chip (`Rakuten Drive` / `HLS`), the custom
+  header names sent with the request and a visible error box for failed transfers.
 - **Safe filenames & duplicate detection** — existing files and other jobs' reserved paths are never
   overwritten (`file.zip`, `file (1).zip`, `file (2).zip`, keeping the extension); re-adding a URL
   that is already queued, downloading or paused in the same folder is ignored.
@@ -46,8 +49,8 @@ retained UI toolkit (`pkg/ui`).
 - **Diagnostics** — JSONL request/job log (`artery.log`), `--doctor` OK/FAIL report, `--logs`,
   `--unpair` and a uniform API error envelope (`code`/`message`/`hint`).
 - **Desktop UI** — sidebar filters, KPI strip with sparkline, download rows with inline actions,
-  detail inspector with per-connection progress, New download / Settings dialogs, toasts, status bar,
-  dark + light themes.
+  detail inspector with per-connection progress, New download / Settings / Rakuten Drive LinkPicker
+  dialogs, toasts, status bar, dark + light themes.
 
 [![Release](https://img.shields.io/github/v/release/tethor/artery?label=release&color=c81e32)](https://github.com/tethor/artery/releases/latest)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078d4)](#download)
@@ -80,26 +83,33 @@ Wayland/X11 and Metal hosts) and the non-Windows path/reveal fallbacks are in pl
 ![Artery — new download dialog](preview_dialog.png)
 
 More previews: `preview_empty.png`, `preview_settings.png`, `preview_detail.png`,
-`preview_toast.png`, `preview_dialog_empty.png` (generated headlessly by `artery.ui_preview.*`).
+`preview_toast.png`, `preview_dialog_empty.png`, `preview_picker.png` (generated headlessly by
+`artery.ui_preview.*`).
 
 ## Usage
 
 1. Run `artery.exe` (portable, no installer).
-2. Press **Ctrl+N** (or **New download**), paste a URL (or click **Paste** to pull the first link from
-   the clipboard), pick connections (1 / 4 / 8 / 16, default 8) and Start. Up to 3 downloads run at
-   once by default; the rest queue. Expand **Advanced** to send custom `Referer`, `User-Agent` or
-   `Cookie` headers with the request.
+2. Press **Ctrl+N** (or **New download**), paste one or more URLs (newline/space separated — each
+   becomes its own download; or click **Paste** to pull the first link from the clipboard), pick
+   connections (1 / 4 / 8 / 16, default 8) and Start. Up to 3 downloads run at once by default; the
+   rest queue. Expand **Advanced** to send custom `Referer`, `User-Agent` or `Cookie` headers with
+   the request. A Rakuten Drive transfer link resolves in place and opens the **LinkPicker** (search,
+   Select all / None, per-file checkboxes, selected size, Add N files) before anything is queued.
 3. Files go to `%USERPROFILE%\Downloads\Artery`. Use the **Browse** button next to *Destination
    folder* (New download) or *Download folder* (Settings) to pick a folder with the native folder
    chooser instead of typing it. Queue state lives in `%LOCALAPPDATA%\Artery\state.json`.
-4. Click a row to open the inspector: per-connection segment bars, transfer speed chart, metadata,
-   Pause / Resume / Cancel / Retry / Open file / Show in folder / Remove. The list toolbar can
-   **Retry all failed** jobs and **Clear completed** rows (finished files stay on disk).
+4. Click a row to open the inspector: per-connection segment bars, transfer speed chart, metadata
+   (source chip for Rakuten Drive / HLS, custom header names, and a visible error box when a
+   transfer failed), Pause / Resume / Cancel / Retry / Open file / Show in folder / Remove. The list
+   toolbar can **Pause all** active/queued jobs, **Resume all** paused/failed/cancelled jobs,
+   **Retry all failed** and **Clear completed** rows (finished files stay on disk).
 5. Open **Settings** to change max concurrent downloads, the global speed limit (shown as
    `limit N MB/s` in the status bar), theme, notifications, **Watch clipboard for links** (copying a
    new link opens New download prefilled), **Shut down PC when queue finishes** (only when the queue
    drains with at least one completed job and no failed jobs) and **Register artery:// links** (adds
-   the `artery://` protocol handler for the current executable; Windows-focused).
+   the `artery://` protocol handler for the current executable; Windows-focused). The **Browser &
+   diagnostics** card shows whether the browser extension is paired, whether the local API is
+   listening (and on which port) and the last API error.
 6. Close the window and reopen it: active downloads come back as **Paused** with their progress and
    resume where they stopped.
 
@@ -448,7 +458,16 @@ once (at most twice) and resumes from the preserved segment progress.
 Expired or unknown keys return `404` with code `NOT_FOUND` and message `This transfer link has
 expired or does not exist.`. The catalog is also exposed to the UI as `Snapshot.link_catalog` /
 `link_catalog_error` / `link_catalog_url` via `Command.ResolveLink`, `Command.AddResolved` and
-`Command.ClearCatalog` (the file picker UI comes in a separate PR).
+`Command.ClearCatalog`.
+
+In the desktop UI, pasting a Rakuten Drive transfer link into **New download** and pressing
+**Resolve transfer** shows a resolving state (`Resolving transfer…` with the buttons disabled) and
+then opens the **LinkPicker** dialog: transfer title, file count and total size, expiry date, a
+name/folder search box, Select all / None, per-file checkboxes with folder and size, the selected
+count and size, and **Add N files**. **Add** emits `Command.AddResolved` with the chosen 0-based
+indices (using the destination folder and connection count from Settings) followed by
+`Command.ClearCatalog`; resolution errors show the message with **Retry** / **Close**, and
+**Cancel** / **Esc** clears the catalog. No browser session or helper script is needed.
 
 ### Browser-assisted resolution (optional, Blood Browser)
 
