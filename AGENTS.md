@@ -98,7 +98,7 @@ On CI the same layout comes from `blood-0.0.23-windows-x86_64.zip` plus the runn
 ```powershell
 blood pkg lock                              # only if package.blood changed
 blood check artery/main.blood               # whole-program type/ownership check
-blood test artery/engine_tests.blood        # 69 pure tests, < 10 s
+blood test artery/engine_tests.blood        # 74 pure tests, < 10 s
 blood test artery/ui_tests.blood            # 24 headless UI interaction tests, < 10 s
 blood build artery.main -o artery.exe       # release build (must succeed)
 .\artery.exe --headless-render ci-shot.png --frames 12   # UI must render without trapping
@@ -260,6 +260,16 @@ alignment or overflow before claiming the UI is done.
   `Job.checksum_actual` → `DownloadView.checksum` → `/v1/jobs` `checksum`. `artery.sys.SysNative`
   is `shareable` so workers may call `free_space`/`hash_file`. `/v1/status` includes `free_space`.
   CLI: `--limit-kbps N`, `--sha256 <hex>`.
+- **History archive** (`engine.blood` + `api.blood` + `cli.blood`): `HistoryEntry` (model.blood,
+  `@derive(std.Json)`) lives in `history.json` next to `state.json` (`history_path_for`); `Core.history`
+  + `history_dirty`, saved by `save_history` every 2 s and at shutdown. `record_history(mut c, ji)`
+  is called wherever a job becomes `Completed`/`Failed`/`Cancelled` (run_job, run_hls_job,
+  fail_or_requeue, set_status, checksum mismatch, Cancel) and appends via
+  `history_add(entries, e, 500)` (newest first, dedupe by id, cap). `Snapshot.history` is published
+  for the API (`GET /v1/history?limit=N` → `history_json` with `short_url`, `POST
+  /v1/history/clear` → `Command.ClearHistory`). CLI `--history [--limit N]` reads `history.json`
+  directly and prints via `format_history`/`format_epoch_ms` (UTC). `DownloadView.speed_limit_kbps`
+  mirrors `Job.speed_limit_kbps`.
 - **JSON-RPC** (`artery/rpc.blood` + `POST /jsonrpc` in `api.blood`): pure `rpc_handle(body,
   header_token, token, RpcState) -> RpcResult` using `std.json.Value` DOM access (params can be a
   mixed-type array or object), returning JSON-RPC errors (never the API error envelope). Auth is

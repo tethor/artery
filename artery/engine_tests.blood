@@ -1463,3 +1463,114 @@ test "cli parses --limit-kbps and --sha256" {
     assert std.text.contains(artery.cli.usage_text(), "--limit-kbps")
     assert std.text.contains(artery.cli.usage_text(), "--sha256")
 }
+
+test "history archive: prepend, dedupe by id, cap" {
+    let e1 = artery.model.HistoryEntry { id: 1u64, file_name: "a.bin", status: "Completed".clone() }
+    let e2 = artery.model.HistoryEntry { id: 2u64, file_name: "b.bin", status: "Failed".clone() }
+    let e3 = artery.model.HistoryEntry { id: 3u64, file_name: "c.bin", status: "Cancelled".clone() }
+    let empty: Vec<artery.model.HistoryEntry> = []
+    let h = artery.engine.history_add(empty, e1.clone(), 3u64)
+    assert h.len() == 1u64
+    let h = artery.engine.history_add(h, e2.clone(), 3u64)
+    assert h.len() == 2u64
+    assert h[0u64].id == 2u64
+    assert h[1u64].id == 1u64
+    // Same id replaces the older entry and moves to the front.
+    let e2b = artery.model.HistoryEntry { id: 2u64, file_name: "b.bin", status: "Completed".clone() }
+    let h = artery.engine.history_add(h, e2b.clone(), 3u64)
+    assert h.len() == 2u64
+    assert h[0u64].status == "Completed"
+    assert h[1u64].id == 1u64
+    // Cap drops the oldest entries.
+    let h = artery.engine.history_add(h, e3.clone(), 2u64)
+    assert h.len() == 2u64
+    assert h[0u64].id == 3u64
+    assert h[1u64].id == 2u64
+    // cap == 0 keeps everything.
+    let h = artery.engine.history_add(h, e1.clone(), 0u64)
+    assert h.len() == 3u64
+}
+
+test "history path, status names and epoch formatting" {
+    assert artery.engine.history_path_for("C:/x/state.json") == "C:/x/history.json"
+    assert artery.engine.history_path_for("/home/u/state.json") == "/home/u/history.json"
+    assert artery.engine.history_path_for("other.bin") == "other.bin.history.json"
+    assert artery.engine.history_status_name(.Completed) == "Completed"
+    assert artery.engine.history_status_name(.Failed) == "Failed"
+    assert artery.engine.history_status_name(.Cancelled) == "Cancelled"
+    assert artery.engine.history_status_name(.Paused) == "Paused"
+    // Sun, 06 Nov 1994 08:49:37 GMT == 784111777000 ms
+    assert artery.cli.format_epoch_ms(784111777000u64) == "1994-11-06 08:49:37"
+    assert artery.cli.format_epoch_ms(0u64) == "1970-01-01 00:00:00"
+}
+
+test "history JSON: entry shape, default/capped limit and CLI text" {
+    let e1 = artery.model.HistoryEntry { id: 7u64, url: "https://example.com/a.bin?token=secret", file_name: "a.bin", path: "/dl/a.bin", dir: "/dl", total: 2048u64, downloaded: 2048u64, status: "Completed".clone(), error: "", added_ms: 10u64, completed_ms: 20u64, checksum: "abc", source_kind: "Direct".clone(), host: "example.com" }
+    let e2 = artery.model.HistoryEntry { id: 8u64, url: "https://example.com/b.bin", file_name: "b.bin", status: "Failed".clone(), error: "HTTP 403: nope".clone(), total: 10u64, downloaded: 0u64, added_ms: 30u64, completed_ms: 40u64 }
+    let entries: Vec<artery.model.HistoryEntry> = []
+    entries.push(e1.clone())
+    entries.push(e2.clone())
+    let body = artery.api.history_json(entries.clone(), 1u64)
+    assert std.text.starts_with(body, "{\"ok\":true,\"history\":[")
+    assert std.text.contains(body, "\"id\":7")
+    assert !std.text.contains(body, "\"id\":8")
+    assert std.text.contains(body, "\"file_name\":\"a.bin\"")
+    assert std.text.contains(body, "\"total\":2048")
+    assert std.text.contains(body, "\"checksum\":\"abc\"")
+    assert std.text.contains(body, "\"source_kind\":\"Direct\"")
+    assert !std.text.contains(body, "token=secret")
+    let all = artery.api.history_json(entries.clone(), 0u64)
+    assert std.text.contains(all, "\"id\":7") && std.text.contains(all, "\"id\":8")
+    assert std.text.contains(all, "\"error\":\"HTTP 403: nope\"")
+    let txt = artery.cli.format_history(entries, 0u64)
+    assert std.text.contains(txt, "1970-01-01 00:00:00")
+    assert std.text.contains(txt, "Completed")
+    assert std.text.contains(txt, "a.bin")
+    assert std.text.contains(txt, "Failed")
+    assert std.text.contains(txt, "HTTP 403: nope")
+}
+
+test "api history routes: GET /v1/history?limit=N, POST /v1/history/clear" {
+    let auth: Vec<artery.api.AddHeader> = []
+    auth.push(artery.api.AddHeader { name: "X-Artery-Token", value: "tok" })
+    auth.push(artery.api.AddHeader { name: "Content-Type", value: "application/json" })
+    match artery.api.route("GET", "/v1/history", "limit=5", auth.clone(), "", "tok", 17890u64, false, 0u64, 0u64) {
+        .History { limit } => assert limit == 5u64,
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/history", "", auth.clone(), "", "tok", 17890u64, false, 0u64, 0u64) {
+        .History { limit } => assert limit == 0u64,
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/history", "tail=9&limit=3", auth.clone(), "", "tok", 17890u64, false, 0u64, 0u64) {
+        .History { limit } => assert limit == 3u64,
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/history", "", [], "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 401u16,
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/history/clear", "", auth.clone(), "{}", "tok", 17890u64, false, 0u64, 0u64) {
+        .ClearHistory => (),
+        _ => assert false,
+    }
+    match artery.api.route("GET", "/v1/history/clear", "", auth.clone(), "", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 405u16,
+        _ => assert false,
+    }
+    match artery.api.route("POST", "/v1/history", "", auth, "{}", "tok", 17890u64, false, 0u64, 0u64) {
+        .Respond(r) => assert r.status == 405u16,
+        _ => assert false,
+    }
+}
+
+test "cli parses --history and --limit" {
+    let args: Vec<str> = ["--history", "--limit", "7"]
+    let cli = artery.cli.parse_cli_args(args)
+    assert cli.action == artery.cli.CliAction.History
+    assert cli.limit == 7u64
+    assert std.text.contains(artery.cli.usage_text(), "--history")
+    assert std.text.contains(artery.cli.usage_text(), "--limit")
+    let dflt = artery.cli.parse_cli_args(["--history"])
+    assert dflt.limit == 0u64
+}
