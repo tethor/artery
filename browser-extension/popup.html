@@ -6,17 +6,23 @@
     <title>Artery Download Helper</title>
     <style>
       :root { color-scheme: light dark; }
-      body { font: 13px/1.45 system-ui, sans-serif; width: 380px; margin: 0; padding: 12px; }
+      body { font: 13px/1.45 system-ui, sans-serif; width: 400px; margin: 0; padding: 12px; }
       header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
       h1 { font-size: 15px; margin: 0; }
-      .status { font-size: 12px; opacity: 0.75; margin: 4px 0 8px; }
-      .status.bad { color: #c53030; }
+      .card { border: 1px solid rgba(127,127,127,0.3); border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
+      .card.ok { border-color: #1f9d55; }
+      .card.bad { border-color: #c53030; }
+      .conn { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+      .conn-text { font-size: 12px; min-width: 0; }
+      .conn-text .title { font-weight: 600; }
+      .hint { font-size: 11px; opacity: 0.75; margin-top: 2px; }
+      .status { font-size: 12px; opacity: 0.8; }
       .toolbar { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
       button { padding: 5px 10px; font: inherit; cursor: pointer; }
       button.primary { font-weight: 600; }
       button:disabled { opacity: 0.5; cursor: default; }
-      label.check { display: flex; align-items: center; gap: 6px; margin: 8px 0; }
-      #list { max-height: 300px; overflow: auto; border: 1px solid rgba(127,127,127,0.3); border-radius: 6px; }
+      label.check { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
+      #list { max-height: 260px; overflow: auto; border: 1px solid rgba(127,127,127,0.3); border-radius: 6px; }
       .row { display: flex; gap: 8px; align-items: flex-start; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,0.15); }
       .row:last-child { border-bottom: 0; }
       .row input { margin-top: 2px; }
@@ -27,6 +33,7 @@
       .result { margin-top: 8px; font-size: 12px; white-space: pre-wrap; }
       a { color: inherit; }
       footer { margin-top: 10px; font-size: 12px; display: flex; justify-content: space-between; }
+      code { font-size: 12px; }
     </style>
   </head>
   <body>
@@ -34,11 +41,20 @@
       <h1>Artery Download Helper</h1>
       <button id="refresh" type="button" title="Scan the page again">Refresh</button>
     </header>
-    <div id="status" class="status">Checking connection...</div>
+
+    <div id="connCard" class="card">
+      <div class="conn">
+        <div class="conn-text">
+          <div id="connTitle" class="title">Checking connection...</div>
+          <div id="connHint" class="hint"></div>
+        </div>
+        <button id="connect" class="primary" type="button">Connect</button>
+      </div>
+    </div>
 
     <label class="check" for="intercept">
-      <input id="intercept" type="checkbox" />
-      <span>Intercept browser downloads</span>
+      <input id="intercept" type="checkbox" checked />
+      <span>Intercept browser downloads (hand them to Artery)</span>
     </label>
 
     <div class="toolbar">
@@ -55,7 +71,7 @@
     <div id="result" class="result"></div>
 
     <footer>
-      <span>Token/port live in <code>api.json</code></span>
+      <span>No token needed: the extension pairs automatically.</span>
       <a href="#" id="options">Options</a>
     </footer>
 

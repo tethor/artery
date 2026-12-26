@@ -1,5 +1,9 @@
-// Popup logic: lists downloadable links found on the active tab and queues the checked ones.
-const statusEl = document.getElementById("status");
+// Popup logic: shows the connection status (auto-paired, no token copy), lists downloadable links
+// found on the active tab and queues the checked ones.
+const connCard = document.getElementById("connCard");
+const connTitle = document.getElementById("connTitle");
+const connHint = document.getElementById("connHint");
+const connectBtn = document.getElementById("connect");
 const listEl = document.getElementById("list");
 const countEl = document.getElementById("count");
 const resultEl = document.getElementById("result");
@@ -18,29 +22,31 @@ function fileName(url) {
   }
 }
 
-async function getConfig() {
-  return chrome.storage.local.get({ port: 17890, token: "", interceptDownloads: false });
+function renderStatus(st) {
+  if (!st) return;
+  if (st.connected) {
+    connCard.className = "card ok";
+    connTitle.textContent = st.connection || `Connected to Artery (port ${st.port})`;
+    const okLine = st.lastOk ? `Last handoff: ${st.lastOk}` : "";
+    connHint.textContent = okLine;
+    connectBtn.textContent = "Reconnect";
+  } else {
+    connCard.className = "card bad";
+    connTitle.textContent = st.lastError ? `Not connected — ${st.lastError}` : "Not connected";
+    connHint.textContent = st.lastErrorHint || "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect.";
+    connectBtn.textContent = "Connect";
+  }
+  interceptEl.checked = !!st.interceptDownloads;
 }
 
-async function updateStatus() {
-  const cfg = await getConfig();
-  if (!cfg.token) {
-    statusEl.textContent = "Not configured: paste the token from api.json in Options.";
-    statusEl.classList.add("bad");
-    return;
-  }
+async function refreshStatus() {
   try {
-    const resp = await chrome.runtime.sendMessage({ type: "artery-health", port: cfg.port });
-    if (resp && resp.ok) {
-      statusEl.textContent = `Connected to Artery on 127.0.0.1:${cfg.port}`;
-      statusEl.classList.remove("bad");
-    } else {
-      statusEl.textContent = `Artery not reachable on 127.0.0.1:${cfg.port} (start artery.exe --api-only)`;
-      statusEl.classList.add("bad");
-    }
+    const st = await chrome.runtime.sendMessage({ type: "artery-status" });
+    renderStatus(st);
   } catch (e) {
-    statusEl.textContent = `Artery not reachable: ${e}`;
-    statusEl.classList.add("bad");
+    connCard.className = "card bad";
+    connTitle.textContent = "Not connected";
+    connHint.textContent = String(e && e.message ? e.message : e);
   }
 }
 
@@ -104,12 +110,26 @@ function updateButton() {
 }
 
 async function refresh() {
-  resultEl.textContent = "";
   const resp = await collectFromActiveTab();
   links = (resp && resp.links) || [];
   if (links.length > 300) links = links.slice(0, 300);
   render();
 }
+
+connectBtn.addEventListener("click", async () => {
+  connectBtn.disabled = true;
+  connTitle.textContent = "Connecting...";
+  connHint.textContent = "Looking for Artery on 127.0.0.1:17890..17899";
+  try {
+    const st = await chrome.runtime.sendMessage({ type: "artery-connect" });
+    renderStatus(st);
+    if (st && st.connected) resultEl.textContent = "Connected. Ready to hand off downloads.";
+  } catch (e) {
+    connTitle.textContent = "Not connected";
+    connHint.textContent = String(e && e.message ? e.message : e);
+  }
+  connectBtn.disabled = false;
+});
 
 document.getElementById("refresh").addEventListener("click", () => {
   refresh().catch((e) => (resultEl.textContent = `Scan failed: ${e}`));
@@ -124,7 +144,7 @@ document.getElementById("selectNone").addEventListener("click", () => {
 });
 listEl.addEventListener("change", updateButton);
 interceptEl.addEventListener("change", async () => {
-  await chrome.storage.local.set({ interceptDownloads: interceptEl.checked });
+  await chrome.runtime.sendMessage({ type: "artery-set-intercept", value: interceptEl.checked });
 });
 document.getElementById("options").addEventListener("click", (e) => {
   e.preventDefault();
@@ -140,7 +160,8 @@ downloadBtn.addEventListener("click", async () => {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     const referrer = tabs && tabs[0] && tabs[0].url ? tabs[0].url : "";
     const resp = await chrome.runtime.sendMessage({ type: "artery-add-batch", urls, referrer });
-    resultEl.textContent = `Queued ${resp.queued} link(s)` + (resp.failed ? `, ${resp.failed} failed` : "");
+    resultEl.textContent = `Queued ${resp.queued} link(s)` + (resp.failed ? `, ${resp.failed} failed${resp.error ? ` (${resp.error})` : ""}` : "");
+    await refreshStatus();
   } catch (e) {
     resultEl.textContent = `Failed: ${e}`;
   }
@@ -148,8 +169,6 @@ downloadBtn.addEventListener("click", async () => {
 });
 
 (async () => {
-  const cfg = await getConfig();
-  interceptEl.checked = !!cfg.interceptDownloads;
-  updateStatus();
+  await refreshStatus();
   refresh().catch((e) => (resultEl.textContent = `Scan failed: ${e}`));
 })();

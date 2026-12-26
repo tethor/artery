@@ -1,33 +1,56 @@
 // Artery Download Helper - background service worker (MV3).
 //
-// Reads the local Artery loopback API port/token from chrome.storage.local (filled in on the
-// options page from api.json) and hands downloads over to POST http://127.0.0.1:<port>/v1/add.
-// Cookies, the tab URL as Referer and the browser User-Agent are forwarded so servers that
-// require a session work the same way they do in the browser.
+// Connection manager: discovers the local Artery loopback API on ports 17890..17899, pairs once
+// via POST /v1/pair (persisted by Artery in paired.json), and stores the current port + per-run
+// token in chrome.storage.local. Every request re-pairs automatically on a network error or 401,
+// so the user never copies a token from api.json.
 
-const DEFAULT_PORT = 17890;
+const PORT_START = 17890;
+const PORT_END = 17899;
 const CONTEXT_MENU_ID = "artery-download-link";
 const CONTEXT_MENU_PAGE_ID = "artery-download-page-links";
 const PAGE_LINK_CAP = 50;
+const HEALTH_TIMEOUT_MS = 600;
+const PAIR_TIMEOUT_MS = 4000;
+const API_TIMEOUT_MS = 15000;
+const NOTIFY_ICON =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 async function getConfig() {
-  const cfg = await chrome.storage.local.get({
-    port: DEFAULT_PORT,
+  return chrome.storage.local.get({
+    port: 0,
     token: "",
-    interceptDownloads: false,
+    pairedExtensionId: "",
+    connection: "",
+    interceptDownloads: true,
+    lastError: "",
+    lastErrorHint: "",
+    lastErrorAt: 0,
+    lastOk: "",
+    lastOkAt: 0,
   });
-  return cfg;
 }
 
-function buildCookieHeader(cookies) {
-  return (cookies || [])
-    .filter((c) => c && c.name)
-    .map((c) => `${c.name}=${c.value}`)
-    .join("; ");
+async function setError(message, hint) {
+  const text = String(message || "Unknown error");
+  const hintText = String(hint || "");
+  await chrome.storage.local.set({
+    lastError: text,
+    lastErrorHint: hintText,
+    lastErrorAt: Date.now(),
+    connection: hintText ? `Not connected — ${text} (${hintText})` : `Not connected — ${text}`,
+  });
+  showBadge(false);
+  showNotification("Artery: download not queued", hintText ? `${text}\n${hintText}` : text);
 }
 
-function isHttpUrl(url) {
-  return typeof url === "string" && /^https?:\/\//i.test(url);
+async function setOk(port, version) {
+  await chrome.storage.local.set({
+    lastError: "",
+    lastErrorHint: "",
+    lastErrorAt: 0,
+    connection: `Connected to Artery ${version || ""} (port ${port})`.replace(/\s+/g, " ").trim(),
+  });
 }
 
 function showBadge(ok) {
@@ -42,31 +65,160 @@ function showBadge(ok) {
   }
 }
 
-async function postAdd(cfg, payload) {
-  const res = await fetch(`http://127.0.0.1:${cfg.port}/v1/add`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Artery-Token": cfg.token,
-    },
-    body: JSON.stringify(payload),
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`Artery API HTTP ${res.status}: ${text.slice(0, 200)}`);
+function showNotification(title, message) {
+  try {
+    chrome.notifications.create("", {
+      type: "basic",
+      iconUrl: NOTIFY_ICON,
+      title,
+      message: String(message || "").slice(0, 400),
+    });
+  } catch (e) {
+    // Notifications are best-effort; the popup/options show the same error.
   }
-  return JSON.parse(text);
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = API_TIMEOUT_MS) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: ctl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function discover() {
+  for (let port = PORT_START; port <= PORT_END; port++) {
+    try {
+      const r = await fetchWithTimeout(`http://127.0.0.1:${port}/v1/health`, {}, HEALTH_TIMEOUT_MS);
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (j && j.ok && j.name === "artery") return { port, health: j };
+    } catch (e) {
+      // try the next port
+    }
+  }
+  return null;
+}
+
+async function pair(port) {
+  const manifest = chrome.runtime.getManifest();
+  const body = JSON.stringify({
+    name: manifest.name,
+    version: manifest.version,
+    extension_id: chrome.runtime.id,
+  });
+  let r;
+  let j = null;
+  try {
+    r = await fetchWithTimeout(
+      `http://127.0.0.1:${port}/v1/pair`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Artery-Extension-Id": chrome.runtime.id },
+        body,
+      },
+      PAIR_TIMEOUT_MS
+    );
+    j = await r.json().catch(() => null);
+  } catch (e) {
+    await setError("Artery is not running", "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect.");
+    return { ok: false, error: "Artery is not running" };
+  }
+  if (r.ok && j && j.ok && j.token) {
+    const outPort = j.port || port;
+    await chrome.storage.local.set({ port: outPort, token: j.token, pairedExtensionId: chrome.runtime.id });
+    await setOk(outPort, j.version);
+    return { ok: true, port: outPort, token: j.token, version: j.version };
+  }
+  const err = j && j.error ? j.error : { message: `Pairing failed (HTTP ${r.status})`, hint: "" };
+  await setError(err.message, err.hint);
+  return { ok: false, error: err.message, hint: err.hint };
+}
+
+// Returns a working { ok, port, token } for the API. Uses the stored pair unless `force` is set;
+// on force (or missing credentials) discovers the port and pairs again (same extension id is
+// re-approved with a fresh per-run token).
+async function ensureConnection(force = false) {
+  const cfg = await getConfig();
+  if (!force && cfg.port && cfg.token) return { ok: true, port: cfg.port, token: cfg.token };
+  const found = await discover();
+  if (!found) {
+    await setError("Artery is not running", "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect.");
+    return { ok: false, error: "Artery is not running" };
+  }
+  return pair(found.port);
+}
+
+// POSTs JSON to the API, re-pairing and retrying once on 401 or network failure.
+async function apiPost(path, payload, forceFirst = false) {
+  let conn = await ensureConnection(forceFirst);
+  if (!conn.ok) return { ok: false, error: conn.error || "not connected" };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await fetchWithTimeout(`http://127.0.0.1:${conn.port}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Artery-Token": conn.token },
+        body: JSON.stringify(payload || {}),
+      });
+      const j = await r.json().catch(() => null);
+      if (r.status === 401 && attempt === 0) {
+        conn = await ensureConnection(true);
+        if (!conn.ok) return { ok: false, error: conn.error || "not paired" };
+        continue;
+      }
+      if (!r.ok || !j || j.ok === false) {
+        const err = j && j.error ? j.error : { message: `HTTP ${r.status}`, hint: "" };
+        await setError(err.message, err.hint);
+        return { ok: false, error: err.message, hint: err.hint };
+      }
+      await chrome.storage.local.set({ lastError: "", lastErrorHint: "", lastErrorAt: 0 });
+      return { ok: true, data: j };
+    } catch (e) {
+      if (attempt === 0) {
+        conn = await ensureConnection(true);
+        if (!conn.ok) return { ok: false, error: conn.error || "not connected" };
+        continue;
+      }
+      await setError("Artery is not running", "Start Artery (artery.exe) or run artery.exe --api-only, then click Connect.");
+      return { ok: false, error: "Artery is not running" };
+    }
+  }
+  return { ok: false, error: "request failed" };
+}
+
+function buildCookieHeader(cookies) {
+  return (cookies || [])
+    .filter((c) => c && c.name)
+    .map((c) => `${c.name}=${c.value}`)
+    .join("; ");
+}
+
+function isHttpUrl(url) {
+  return typeof url === "string" && /^https?:\/\//i.test(url);
+}
+
+function shortUrl(url) {
+  try {
+    const u = new URL(url);
+    const p = u.pathname.length > 40 ? `${u.pathname.slice(0, 40)}...` : u.pathname;
+    return `${u.host}${p}`;
+  } catch (e) {
+    return String(url).slice(0, 60);
+  }
+}
+
+function basenameOf(p) {
+  if (!p) return "";
+  const parts = String(p).replace(/\\/g, "/").split("/");
+  return parts[parts.length - 1] || "";
 }
 
 async function handoff(url, opts = {}) {
   if (!isHttpUrl(url)) {
-    showBadge(false);
+    await setError("Not an http(s) URL", "Only http:// and https:// links can be sent to Artery.");
     return { ok: false, error: "not an http(s) url" };
-  }
-  const cfg = await getConfig();
-  if (!cfg.token) {
-    showBadge(false);
-    return { ok: false, error: "missing token (set it on the extension options page)" };
   }
   let cookies = [];
   try {
@@ -80,15 +232,14 @@ async function handoff(url, opts = {}) {
     user_agent: navigator.userAgent,
     cookies: buildCookieHeader(cookies),
   };
-  if (opts.filename) payload.filename = opts.filename;
-  try {
-    const result = await postAdd(cfg, payload);
+  if (opts.filename) payload.filename = basenameOf(opts.filename);
+  const res = await apiPost("/v1/add", payload);
+  if (res.ok) {
     showBadge(true);
-    return { ok: true, result };
-  } catch (e) {
-    showBadge(false);
-    return { ok: false, error: String(e && e.message ? e.message : e) };
+    await chrome.storage.local.set({ lastOk: `Queued ${shortUrl(url)}`, lastOkAt: Date.now() });
+    return { ok: true, result: res.data };
   }
+  return { ok: false, error: res.error };
 }
 
 async function collectFromTab(tabId) {
@@ -107,12 +258,16 @@ async function collectFromTab(tabId) {
 async function handoffBatch(urls, referrer) {
   let queued = 0;
   let failed = 0;
+  let lastError = "";
   for (const url of urls) {
     const r = await handoff(url, { referrer });
     if (r.ok) queued += 1;
-    else failed += 1;
+    else {
+      failed += 1;
+      lastError = r.error || lastError;
+    }
   }
-  return { queued, failed };
+  return { queued, failed, error: lastError };
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -146,8 +301,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-// Optional interception: cancel the browser's own download and hand the URL to Artery with the
-// session cookies and referrer attached. Disabled by default (toggle on the options page).
+// Download interception (enabled by default): cancel the browser's own download and hand the URL
+// to Artery with the session cookies, referrer and browser User-Agent attached.
 const recentlyHandled = new Set();
 
 chrome.downloads.onCreated.addListener(async (item) => {
@@ -155,25 +310,101 @@ chrome.downloads.onCreated.addListener(async (item) => {
   const cfg = await getConfig();
   if (!cfg.interceptDownloads) return;
   if (item.byExtensionId === chrome.runtime.id) return;
-  if (recentlyHandled.has(item.url)) {
-    recentlyHandled.delete(item.url);
+  const target = item.finalUrl || item.url;
+  if (recentlyHandled.has(target)) {
+    recentlyHandled.delete(target);
     return;
   }
-  recentlyHandled.add(item.url);
-  setTimeout(() => recentlyHandled.delete(item.url), 15000);
+  recentlyHandled.add(target);
+  setTimeout(() => recentlyHandled.delete(target), 15000);
   try {
     await chrome.downloads.cancel(item.id);
     await chrome.downloads.erase({ id: item.id });
   } catch (e) {
     // The download may already have finished or been erased.
   }
-  await handoff(item.url, { referrer: item.referrer || "" });
+  await handoff(target, { referrer: item.referrer || "", filename: item.filename || "" });
 });
 
-// Messages from the options page (connection test runs in the background so it is not blocked
-// by the options page's own origin rules).
+async function statusSnapshot() {
+  const cfg = await getConfig();
+  const manifest = chrome.runtime.getManifest();
+  return {
+    connected: !!(cfg.port && cfg.token && !cfg.lastError),
+    port: cfg.port,
+    token: cfg.token,
+    pairedExtensionId: cfg.pairedExtensionId,
+    connection: cfg.connection || "",
+    interceptDownloads: !!cfg.interceptDownloads,
+    lastError: cfg.lastError || "",
+    lastErrorHint: cfg.lastErrorHint || "",
+    lastErrorAt: cfg.lastErrorAt || 0,
+    lastOk: cfg.lastOk || "",
+    lastOkAt: cfg.lastOkAt || 0,
+    extensionId: chrome.runtime.id,
+    version: manifest.version,
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg && msg.type === "artery-add-batch") {
+  if (!msg || !msg.type) return false;
+  if (msg.type === "artery-status") {
+    statusSnapshot().then(sendResponse);
+    return true;
+  }
+  if (msg.type === "artery-connect") {
+    (async () => {
+      const conn = await ensureConnection(true);
+      const st = await statusSnapshot();
+      st.connectOk = conn.ok;
+      sendResponse(st);
+    })();
+    return true;
+  }
+  if (msg.type === "artery-unpair") {
+    (async () => {
+      const cfg = await getConfig();
+      if (cfg.port && cfg.token) {
+        try {
+          await fetchWithTimeout(`http://127.0.0.1:${cfg.port}/v1/unpair`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Artery-Token": cfg.token },
+            body: "{}",
+          });
+        } catch (e) {
+          // app not running: local reset below is enough
+        }
+      }
+      await chrome.storage.local.set({
+        port: 0,
+        token: "",
+        pairedExtensionId: "",
+        connection: "",
+        lastError: "",
+        lastErrorHint: "",
+        lastErrorAt: 0,
+      });
+      const conn = await ensureConnection(true);
+      const st = await statusSnapshot();
+      st.connectOk = conn.ok;
+      sendResponse(st);
+    })();
+    return true;
+  }
+  if (msg.type === "artery-health") {
+    (async () => {
+      const port = msg.port || (await getConfig()).port || PORT_START;
+      try {
+        const res = await fetchWithTimeout(`http://127.0.0.1:${port}/v1/health`, {}, HEALTH_TIMEOUT_MS * 2);
+        const text = await res.text();
+        sendResponse({ ok: res.ok, status: res.status, body: text });
+      } catch (e) {
+        sendResponse({ ok: false, status: 0, body: String(e && e.message ? e.message : e) });
+      }
+    })();
+    return true;
+  }
+  if (msg.type === "artery-add-batch") {
     (async () => {
       const urls = Array.isArray(msg.urls) ? msg.urls.filter(isHttpUrl) : [];
       const result = await handoffBatch(urls, isHttpUrl(msg.referrer) ? msg.referrer : "");
@@ -182,16 +413,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     })();
     return true;
   }
-  if (msg && msg.type === "artery-health") {
-    (async () => {
-      try {
-        const res = await fetch(`http://127.0.0.1:${msg.port}/v1/health`);
-        const text = await res.text();
-        sendResponse({ ok: res.ok, status: res.status, body: text });
-      } catch (e) {
-        sendResponse({ ok: false, status: 0, body: String(e && e.message ? e.message : e) });
-      }
-    })();
+  if (msg.type === "artery-set-intercept") {
+    chrome.storage.local.set({ interceptDownloads: !!msg.value }).then(() => sendResponse({ ok: true }));
     return true;
   }
   return false;
