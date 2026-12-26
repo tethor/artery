@@ -1,0 +1,31 @@
+/// Pure unit tests for the Artery native-integration helpers (no FFI, no filesystem).
+namespace artery.sys_tests
+
+test "first_url extracts the first URL token and stops at whitespace or quotes" {
+    assert artery.sys.first_url("see https://example.com/a.zip now") == "https://example.com/a.zip"
+    assert artery.sys.first_url("no links here") == ""
+    assert artery.sys.first_url("") == ""
+    assert artery.sys.first_url("\"http://a.test/x\" and https://b.test/y") == "http://a.test/x"
+    assert artery.sys.first_url("https://example.com/a.zip?x=1&y=2\nnext") == "https://example.com/a.zip?x=1&y=2"
+    assert artery.sys.first_url("prefixhttps://a.test/z") == "https://a.test/z"
+    assert artery.sys.first_url("https://first.test/1 http://second.test/2") == "https://first.test/1"
+    assert artery.sys.first_url("http://first.test/1 https://second.test/2") == "http://first.test/1"
+}
+
+test "protocol_arg decodes add?url= and direct artery:// URLs" {
+    assert artery.sys.protocol_arg("artery://add?url=https%3A%2F%2Fexample.com%2Fx.zip") == "https://example.com/x.zip"
+    assert artery.sys.protocol_arg("artery://add?url=http%3A%2F%2Fexample.com%2Fy.bin&name=z") == "http://example.com/y.bin"
+    assert artery.sys.protocol_arg("artery://add?foo=1&url=https%3A%2F%2Fa.test%2Fb%3Fc%3D1#frag") == "https://a.test/b?c=1"
+    assert artery.sys.protocol_arg("artery://add/?url=https%3A%2F%2Fexample.com%2Fq.zip") == "https://example.com/q.zip"
+    assert artery.sys.protocol_arg("artery://https%3A%2F%2Fexample.com%2Fy.zip") == "https://example.com/y.zip"
+    assert artery.sys.protocol_arg("artery://https://example.com/plain.zip") == "https://example.com/plain.zip"
+}
+
+test "protocol_arg rejects invalid arguments" {
+    assert artery.sys.protocol_arg("") == ""
+    assert artery.sys.protocol_arg("https://example.com/x") == ""
+    assert artery.sys.protocol_arg("artery://add?url=notaurl") == ""
+    assert artery.sys.protocol_arg("artery://add?foo=1") == ""
+    assert artery.sys.protocol_arg("artery://ftp://example.com/x") == ""
+    assert artery.sys.protocol_arg("artery://http://") == ""
+}

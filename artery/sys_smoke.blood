@@ -1,0 +1,22 @@
+/// Smoke check for the native desktop-integration FFI and pure URL helpers.
+/// Never opens files, shuts down or registers the protocol handler.
+namespace artery.sys_smoke
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    let b: [u8] = s
+    let _ = std.sys.Stdio.write_out(b) catch { _ => () }
+    let nl: [u8] = "\n"
+    let _ = std.sys.Stdio.write_out(nl) catch { _ => () }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, artery.sys.SysNative } {
+        let clip = artery.sys.clipboard_text()
+        print_line("clipboard length: ${clip.len()}")
+        let u = artery.sys.first_url("see https://example.com/a.zip now")
+        print_line("first_url: ${u}")
+        let p = artery.sys.protocol_arg("artery://add?url=https%3A%2F%2Fexample.com%2Fx.zip")
+        print_line("protocol_arg: ${p}")
+        0u8
+    }
+}

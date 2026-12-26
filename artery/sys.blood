@@ -1,0 +1,155 @@
+/// Native desktop integration for Artery: open/reveal files, open URLs, read the clipboard,
+/// power off, and register the `artery://` protocol handler.
+/// Strings cross the C ABI as UTF-8 (ptr + byte length). `clipboard_text` writes into a
+/// caller-provided buffer and returns its byte length (0 empty, <0 error); the wrapper
+/// copies it into an owned `str`, so the native buffer is never returned or freed by C.
+namespace artery.sys
+
+pub extern service SysNative {
+    fn open_file(path: [u8]) -> i32 = "blood_artery_open_file"
+    fn reveal_file(path: [u8]) -> i32 = "blood_artery_reveal_file"
+    fn open_url(url: [u8]) -> i32 = "blood_artery_open_url"
+    fn clipboard_text(mut out: [u8]) -> i32 = "blood_artery_clipboard_text"
+    fn shutdown_pc() -> i32 = "blood_artery_shutdown_pc"
+    fn register_protocol(exe_path: [u8]) -> i32 = "blood_artery_register_protocol"
+}
+
+/// Opens a file with the OS default application. Returns false on unsupported platforms or error.
+pub fn open_file(path: str) -> bool needs { SysNative } {
+    if std.os.target() is .Wasm { return false }
+    if path.len() == 0u64 { return false }
+    SysNative.open_file(path) != 0
+}
+
+/// Reveals a file in the OS file manager (Explorer/Finder/xdg-open). Returns false on error.
+pub fn reveal_file(path: str) -> bool needs { SysNative } {
+    if std.os.target() is .Wasm { return false }
+    if path.len() == 0u64 { return false }
+    SysNative.reveal_file(path) != 0
+}
+
+/// Opens a URL in the default browser. Returns false on error.
+pub fn open_url(url: str) -> bool needs { SysNative } {
+    if std.os.target() is .Wasm { return false }
+    if url.len() == 0u64 { return false }
+    SysNative.open_url(url) != 0
+}
+
+/// Reads the system clipboard as UTF-8 text. Returns "" when empty, locked or unsupported.
+pub fn clipboard_text() -> str needs { SysNative } {
+    if std.os.target() is .Wasm { return "" }
+    provide { std.mem.Arena } {
+        let cap: u64 = 1_048_576u64
+        let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+        let n: i32 = SysNative.clipboard_text(mut buf)
+        if n <= 0 { return "" }
+        let len = n.to_u64()
+        if len > cap { return "" }
+        match try std.text.from_utf8_slice(buf[0..len]) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    }
+}
+
+/// Powers off the machine. Best effort: returns false when the platform command fails.
+pub fn shutdown_pc() -> bool needs { SysNative } {
+    if std.os.target() is .Wasm { return false }
+    SysNative.shutdown_pc() != 0
+}
+
+/// Registers the current executable as the `artery://` protocol handler.
+/// Returns false on macOS (requires an app bundle) and on error.
+pub fn register_protocol(exe_path: str) -> bool needs { SysNative } {
+    if std.os.target() is .Wasm { return false }
+    if exe_path.len() == 0u64 { return false }
+    SysNative.register_protocol(exe_path) != 0
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+fn percent_decode(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let bytes: [u8] = s
+    while i < s.len() {
+        let b = bytes[i]
+        if b == 37u8 && i + 2 < s.len() {
+            match (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                (.Some(hi), .Some(lo)) => {
+                    std.text.push_byte(mut out, hi * 16u8 + lo)
+                    i += 3
+                    continue
+                },
+                _ => (),
+            }
+        }
+        std.text.push_byte(mut out, b)
+        i += 1
+    }
+    out
+}
+
+fn valid_http_url(u: str) -> bool {
+    if std.text.starts_with(u, "http://") { return u.len() > 7u64 }
+    if std.text.starts_with(u, "https://") { return u.len() > 8u64 }
+    false
+}
+
+/// Extracts the first http:// or https:// URL token from clipboard-like text, stopping at
+/// whitespace or quotes. Returns "" when no URL is present.
+pub fn first_url(text: str) -> str {
+    let a = std.text.find(text, "http://") catch { _ => text.len() }
+    let b = std.text.find(text, "https://") catch { _ => text.len() }
+    let start = if a < b { a } else { b }
+    if start >= text.len() { return "" }
+    let bytes: [u8] = text
+    let end = start
+    while end < text.len() {
+        let c = bytes[end]
+        let stop = c <= 32u8 || c == 34u8 || c == 39u8 || c == 60u8 || c == 62u8
+        if stop { break }
+        end += 1
+    }
+    if end <= start { return "" }
+    text[start..end].clone()
+}
+
+/// Extracts the download URL from an `artery://` protocol argument:
+/// `artery://add?url=<encoded>` (extra query parameters allowed) or `artery://<url>`.
+/// Percent-decodes the value and returns "" when the argument is not a valid http(s) URL.
+pub fn protocol_arg(arg: str) -> str {
+    if arg.len() < 9u64 { return "" }
+    if !std.text.eq_ignore_ascii_case(arg[0..9], "artery://") { return "" }
+    let rest = arg[9..arg.len()]
+    let is_add = std.text.starts_with(rest, "add?") || std.text.starts_with(rest, "add/?")
+    if is_add {
+        let qoff: u64 = if std.text.starts_with(rest, "add?") { 4u64 } else { 5u64 }
+        let query = rest[qoff..rest.len()]
+        let rel = std.text.find(query, "url=") catch { _ => query.len() }
+        if rel >= query.len() { return "" }
+        let vstart = rel + 4u64
+        let vend = query.len()
+        let k = vstart
+        let qb: [u8] = query
+        while k < query.len() {
+            let c = qb[k]
+            if c == 38u8 || c == 35u8 {
+                vend = k
+                break
+            }
+            k += 1
+        }
+        let decoded = percent_decode(query[vstart..vend])
+        if valid_http_url(decoded) { return decoded }
+        return ""
+    }
+    let decoded = percent_decode(rest)
+    if valid_http_url(decoded) { return decoded }
+    ""
+}
