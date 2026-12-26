@@ -205,6 +205,8 @@ fn rich_snapshot(dark: bool) -> artery.model.Snapshot {
             "",
         ),
     ]
+    downloads[2u64].source_kind = "Rakuten".clone()
+    downloads[2u64].header_names = ["Cookie".clone(), "Referer".clone(), "User-Agent".clone()]
     artery.model.Snapshot {
         downloads: downloads
         settings: settings
@@ -218,6 +220,35 @@ fn rich_snapshot(dark: bool) -> artery.model.Snapshot {
         speed_history: demo_history()
         engine_online: true
         version: 1u64
+        api_port: 17890u64
+        api_online: true
+        paired_extension: "Chrome · Artery Bridge".clone()
+        last_api_error: ""
+    }
+}
+
+/// Demo Rakuten Drive catalog used by the LinkPicker preview.
+pub fn demo_catalog() -> artery.rakuten.Catalog {
+    let files: Vec<artery.rakuten.CatalogFile> = [
+        artery.rakuten.CatalogFile { path: "Design/brand-kit-v2.zip".clone(), size: 184_549_376u64, key: "k1".clone() },
+        artery.rakuten.CatalogFile { path: "Video/interstellar-2014-2160p.mkv".clone(), size: 2_147_483_648u64, key: "k2".clone() },
+        artery.rakuten.CatalogFile { path: "Video/trailer-cut.mp4".clone(), size: 734_003_200u64, key: "k3".clone() },
+        artery.rakuten.CatalogFile { path: "Design/fonts/Inter.zip".clone(), size: 15_728_640u64, key: "k4".clone() },
+        artery.rakuten.CatalogFile { path: "Docs/README.txt".clone(), size: 1_048_576u64, key: "k5".clone() },
+        artery.rakuten.CatalogFile { path: "Docs/contract-2026.pdf".clone(), size: 52_428_800u64, key: "k6".clone() },
+        artery.rakuten.CatalogFile { path: "Design/mockups/screens.psd".clone(), size: 314_572_800u64, key: "k7".clone() },
+        artery.rakuten.CatalogFile { path: "Audio/theme.wav".clone(), size: 8_388_608u64, key: "k8".clone() },
+    ]
+    artery.rakuten.Catalog {
+        key: "01KXEQ10Y79O".clone()
+        transfer_id: "d4656f03-5292-49e5-93e0-6a1d3843ce78".clone()
+        user_id: "Us7YD8uX1ZRjOfZug3B5mTnWns23".clone()
+        server: "https://forest-sr01.sendycloud.com/cloud/service/transfer/".clone()
+        title: "Brand assets — Q4 handoff".clone()
+        total_files: 8u64
+        total_size: 3_458_203_648u64
+        expires_at: 1800730692u64
+        files: files
     }
 }
 
@@ -316,6 +347,22 @@ namespace artery.ui_preview.light
 pub fn main() -> u8 {
     provide { ui.WindowHost } {
         let s = artery.ui_preview.rich_state(false)
+        ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
+    }
+}
+
+/// Rakuten Drive LinkPicker with a demo catalog (first file selected).
+namespace artery.ui_preview.picker
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = artery.ui_preview.rich_state(true)
+        let url = "https://www.rakuten-drive.com/transfer/download/01KXEQ10Y79O"
+        s.snap.link_catalog = Option.Some(artery.ui_preview.demo_catalog())
+        s.snap.link_catalog_url = url.clone()
+        s.picker_url = url
+        s.dialog = .LinkPicker
+        s.picker_checked = [true, false, false, false, false, false, false, false]
         ui.app.run("Artery", 1200.0, 780.0, s, artery.ui_screen.draw, artery.ui_screen.update)
     }
 }

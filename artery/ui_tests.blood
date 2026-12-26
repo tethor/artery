@@ -721,3 +721,291 @@ test "list toolbar clears completed and retries failed" {
     assert w2.a11y.node(artery.ui_screen.id_clear_completed()) is .None
     assert w2.a11y.node(artery.ui_screen.id_retry_failed()) is .None
 }
+
+fn test_catalog() -> artery.rakuten.Catalog {
+    let files: Vec<artery.rakuten.CatalogFile> = [
+        artery.rakuten.CatalogFile { path: "docs/alpha.pdf".clone(), size: 1_048_576u64, key: "a".clone() },
+        artery.rakuten.CatalogFile { path: "video/beta.mkv".clone(), size: 2_097_152u64, key: "b".clone() },
+        artery.rakuten.CatalogFile { path: "docs/gamma.txt".clone(), size: 512_000u64, key: "c".clone() },
+    ]
+    artery.rakuten.Catalog {
+        key: "KEY".clone()
+        transfer_id: "t".clone()
+        user_id: "u".clone()
+        server: "https://s/".clone()
+        title: "Test transfer".clone()
+        total_files: 3u64
+        total_size: 3_657_728u64
+        expires_at: 1_800_730_692u64
+        files: files
+    }
+}
+
+test "rakuten transfer links resolve into the LinkPicker and emit AddResolved" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let url = "https://www.rakuten-drive.com/transfer/download/01KXEQ10Y79O"
+    assert artery.ui_screen.is_rakuten_transfer_url(url)
+    assert artery.ui_screen.is_rakuten_transfer_url("https://www.rakuten-drive.com/dl/01KXEQ10Y79O")
+    assert !artery.ui_screen.is_rakuten_transfer_url("https://example.com/file.zip")
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    app.new_url.set(url)
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .NewDownload
+    assert app.resolving && app.resolving_url == url
+    assert app.new_url.value == url
+    let c0 = artery.ui_screen.take_commands(mut app)
+    assert c0.len() == 1u64
+    match c0[0u64].clone() { .ResolveLink { url: u } => assert u == url, _ => assert false }
+    let .Some(start) = w.a11y.node(artery.ui_screen.id_new_start()) else { assert false; return }
+    assert (start.flags & ui.DISABLED) != 0u8
+
+    // Snapshot publishes the catalog for this URL -> LinkPicker opens with every file checked.
+    app.snap.link_catalog = Option.Some(test_catalog())
+    app.snap.link_catalog_url = url.clone()
+    app.snap.link_catalog_error = ""
+    artery.ui_screen.on_snapshot(mut app)
+    w.pending = .Rebuild { cause: .Msg }
+    assert app.dialog is .LinkPicker && !app.resolving
+    assert app.picker_checked.len() == 3u64
+    assert app.picker_checked[0u64] && app.picker_checked[1u64] && app.picker_checked[2u64]
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_picker_row(0u64)) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_picker_add()) is .Some(_)
+
+    // Search filters the rendered rows.
+    w.input_with(mut app, .Focus { id: artery.ui_screen.id_picker_search() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let change = ui.FieldChange { operation: .Paste, text: "beta", selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 } }
+    assert w.edit_field_with(mut app, artery.ui_screen.id_picker_search(), change, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.picker_search.value == "beta"
+    assert w.a11y.node(artery.ui_screen.id_picker_row(1u64)) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_picker_row(0u64)) is .None
+    app.picker_search.set("")
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+
+    // Select none, then pick files 0 and 2.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_picker_select_none() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert !app.picker_checked[0u64] && !app.picker_checked[1u64] && !app.picker_checked[2u64]
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_picker_row(0u64) }, artery.ui_screen.draw, on)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_picker_row(2u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.picker_checked[0u64] && !app.picker_checked[1u64] && app.picker_checked[2u64]
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_picker_add() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    let c1 = artery.ui_screen.take_commands(mut app)
+    assert c1.len() == 2u64
+    match c1[0u64].clone() {
+        .AddResolved { url: u, indices, dir, connections } => {
+            assert u == url
+            assert indices.len() == 2u64 && indices[0u64] == 0u64 && indices[1u64] == 2u64
+            assert dir == "D:\\Downloads"
+            assert connections == 8u64
+        }
+        _ => assert false
+    }
+    match c1[1u64].clone() { .ClearCatalog => (), _ => assert false }
+    assert app.toasts[app.toasts.len() - 1u64].title == "Added 2 downloads"
+}
+
+test "catalog helpers filter, select and summarize files" {
+    let cat = test_catalog()
+    let files = cat.files.clone()
+    let all = artery.ui_screen.filter_catalog(files.clone(), "")
+    assert all.len() == 3u64 && all[0u64] == 0u64 && all[2u64] == 2u64
+    let docs = artery.ui_screen.filter_catalog(files.clone(), "DOCS")
+    assert docs.len() == 2u64 && docs[0u64] == 0u64 && docs[1u64] == 2u64
+    let beta = artery.ui_screen.filter_catalog(files.clone(), "beta")
+    assert beta.len() == 1u64 && beta[0u64] == 1u64
+    assert artery.ui_screen.filter_catalog(files.clone(), "zzz").len() == 0u64
+
+    let checked: Vec<bool> = [true, false, true]
+    let idx = artery.ui_screen.selected_indices(files.clone(), checked)
+    assert idx.len() == 2u64 && idx[0u64] == 0u64 && idx[1u64] == 2u64
+    assert artery.ui_screen.selected_indices(files.clone(), [true]).len() == 1u64
+    let (cnt, bytes) = artery.ui_screen.catalog_selection_totals(files.clone(), checked)
+    assert cnt == 2u64 && bytes == 1_560_576u64
+    assert artery.ui_screen.catalog_summary(cat) == "3 files · 3.49 MB"
+    assert artery.ui_screen.expiry_hint(1_800_730_692u64) == "Expires 2027-01-23"
+    assert artery.ui_screen.expiry_hint(0u64) == ""
+}
+
+test "picker error state retries and cancel clears the catalog" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let url = "https://www.rakuten-drive.com/transfer/download/KEY123"
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    app.new_url.set(url)
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert artery.ui_screen.take_commands(mut app).len() == 1u64
+
+    app.snap.link_catalog_url = url.clone()
+    app.snap.link_catalog = .None
+    app.snap.link_catalog_error = "This transfer link has expired.".clone()
+    artery.ui_screen.on_snapshot(mut app)
+    w.pending = .Rebuild { cause: .Msg }
+    assert app.dialog is .LinkPicker
+    assert app.picker_error == "This transfer link has expired."
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_picker_retry()) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_picker_close()) is .Some(_)
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_picker_retry() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .NewDownload && app.resolving && app.picker_error == ""
+    let c = artery.ui_screen.take_commands(mut app)
+    assert c.len() == 1u64
+    match c[0u64].clone() { .ResolveLink { url: u } => assert u == url, _ => assert false }
+
+    // Re-publish the catalog and cancel: ClearCatalog is emitted and the dialog closes.
+    app.snap.link_catalog = Option.Some(test_catalog())
+    app.snap.link_catalog_error = ""
+    artery.ui_screen.on_snapshot(mut app)
+    w.pending = .Rebuild { cause: .Msg }
+    assert app.dialog is .LinkPicker
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_picker_cancel() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    let c2 = artery.ui_screen.take_commands(mut app)
+    assert c2.len() == 1u64
+    match c2[0u64].clone() { .ClearCatalog => (), _ => assert false }
+}
+
+test "multi-URL paste queues one command per link and honors headers" {
+    let urls = artery.ui_screen.parse_url_list("https://a.test/1.zip\nhttps://b.test/2.zip  https://a.test/1.zip\nftp://bad.test/x")
+    assert urls.len() == 2u64 && urls[0u64] == "https://a.test/1.zip" && urls[1u64] == "https://b.test/2.zip"
+    assert artery.ui_screen.parse_url_list("no links here").len() == 0u64
+    let many = ""
+    for i in 0..120u64 { many.push("https://x.test/${i} ") }
+    assert artery.ui_screen.parse_url_list(many).len() == 100u64
+
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(empty_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    app.new_url.set("https://a.test/1.zip\nhttps://b.test/2.zip")
+    app.new_ref.set("https://ref.test/")
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    let cmds = artery.ui_screen.take_commands(mut app)
+    assert cmds.len() == 2u64
+    match cmds[0u64].clone() {
+        .AddRequest { url, dir, connections, file_name, headers } => {
+            assert url == "https://a.test/1.zip"
+            assert dir == "D:\\Downloads"
+            assert connections == 8u64
+            assert file_name == ""
+            assert headers.len() == 1u64 && headers[0u64].name == "Referer" && headers[0u64].value == "https://ref.test/"
+        }
+        _ => assert false
+    }
+    match cmds[1u64].clone() {
+        .AddRequest { url, dir, connections, file_name, headers } => {
+            assert url == "https://b.test/2.zip"
+            assert dir == "D:\\Downloads"
+            assert connections == 8u64
+            assert file_name == ""
+            assert headers.len() == 1u64 && headers[0u64].name == "Referer"
+        }
+        _ => assert false
+    }
+    assert app.toasts[0u64].title == "Added 2 downloads"
+}
+
+test "pause all and resume all target the right statuses" {
+    let v: Vec<artery.model.DownloadView> = [
+        mk_dl(1u64, "a.zip", "h", .Queued, 100u64, 0u64, 4u64),
+        mk_dl(2u64, "b.zip", "h", .Connecting, 100u64, 0u64, 4u64),
+        mk_dl(3u64, "c.zip", "h", .Downloading, 100u64, 50u64, 4u64),
+        mk_dl(4u64, "d.zip", "h", .Paused, 100u64, 50u64, 4u64),
+        mk_dl(5u64, "e.zip", "h", .Completed, 100u64, 100u64, 4u64),
+        mk_dl(6u64, "f.zip", "h", .Failed, 100u64, 10u64, 4u64),
+        mk_dl(7u64, "g.zip", "h", .Cancelled, 100u64, 10u64, 4u64),
+    ]
+    let p = artery.ui_screen.pause_all_ids(v.clone())
+    assert p.len() == 3u64 && p[0u64] == 1u64 && p[1u64] == 2u64 && p[2u64] == 3u64
+    let r = artery.ui_screen.resume_all_ids(v.clone())
+    assert r.len() == 3u64 && r[0u64] == 4u64 && r[1u64] == 6u64 && r[2u64] == 7u64
+
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_pause_all()) is .Some(_)
+    assert w.a11y.node(artery.ui_screen.id_resume_all()) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_pause_all() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c1 = artery.ui_screen.take_commands(mut app)
+    assert c1.len() == 1u64
+    match c1[0u64].clone() { .Pause(id) => assert id == 1u64, _ => assert false }
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_resume_all() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c2 = artery.ui_screen.take_commands(mut app)
+    assert c2.len() == 2u64
+    match c2[0u64].clone() { .Resume(id) => assert id == 3u64, _ => assert false }
+    match c2[1u64].clone() { .Resume(id) => assert id == 4u64, _ => assert false }
+
+    let w2 = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let app2 = artery.ui_screen.initial(empty_snap())
+    let _ = w2.step_with(app2, mut sh, outline, artery.ui_screen.draw)
+    assert w2.a11y.node(artery.ui_screen.id_pause_all()) is .None
+    assert w2.a11y.node(artery.ui_screen.id_resume_all()) is .None
+}
+
+test "detail shows source chip, header names and a failed error box" {
+    assert artery.ui_screen.source_chip_label("Rakuten") == "Rakuten Drive"
+    assert artery.ui_screen.source_chip_label("Hls") == "HLS"
+    assert artery.ui_screen.source_chip_label("HLS") == "HLS"
+    assert artery.ui_screen.source_chip_label("Direct") == ""
+    assert artery.ui_screen.source_chip_label("") == ""
+    assert artery.ui_screen.headers_line(["Cookie", "Referer", "User-Agent"]) == "Custom headers: Cookie, Referer, User-Agent"
+    assert artery.ui_screen.headers_line([]) == ""
+    assert artery.ui_screen.clamp_text("short", 10u64) == "short"
+    assert artery.ui_screen.clamp_text("abcdefghij", 4u64) == "abcd…"
+
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row(3u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_detail_error()) is .Some(_)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row(2u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_detail_error()) is .None
+    app.snap.downloads[2u64].source_kind = "Rakuten".clone()
+    app.snap.downloads[2u64].header_names = ["Cookie".clone(), "Referer".clone()]
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_detail_primary()) is .Some(_)
+}
