@@ -31,6 +31,12 @@ pub fn run(cmds_q: std.sync.Shared<std.sync.Mutex<Vec<artery.model.Command>>>, s
             artery.ui_screen.apply_browse(mut state, picked)
             r.invalidate(ui.app.MAIN)
         }
+        if state.free_request is .Some(p) {
+            let path = p.clone()
+            let bytes = artery.sys.free_space(path)
+            artery.ui_screen.apply_free_space(mut state, path, bytes)
+            r.invalidate(ui.app.MAIN)
+        }
         if state.reveal_request is .Some(p) {
             let path = p.clone()
             let _ = artery.sys.reveal_file(path)

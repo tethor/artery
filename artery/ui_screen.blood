@@ -46,6 +46,8 @@ pub enum Msg {
     NewRef(ui.FieldChange)
     NewUa(ui.FieldChange)
     NewCookie(ui.FieldChange)
+    NewSha(ui.FieldChange)
+    NewLimit(u64)
     ToggleAdvanced
     NewConns(u64)
     SubmitNew
@@ -72,6 +74,7 @@ pub enum Msg {
     Resume(u64)
     Cancel(u64)
     Remove(u64)
+    SetLimit(u64, u64)
     ConfirmRemove
     Retry(u64)
     RetryFailed
@@ -118,6 +121,11 @@ pub struct UiState {
     pub new_ref: ui.TextField
     pub new_ua: ui.TextField
     pub new_cookie: ui.TextField
+    pub new_sha: ui.TextField
+    pub new_limit: u64
+    pub free_bytes: u64
+    pub free_dir: str
+    pub free_request: Option<str>
     pub browse_request: Option<BrowseTarget>
     pub new_conns: u64
     pub set_max: u64
@@ -261,48 +269,80 @@ pub fn id_detail_secondary(name: str) -> ui.Id {
     id_detail().child("actions").child("sec").child(name)
 }
 
+pub fn id_detail_checksum() -> ui.Id {
+    id_detail().child("dscroll").child("meta").child("m_sha").child("v")
+}
+
+pub fn id_detail_limit(label: str) -> ui.Id {
+    id_detail().child("actions").child("limit").child("limitseg").child("items").child(label)
+}
+
 fn dlg_new_root() -> ui.Id {
     ui.key("app").child("dlg_new")
 }
 
 pub fn id_new_url() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_url").child("url_row").child("url_in").child("url")
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_url").child("url_row").child("url_in").child("url")
 }
 
 pub fn id_new_paste() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_url").child("url_row").child("paste")
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_url").child("url_row").child("paste")
 }
 
 pub fn id_new_advanced() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_adv").child("adv_toggle")
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_adv").child("adv_toggle")
 }
 
 pub fn id_new_ref() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_adv").child("f_ref").child("ref")
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_adv").child("f_ref").child("ref")
 }
 
 pub fn id_new_ua() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_adv").child("f_ua").child("ua")
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_adv").child("f_ua").child("ua")
 }
 
 pub fn id_new_cookie() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_adv").child("f_cookie").child("cookie")
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_adv").child("f_cookie").child("cookie")
+}
+
+pub fn id_new_sha() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_adv").child("f_sha").child("sha")
+}
+
+pub fn id_new_limit(label: str) -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_adv").child("f_limit").child("limitseg").child("items").child(label)
+}
+
+pub fn id_new_free() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_dir").child("free_row").child("free")
+}
+
+pub fn id_new_sha_hint() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_adv").child("f_sha").child("sha_hint").child("t")
+}
+
+pub fn id_new_hls_hint() -> ui.Id {
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_url").child("hls_hint").child("t")
+}
+
+pub fn id_set_speed_hint() -> ui.Id {
+    dlg_set_root().child("center").child("panel").child("row_speed").child("d")
 }
 
 pub fn id_new_name() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_name").child("fname")
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_name").child("fname")
 }
 
 pub fn id_new_dir() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_dir").child("dir_row").child("dir_in").child("dir")
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_dir").child("dir_row").child("dir_in").child("dir")
 }
 
 pub fn id_new_browse() -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("f_dir").child("dir_row").child("browse")
+    dlg_new_root().child("center").child("panel").child("nbody").child("f_dir").child("dir_row").child("browse")
 }
 
 pub fn id_new_conns(label: str) -> ui.Id {
-    dlg_new_root().child("center").child("panel").child("conns_row").child("conns").child("items").child(label)
+    dlg_new_root().child("center").child("panel").child("nbody").child("conns_row").child("conns").child("items").child(label)
 }
 
 pub fn id_new_start() -> ui.Id {
@@ -326,7 +366,7 @@ pub fn id_set_conns(label: str) -> ui.Id {
 }
 
 pub fn id_set_speed(label: str) -> ui.Id {
-    dlg_set_root().child("center").child("panel").child("row_speed").child("speedseg").child("items").child(label)
+    dlg_set_root().child("center").child("panel").child("row_speed").child("head").child("speedseg").child("items").child(label)
 }
 
 pub fn id_set_clipboard() -> ui.Id {
@@ -502,6 +542,78 @@ fn url_invalid(raw: str) -> bool {
 /// True when `url` is a Rakuten Drive transfer link (`/transfer/download/<KEY>`, `/dl/<KEY>`).
 pub fn is_rakuten_transfer_url(url: str) -> bool {
     artery.rakuten.parse_transfer_url(url).len() > 0u64
+}
+
+/// True when the URL's path (query/fragment ignored, case-insensitive) ends with `.m3u8`.
+pub fn is_hls_url(url: str) -> bool {
+    let u = trim(url)
+    let cut = u.len
+    let q = std.text.find(u, "?") catch { _ => u.len }
+    let h = std.text.find(u, "#") catch { _ => u.len }
+    if q < cut { cut = q }
+    if h < cut { cut = h }
+    let path = lower_ascii(u[0..cut])
+    if path.len < 5u64 { return false }
+    path[path.len - 5u64..path.len] == ".m3u8"
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+/// Normalized lowercase SHA-256 expectation: 64 hex chars, or "" when blank or invalid.
+pub fn parse_sha256(raw: str) -> str {
+    let t = trim(raw)
+    if t.len != 64u64 { return "" }
+    let bytes: [u8] = t
+    for i in 0..64u64 {
+        if !is_hex_digit(bytes[i]) { return "" }
+    }
+    lower_ascii(t)
+}
+
+/// True when the SHA-256 field holds a valid 64-character hex digest (blank is "not set").
+pub fn sha256_valid(raw: str) -> bool {
+    parse_sha256(raw).len == 64u64
+}
+
+/// True when the SHA-256 field has text that is not a valid 64-character hex digest.
+pub fn sha256_invalid(raw: str) -> bool {
+    trim(raw).len > 0u64 && !sha256_valid(raw)
+}
+
+/// Human label for the destination volume's free space; "" when unknown (0).
+pub fn free_space_label(bytes: u64) -> str {
+    if bytes == 0u64 { return "" }
+    "${artery.ui_theme.fmt_bytes(bytes)} free"
+}
+
+/// Segmented index (0 = Off, 1 = 1 MB/s, 2 = 5 MB/s, 3 = 10 MB/s) for a job's speed cap.
+pub fn detail_limit_choice(kbps: u64) -> u64 {
+    speed_index(kbps)
+}
+
+fn is_terminal_status(st: artery.model.Status) -> bool {
+    st is .Completed || st is .Failed || st is .Cancelled
+}
+
+/// Directory the New download dialog is currently targeting (typed path or settings default).
+fn new_dialog_dir(s: UiState) -> str {
+    let d = trim(s.new_dir.value)
+    if d.len > 0u64 { d } else { s.snap.settings.dir.clone() }
+}
+
+fn request_free_space(mut s: UiState) {
+    let dir = new_dialog_dir(s)
+    if dir.len > 0u64 { s.free_request = .Some(dir) }
+}
+
+/// Records the destination volume's free bytes for `path` (called by `artery.ui` after
+/// `artery.sys.free_space`); 0 means unknown and hides the hint.
+pub fn apply_free_space(mut s: UiState, path: str, bytes: u64) {
+    s.free_request = .None
+    s.free_dir = path.clone()
+    s.free_bytes = bytes
 }
 
 /// Indices of catalog files whose path matches `query` (case-insensitive; empty query keeps all).
@@ -798,6 +910,11 @@ pub fn initial(move snap: artery.model.Snapshot) -> UiState {
         new_ref: ui.TextField {}
         new_ua: ui.TextField {}
         new_cookie: ui.TextField {}
+        new_sha: ui.TextField {}
+        new_limit: 0u64
+        free_bytes: 0u64
+        free_dir: ""
+        free_request: .None
         browse_request: .None
         new_conns: 2u64
         set_max: concurrent_index(max_c)
@@ -954,6 +1071,11 @@ pub fn on_clipboard(mut s: UiState, text: str) -> bool {
     s.new_ref.set("")
     s.new_ua.set("")
     s.new_cookie.set("")
+    s.new_sha.set("")
+    s.new_limit = 0u64
+    s.free_bytes = 0u64
+    s.free_dir = ""
+    request_free_space(mut s)
     if s.snap.settings.notify {
         add_toast(mut s, "Link copied from clipboard", url, .Info)
     }
@@ -967,7 +1089,10 @@ pub fn apply_browse(mut s: UiState, picked: Option<str>) {
     if picked is .Some(path) {
         if path.len > 0u64 {
             match s.browse_request {
-                .Some(.NewDir) => s.new_dir.set(path),
+                .Some(.NewDir) => {
+                    s.new_dir.set(path)
+                    request_free_space(mut s)
+                },
                 .Some(.SetDir) => s.set_dir.set(path),
                 .None => (),
             }
@@ -1003,6 +1128,19 @@ fn add_cmd_for(s: UiState, url: str, file_name: str) -> artery.model.Command {
     let final_dir = if dir.len > 0u64 { dir } else { s.snap.settings.dir.clone() }
     let conns = conn_from_index(s.new_conns)
     let hs = headers_of(s)
+    let sha = parse_sha256(s.new_sha.value)
+    let limit = speed_from_index(s.new_limit)
+    if sha.len > 0u64 || limit > 0u64 {
+        return artery.model.Command.AddChecked {
+            url: url.clone()
+            dir: final_dir
+            connections: conns
+            file_name: file_name.clone()
+            headers: hs
+            sha256: sha
+            speed_limit_kbps: limit
+        }
+    }
     if hs.len() > 0u64 {
         return artery.model.Command.AddRequest { url: url.clone(), dir: final_dir, connections: conns, file_name: file_name.clone(), headers: hs }
     }
@@ -1113,6 +1251,11 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.new_ref.set("")
             s.new_ua.set("")
             s.new_cookie.set("")
+            s.new_sha.set("")
+            s.new_limit = 0u64
+            s.free_bytes = 0u64
+            s.free_dir = ""
+            request_free_space(mut s)
             s.new_conns = conn_index(s.snap.settings.connections)
             cmds.focus(id_new_url())
         }
@@ -1150,6 +1293,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .NewDir(change) => {
             let _ = s.new_dir.apply_change(change)
+            request_free_space(mut s)
         }
         .BrowseNewDir => s.browse_request = .Some(.NewDir)
         .PasteUrl => s.paste_request = true
@@ -1162,9 +1306,14 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .NewCookie(change) => {
             let _ = s.new_cookie.apply_change(change)
         }
+        .NewSha(change) => {
+            let _ = s.new_sha.apply_change(change)
+        }
+        .NewLimit(i) => s.new_limit = i
         .ToggleAdvanced => s.new_advanced = !s.new_advanced
         .NewConns(i) => s.new_conns = i
         .SubmitNew => {
+            if sha256_invalid(s.new_sha.value) { return }
             let urls = parse_url_list(s.new_url.value)
             if urls.len() == 0u64 { return }
             // Single Rakuten Drive transfer link: resolve the catalog first and open the LinkPicker.
@@ -1187,6 +1336,8 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.new_ref.set("")
             s.new_ua.set("")
             s.new_cookie.set("")
+            s.new_sha.set("")
+            s.new_limit = 0u64
             if n == 1u64 {
                 add_toast(mut s, "Added to queue", detail_src, .Ok)
             } else {
@@ -1243,6 +1394,7 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.picker_error = ""
                 s.dialog = .NewDownload
                 s.new_url.set(u.clone())
+                request_free_space(mut s)
                 s.pending.push(artery.model.Command.ResolveLink { url: u })
             }
         }
@@ -1300,6 +1452,13 @@ pub fn update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Resume(id) => s.pending.push(artery.model.Command.Resume(id))
         .Cancel(id) => s.pending.push(artery.model.Command.Cancel(id))
         .Remove(id) => request_remove(mut s, id)
+        .SetLimit(id, kbps) => {
+            if find_index(s, id) is .Some(ix) {
+                if !is_terminal_status(s.snap.downloads[ix].status) {
+                    s.pending.push(artery.model.Command.SetSpeedLimit { id: id, kbps: kbps })
+                }
+            }
+        }
         .ConfirmRemove => {
             if s.dialog is .ConfirmRemove {
                 let id = s.confirm_remove_id
@@ -1490,7 +1649,7 @@ fn draw_sidebar(s: UiState, mut v: ui.View<Msg>) {
         v.spacer("grow", .Fixed { pt: 1.0 }, .Fill)
         v.col("appearance", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
             artery.ui_theme.text(mut v, "lbl", "Appearance", 11.3, ui.FACE_MEDIUM, p.muted)
-            artery.ui_theme.segmented(mut v, "theme_seg", ["Dark", "Light"], if s.dark { 0u64 } else { 1u64 }, 196.0, 30.0, p, |i| Msg.ToggleTheme(i == 1u64))
+            artery.ui_theme.segmented(mut v, "theme_seg", ["Dark", "Light"], if s.dark { 0u64 } else { 1u64 }, 196.0, 30.0, p, false, |i| Msg.ToggleTheme(i == 1u64))
         })
         v.spacer("gap2", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
         let eng_st = v.style(ui.Style {
@@ -1981,6 +2140,10 @@ fn draw_empty(s: UiState, p: artery.ui_theme.Palette, mut v: ui.View<Msg>) {
 // Detail panel
 // ---------------------------------------------------------------------------
 
+fn job_limit_kbps(d: artery.model.DownloadView) -> u64 {
+    d.speed_limit_kbps
+}
+
 fn meta_row<M>(mut v: ui.View<M>, key: str, label: str, value: str, p: artery.ui_theme.Palette) {
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }, |mut v| {
         artery.ui_theme.text_line(mut v, "l", label, 11.8, ui.FACE_REGULAR, p.subtle, .Fixed { pt: 76.0 })
@@ -2017,7 +2180,7 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
     let completed = st is .Completed
     let failed = st is .Failed || st is .Cancelled
     v.col("detail", ui.Box { style: card_st, w: .Fixed { pt: 320.0 }, h: .Fill }) { mut v =>
-        v.scroll("dscroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 6.0 }, gap: 10.0 }) { mut v =>
+        v.scroll("dscroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 6.0 }, gap: 8.0 }) { mut v =>
             v.row("dhead", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
                 artery.ui_theme.file_tile(mut v, "tile", d.file_name, 36.0, p)
                 artery.ui_theme.badge(mut v, "badge", status_label(st), status_tone(st), p, true)
@@ -2041,7 +2204,7 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
                 }
             })
             // Big progress
-            v.col("prog", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+            v.col("prog", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                 v.row("prow", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Baseline }, |mut v| {
                     artery.ui_theme.text_tab(mut v, "pct", pct, 28.0, ui.FACE_SEMIBOLD, p.text)
                     let of: str = if d.total > 0u64 { "of ${artery.ui_theme.fmt_bytes(d.total)}" } else { "size unknown" }
@@ -2074,7 +2237,7 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
                     artery.ui_theme.text_spaced(mut v, "l", "TRANSFER SPEED", 10.2, ui.FACE_SEMIBOLD, p.subtle)
                     artery.ui_theme.text_tab(mut v, "r", artery.ui_theme.fmt_speed(d.speed_bps), 11.2, ui.FACE_MEDIUM, if running { p.accent_text } else { p.muted })
                 })
-                sparkline(mut v, "chart", s.hist.clone(), 288.0, 48.0, p)
+                sparkline(mut v, "chart", s.hist.clone(), 288.0, 40.0, p)
             })
             // Connections
             let segs = d.segments.clone()
@@ -2108,9 +2271,16 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
             })
             artery.ui_theme.hline(mut v, "d1", p.border)
             // Metadata
-            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
                 meta_row(mut v, "m_url", "URL", d.url, p)
                 meta_row(mut v, "m_path", "Saved to", d.path, p)
+                if d.checksum.len > 0u64 {
+                    v.col("m_sha", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        artery.ui_theme.text_spaced(mut v, "l", "SHA-256", 10.0, ui.FACE_SEMIBOLD, p.subtle)
+                        let sst = v.style(ui.Style { font: ui.Font.sized(11.2, ui.FACE_REGULAR), color: .Some(p.text) })
+                        v.text_box("v", d.checksum.clone(), .Fill, .Hug, sst)
+                    })
+                }
                 meta_pair(mut v, "m_pair1", "Size", if d.total > 0u64 { artery.ui_theme.fmt_bytes(d.total) } else { "Unknown" }, "Added", artery.ui_theme.fmt_relative(s.now_ms, d.added_ms), p)
                 meta_pair(mut v, "m_pair2", "Connections", "${d.connections}", "Resumable", if d.resumable { "Yes" } else { "No" }, p)
             })
@@ -2120,8 +2290,8 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
         v.col("actions", ui.Box {
             w: .Fill
             h: .Hug
-            gap: 8.0
-            pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 14.0 }
+            gap: 6.0
+            pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 10.0 }
         }) { mut v =>
             if st is .Failed && d.error.len > 0u64 {
                 let err_st = v.style(ui.Style {
@@ -2136,6 +2306,12 @@ fn draw_detail(s: UiState, d: artery.model.DownloadView, p: artery.ui_theme.Pale
                     v.text_box("msg", clamp_text(d.error.clone(), 240u64), .Fill, .Hug, tst)
                 })
             }
+            let terminal = is_terminal_status(st)
+            let lim_kbps = job_limit_kbps(d)
+            v.row("limit", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }, |mut v| {
+                artery.ui_theme.text(mut v, "l", "Limit", 11.2, ui.FACE_MEDIUM, p.subtle)
+                artery.ui_theme.segmented(mut v, "limitseg", ["Off", "1 MB/s", "5 MB/s", "10 MB/s"], detail_limit_choice(lim_kbps), 250.0, 28.0, p, terminal, |i| Msg.SetLimit(d.id, speed_from_index(i)))
+            })
             if completed {
                 artery.ui_theme.button_wide(mut v, "primary", "Open file", .File, .Primary, .Md, p, false, Msg.OpenFile(d.id))
             } else if failed {
@@ -2191,17 +2367,18 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                 shadow_dy: 16.0
                 shadow_alpha: if p.dark { 0.55 } else { 0.22 }
             })
-            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 480.0 }, h: .Hug, pad: ui.Insets.all(24.0), gap: 14.0 }) { mut v =>
+            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 480.0 }, h: if s.new_advanced { .Fixed { pt: 720.0 } } else { .Hug }, pad: ui.Insets.all(24.0), gap: 12.0 }) { mut v =>
                 v.describe_dialog()
                 v.on_click(Msg.Noop)
                 v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseDialog)
                 v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
                     v.col("ht", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
                         artery.ui_theme.text(mut v, "title", "New download", 18.0, ui.FACE_SEMIBOLD, p.text)
-                        artery.ui_theme.text(mut v, "sub", "Paste a direct link. Artery splits the file across parallel connections.", 12.2, ui.FACE_REGULAR, p.muted)
+                        artery.ui_theme.text(mut v, "sub", "Paste a link or HLS playlist. Artery splits the file across parallel connections.", 12.2, ui.FACE_REGULAR, p.muted)
                     })
                     artery.ui_theme.icon_button(mut v, "x", "Close dialog", .Close, 28.0, 15.0, p.muted, p, Msg.CloseDialog)
                 })
+                v.scroll("nbody", ui.Box { w: .Fill, h: if s.new_advanced { .Fill } else { .Hug }, gap: 12.0 }) { mut v =>
                 // URL
                 v.col("f_url", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     field_label(mut v, "URL", p)
@@ -2213,7 +2390,10 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                     })
                     v.row("hint", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 5.0, align: .Center }, |mut v| {
                         let urls = parse_url_list(s.new_url.value)
-                        if url_invalid(s.new_url.value) {
+                        if sha256_invalid(s.new_sha.value) {
+                            artery.ui_theme.icon(mut v, "ic", .Alert, 12.5, p.danger_text)
+                            artery.ui_theme.text(mut v, "t", "SHA-256 must be 64 hex characters", 11.5, ui.FACE_MEDIUM, p.danger_text)
+                        } else if url_invalid(s.new_url.value) {
                             artery.ui_theme.icon(mut v, "ic", .Alert, 12.5, p.danger_text)
                             artery.ui_theme.text(mut v, "t", "Enter a full URL starting with http:// or https://", 11.5, ui.FACE_MEDIUM, p.danger_text)
                         } else if urls.len() > 1u64 {
@@ -2229,6 +2409,13 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                             artery.ui_theme.text(mut v, "t", "Must start with http:// or https:// — paste one or more links", 11.5, ui.FACE_REGULAR, p.subtle)
                         }
                     })
+                    let hurls = parse_url_list(s.new_url.value)
+                    if hurls.len() == 1u64 && is_hls_url(hurls[0u64]) {
+                        v.row("hls_hint", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 5.0, align: .Center }, |mut v| {
+                            artery.ui_theme.icon(mut v, "ic", .Activity, 12.5, p.info_text)
+                            artery.ui_theme.text(mut v, "t", "HLS stream — recorded segment by segment (VOD or live)", 11.5, ui.FACE_REGULAR, p.info_text)
+                        })
+                    }
                 })
                 if s.resolving {
                     let res_st = v.style(ui.Style {
@@ -2268,6 +2455,14 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                         })
                         artery.ui_theme.button_icon(mut v, "browse", "Browse", .Folder, .Secondary, .Md, p, false, Msg.BrowseNewDir)
                     })
+                    let cur_dir = new_dialog_dir(s)
+                    let free_txt = if s.free_dir == cur_dir { free_space_label(s.free_bytes) } else { "".clone() }
+                    if free_txt.len > 0u64 {
+                        v.row("free_row", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, gap: 5.0, align: .Center }, |mut v| {
+                            artery.ui_theme.icon(mut v, "ic", .Folder, 11.5, p.subtle)
+                            artery.ui_theme.text(mut v, "free", free_txt, 11.4, ui.FACE_REGULAR, p.subtle)
+                        })
+                    }
                 })
                 // Connections
                 v.row("conns_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
@@ -2275,7 +2470,7 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                         artery.ui_theme.text(mut v, "t", "Connections", 12.6, ui.FACE_MEDIUM, p.text)
                         artery.ui_theme.text(mut v, "d", "Parallel segments per download", 11.5, ui.FACE_REGULAR, p.muted)
                     })
-                    artery.ui_theme.segmented(mut v, "conns", ["1", "4", "8", "16"], s.new_conns, 196.0, 32.0, p, |i| Msg.NewConns(i))
+                    artery.ui_theme.segmented(mut v, "conns", ["1", "4", "8", "16"], s.new_conns, 196.0, 32.0, p, false, |i| Msg.NewConns(i))
                 })
                 // Advanced request headers (collapsible)
                 v.col("f_adv", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
@@ -2293,23 +2488,49 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                         v.on_click(Msg.ToggleAdvanced)
                         artery.ui_theme.icon(mut v, "chev", if s.new_advanced { .ChevronDown } else { .ChevronRight }, 13.0, p.muted)
                         artery.ui_theme.text(mut v, "t", "Advanced", 12.4, ui.FACE_MEDIUM, p.text)
-                        artery.ui_theme.text(mut v, "h", "Referer, User-Agent, Cookie", 11.4, ui.FACE_REGULAR, p.subtle)
+                        artery.ui_theme.text(mut v, "h", "Headers, SHA-256, speed limit", 11.4, ui.FACE_REGULAR, p.subtle)
                     })
                     if s.new_advanced {
-                        v.col("f_ref", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        artery.ui_theme.text_spaced(mut v, "h_headers", "REQUEST HEADERS", 10.0, ui.FACE_SEMIBOLD, p.subtle)
+                        v.col("f_ref", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
                             field_label(mut v, "Referer", p)
                             artery.ui_theme.input(mut v, "ref", "https://example.com/page", s.new_ref, p, false, |move c| Msg.NewRef(move c))
                         })
-                        v.col("f_ua", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.col("f_ua", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
                             field_label(mut v, "User-Agent", p)
                             artery.ui_theme.input(mut v, "ua", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", s.new_ua, p, false, |move c| Msg.NewUa(move c))
                         })
-                        v.col("f_cookie", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.col("f_cookie", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
                             field_label(mut v, "Cookie", p)
                             artery.ui_theme.input(mut v, "cookie", "name=value; other=value", s.new_cookie, p, false, |move c| Msg.NewCookie(move c))
                         })
+                        artery.ui_theme.text_spaced(mut v, "h_integrity", "INTEGRITY & SPEED", 10.0, ui.FACE_SEMIBOLD, p.subtle)
+                        v.col("f_sha", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                            field_label(mut v, "SHA-256 (optional)", p)
+                            artery.ui_theme.input(mut v, "sha", "64 hex characters", s.new_sha, p, sha256_invalid(s.new_sha.value), |move c| Msg.NewSha(move c))
+                            v.row("sha_hint", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, gap: 5.0, align: .Center }, |mut v| {
+                                if sha256_invalid(s.new_sha.value) {
+                                    artery.ui_theme.icon(mut v, "ic", .Alert, 12.0, p.danger_text)
+                                    artery.ui_theme.text(mut v, "t", "SHA-256 must be 64 hex characters", 11.4, ui.FACE_MEDIUM, p.danger_text)
+                                } else if sha256_valid(s.new_sha.value) {
+                                    artery.ui_theme.icon(mut v, "ic", .CheckCircle, 12.0, p.ok_text)
+                                    artery.ui_theme.text(mut v, "t", "SHA-256 will be verified after the download", 11.4, ui.FACE_REGULAR, p.ok_text)
+                                } else {
+                                    artery.ui_theme.text(mut v, "t", "Optional — verified after the file finishes", 11.4, ui.FACE_REGULAR, p.subtle)
+                                }
+                            })
+                        })
+                        v.col("f_limit", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                            v.row("lhead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                field_label(mut v, "Speed limit", p)
+                                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                                artery.ui_theme.text_tab(mut v, "hint", "Default uses the global cap", 11.4, ui.FACE_REGULAR, p.subtle)
+                            })
+                            artery.ui_theme.segmented(mut v, "limitseg", ["Default", "1 MB/s", "5 MB/s", "10 MB/s"], s.new_limit, 432.0, 32.0, p, false, |i| Msg.NewLimit(i))
+                        })
                     }
                 })
+                }
                 artery.ui_theme.hline(mut v, "div", p.border)
                 let foot_urls = parse_url_list(s.new_url.value)
                 let start_label: str = if s.resolving {
@@ -2323,7 +2544,7 @@ fn draw_new_dialog(s: UiState, mut v: ui.View<Msg>) {
                 }
                 v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
                     artery.ui_theme.button(mut v, "cancel", "Cancel", .Secondary, .Md, p, s.resolving, Msg.CloseDialog)
-                    artery.ui_theme.button_icon(mut v, "start", start_label, .Download, .Primary, .Md, p, s.resolving || foot_urls.len() == 0u64, Msg.SubmitNew)
+                    artery.ui_theme.button_icon(mut v, "start", start_label, .Download, .Primary, .Md, p, s.resolving || foot_urls.len() == 0u64 || sha256_invalid(s.new_sha.value), Msg.SubmitNew)
                 })
             }
         }
@@ -2366,21 +2587,21 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                         artery.ui_theme.text(mut v, "t", "Max concurrent downloads", 12.6, ui.FACE_MEDIUM, p.text)
                         artery.ui_theme.text(mut v, "d", "Transfers allowed to run at once", 11.5, ui.FACE_REGULAR, p.muted)
                     })
-                    artery.ui_theme.segmented(mut v, "maxseg", ["1", "2", "3", "4", "6", "8"], s.set_max, 232.0, 32.0, p, |i| Msg.SetMax(i))
+                    artery.ui_theme.segmented(mut v, "maxseg", ["1", "2", "3", "4", "6", "8"], s.set_max, 232.0, 32.0, p, false, |i| Msg.SetMax(i))
                 })
-                v.row("row_speed", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                    v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.col("row_speed", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                         artery.ui_theme.text(mut v, "t", "Speed limit", 12.6, ui.FACE_MEDIUM, p.text)
-                        artery.ui_theme.text(mut v, "d", "Cap total download bandwidth", 11.5, ui.FACE_REGULAR, p.muted)
+                        artery.ui_theme.segmented(mut v, "speedseg", ["Unlimited", "1 MB/s", "5 MB/s", "10 MB/s"], s.set_speed, 280.0, 32.0, p, false, |i| Msg.SetSpeed(i))
                     })
-                    artery.ui_theme.segmented(mut v, "speedseg", ["Unlimited", "1 MB/s", "5 MB/s", "10 MB/s"], s.set_speed, 280.0, 32.0, p, |i| Msg.SetSpeed(i))
+                    artery.ui_theme.text_line(mut v, "d", "Global cap; per-task limits are set per download.", 11.5, ui.FACE_REGULAR, p.muted, .Fill)
                 })
                 v.row("row_conn", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                     v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
                         artery.ui_theme.text(mut v, "t", "Default connections", 12.6, ui.FACE_MEDIUM, p.text)
                         artery.ui_theme.text(mut v, "d", "Parallel segments for new downloads", 11.5, ui.FACE_REGULAR, p.muted)
                     })
-                    artery.ui_theme.segmented(mut v, "connseg", ["1", "4", "8", "16"], s.set_conns, 196.0, 32.0, p, |i| Msg.SetConns(i))
+                    artery.ui_theme.segmented(mut v, "connseg", ["1", "4", "8", "16"], s.set_conns, 196.0, 32.0, p, false, |i| Msg.SetConns(i))
                 })
                 v.col("f_dir", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     field_label(mut v, "Download folder", p)
@@ -2396,7 +2617,7 @@ fn draw_settings_dialog(s: UiState, mut v: ui.View<Msg>) {
                         artery.ui_theme.text(mut v, "t", "Theme", 12.6, ui.FACE_MEDIUM, p.text)
                         artery.ui_theme.text(mut v, "d", "Appearance of the Artery window", 11.5, ui.FACE_REGULAR, p.muted)
                     })
-                    artery.ui_theme.segmented(mut v, "themeseg", ["Dark", "Light"], if s.set_dark { 0u64 } else { 1u64 }, 196.0, 32.0, p, |i| Msg.SetTheme(i == 1u64))
+                    artery.ui_theme.segmented(mut v, "themeseg", ["Dark", "Light"], if s.set_dark { 0u64 } else { 1u64 }, 196.0, 32.0, p, false, |i| Msg.SetTheme(i == 1u64))
                 })
                 v.row("row_clipboard", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                     v.col("cl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {

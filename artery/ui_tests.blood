@@ -1009,3 +1009,236 @@ test "detail shows source chip, header names and a failed error box" {
     let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
     assert w.a11y.node(artery.ui_screen.id_detail_primary()) is .Some(_)
 }
+
+test "HLS URL detection, SHA-256 parsing and free-space formatting" {
+    assert artery.ui_screen.is_hls_url("https://cdn.example.com/live/stream.m3u8")
+    assert artery.ui_screen.is_hls_url("https://cdn.example.com/live/STREAM.M3U8?token=abc")
+    assert artery.ui_screen.is_hls_url("https://cdn.example.com/live/stream.m3u8#frag")
+    assert !artery.ui_screen.is_hls_url("https://cdn.example.com/video.mp4")
+    assert !artery.ui_screen.is_hls_url("https://cdn.example.com/live/stream.m3u8/extra")
+    assert !artery.ui_screen.is_hls_url("https://cdn.example.com/?file=stream.m3u8")
+    assert !artery.ui_screen.is_hls_url("")
+
+    let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    let up = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"
+    assert artery.ui_screen.parse_sha256(hex) == hex
+    assert artery.ui_screen.parse_sha256("  ${up}  ") == hex
+    assert artery.ui_screen.parse_sha256("") == ""
+    assert artery.ui_screen.parse_sha256("abc123") == ""
+    assert artery.ui_screen.parse_sha256(hex[0..63]) == ""
+    let bad = "${hex[0..63]}g"
+    assert artery.ui_screen.parse_sha256(bad) == ""
+    assert artery.ui_screen.sha256_valid(hex)
+    assert artery.ui_screen.sha256_valid(up)
+    assert !artery.ui_screen.sha256_valid("abc")
+    assert !artery.ui_screen.sha256_invalid("")
+    assert !artery.ui_screen.sha256_invalid(hex)
+    assert artery.ui_screen.sha256_invalid("abc")
+    assert artery.ui_screen.sha256_invalid(bad)
+
+    assert artery.ui_screen.free_space_label(0u64) == ""
+    assert artery.ui_screen.free_space_label(536_870_912_000u64) == "500 GB free"
+    assert artery.ui_screen.detail_limit_choice(0u64) == 0u64
+    assert artery.ui_screen.detail_limit_choice(1024u64) == 1u64
+    assert artery.ui_screen.detail_limit_choice(5120u64) == 2u64
+    assert artery.ui_screen.detail_limit_choice(10240u64) == 3u64
+    assert artery.ui_screen.detail_limit_choice(2048u64) == 1u64
+}
+
+test "new download requests destination free space and hides unknown values" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.free_bytes == 0u64 && app.free_request is .None
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let req = if app.free_request is .Some(r) { r.clone() } else { "".clone() }
+    assert req == "D:\\Downloads"
+    artery.ui_screen.apply_free_space(mut app, req, 536_870_912_000u64)
+    assert app.free_request is .None && app.free_bytes == 536_870_912_000u64
+    assert app.free_dir == "D:\\Downloads"
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_new_free()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_new_free()), "500 GB free")
+
+    // Changing the folder requests fresh free space and hides the stale value until applied.
+    let change = ui.FieldChange { operation: .Paste, text: "E:\\Media", selection: ui.FieldSelection { anchor: 12u64, caret: 0u64 } }
+    w.input_with(mut app, .Focus { id: artery.ui_screen.id_new_dir() }, artery.ui_screen.draw, on)
+    assert w.edit_field_with(mut app, artery.ui_screen.id_new_dir(), change, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.new_dir.value == "E:\\Media"
+    assert app.free_request is .Some("E:\\Media")
+    assert w.a11y.node(artery.ui_screen.id_new_free()) is .None
+    artery.ui_screen.apply_free_space(mut app, "E:\\Media", 0u64)
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.free_request is .None && app.free_bytes == 0u64
+    assert w.a11y.node(artery.ui_screen.id_new_free()) is .None
+}
+
+test "AddChecked builder covers sha256, per-task limit and headers" {
+    let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    let up = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"
+    let app = artery.ui_screen.initial(empty_snap())
+    app.new_url.set("https://example.com/a.zip")
+    app.new_dir.set("D:\\Downloads")
+    app.new_sha.set(up)
+    app.new_limit = 2u64
+    app.new_ref.set("https://example.com/page")
+    let .Some(cmd) = artery.ui_screen.build_add(app) else { assert false; return }
+    match cmd {
+        .AddChecked { url, dir, connections, file_name, headers, sha256, speed_limit_kbps } => {
+            assert url == "https://example.com/a.zip"
+            assert dir == "D:\\Downloads"
+            assert connections == 8u64
+            assert file_name == ""
+            assert headers.len() == 1u64 && headers[0u64].name == "Referer" && headers[0u64].value == "https://example.com/page"
+            assert sha256 == hex
+            assert speed_limit_kbps == 5120u64
+        }
+        _ => assert false
+    }
+
+    // Limit alone applies to every pasted link.
+    let app2 = artery.ui_screen.initial(empty_snap())
+    app2.new_url.set("https://a.test/1.zip https://b.test/2.zip")
+    app2.new_dir.set("D:\\Downloads")
+    app2.new_limit = 3u64
+    let cmds = artery.ui_screen.build_adds(app2)
+    assert cmds.len() == 2u64
+    for i in 0..cmds.len() {
+        match cmds[i].clone() {
+            .AddChecked { url, dir, connections, file_name, headers, sha256, speed_limit_kbps } => {
+                assert url == (if i == 0u64 { "https://a.test/1.zip" } else { "https://b.test/2.zip" })
+                assert dir == "D:\\Downloads" && connections == 8u64 && file_name == ""
+                assert headers.len() == 0u64
+                assert sha256 == ""
+                assert speed_limit_kbps == 10240u64
+            }
+            _ => assert false
+        }
+    }
+
+    // Neither sha256 nor limit keeps the plain Add command.
+    let app3 = artery.ui_screen.initial(empty_snap())
+    app3.new_url.set("https://example.com/plain.zip")
+    app3.new_dir.set("D:\\Downloads")
+    let .Some(plain) = artery.ui_screen.build_add(app3) else { assert false; return }
+    match plain { .Add { url, .. } => assert url == "https://example.com/plain.zip", _ => assert false }
+}
+
+test "new download validates SHA-256, shows HLS hint and emits AddChecked" {
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(empty_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let hls = "https://cdn.example.com/live/stream.m3u8?token=abc"
+    let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    type_into(mut w, mut app, artery.ui_screen.id_new_url(), hls)
+    assert w.a11y.node(artery.ui_screen.id_new_hls_hint()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_new_hls_hint()), "recorded segment by segment (VOD or live)")
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_advanced() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    // Scroll the dialog body so the integrity/speed fields are on screen.
+    w.input_with(mut app, .Wheel { x: 600.0, y: 420.0, dy: 360.0 }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    type_into(mut w, mut app, artery.ui_screen.id_new_sha(), "abc123")
+    assert app.new_sha.value == "abc123" && artery.ui_screen.sha256_invalid(app.new_sha.value)
+    let .Some(start) = w.a11y.node(artery.ui_screen.id_new_start()) else { assert false; return }
+    assert (start.flags & ui.DISABLED) != 0u8
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_new_sha_hint()), "SHA-256 must be 64 hex characters")
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .NewDownload
+    assert artery.ui_screen.take_commands(mut app).len() == 0u64
+
+    // Replace the invalid digest with a valid one and pick a 5 MB/s task limit.
+    let change = ui.FieldChange { operation: .Paste, text: hex.clone(), selection: ui.FieldSelection { anchor: 6u64, caret: 0u64 } }
+    w.input_with(mut app, .Focus { id: artery.ui_screen.id_new_sha() }, artery.ui_screen.draw, on)
+    assert w.edit_field_with(mut app, artery.ui_screen.id_new_sha(), change, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert artery.ui_screen.sha256_valid(app.new_sha.value)
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_limit("5 MB/s") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.new_limit == 2u64
+    let .Some(start2) = w.a11y.node(artery.ui_screen.id_new_start()) else { assert false; return }
+    assert (start2.flags & ui.DISABLED) == 0u8
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_new_start() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert app.dialog is .None
+    let cmds = artery.ui_screen.take_commands(mut app)
+    assert cmds.len() == 1u64
+    match cmds[0u64].clone() {
+        .AddChecked { url, dir, connections, file_name, headers, sha256, speed_limit_kbps } => {
+            assert url == hls
+            assert dir == "D:\\Downloads"
+            assert connections == 8u64
+            assert file_name == ""
+            assert headers.len() == 0u64
+            assert sha256 == hex
+            assert speed_limit_kbps == 5120u64
+        }
+        _ => assert false
+    }
+    assert app.toasts[0u64].title == "Added to queue"
+    assert app.new_sha.value == "" && app.new_limit == 0u64
+}
+
+test "detail shows checksum, per-task limit control and settings hint" {
+    let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    let w = ui.Scene.open<artery.ui_screen.Msg>(512, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let outline = ui.OutlineText {}
+    let app = artery.ui_screen.initial(mixed_snap())
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_detail_limit("5 MB/s")) is .Some(_)
+    // Current per-task limit highlights the matching segment.
+    app.snap.downloads[0u64].speed_limit_kbps = 1024u64
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let .Some(sel_node) = w.a11y.node(artery.ui_screen.id_detail_limit("1 MB/s")) else { assert false; return }
+    assert (sel_node.flags & ui.SELECTED) != 0u8
+    let .Some(off_node) = w.a11y.node(artery.ui_screen.id_detail_limit("Off")) else { assert false; return }
+    assert (off_node.flags & ui.SELECTED) == 0u8
+
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_detail_limit("5 MB/s") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c1 = artery.ui_screen.take_commands(mut app)
+    assert c1.len() == 1u64
+    match c1[0u64].clone() { .SetSpeedLimit { id, kbps } => assert id == 1u64 && kbps == 5120u64, _ => assert false }
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_detail_limit("Off") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let c2 = artery.ui_screen.take_commands(mut app)
+    assert c2.len() == 1u64
+    match c2[0u64].clone() { .SetSpeedLimit { id, kbps } => assert id == 1u64 && kbps == 0u64, _ => assert false }
+
+    // Completed job: control is disabled and emits nothing; checksum row shows when present.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_row(2u64) }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    let .Some(node) = w.a11y.node(artery.ui_screen.id_detail_limit("1 MB/s")) else { assert false; return }
+    assert (node.flags & ui.DISABLED) != 0u8
+    assert w.a11y.node(artery.ui_screen.id_detail_checksum()) is .None
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_detail_limit("1 MB/s") }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert artery.ui_screen.take_commands(mut app).len() == 0u64
+    app.snap.downloads[1u64].checksum = hex.clone()
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_detail_checksum()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_detail_checksum()), hex[0..16])
+
+    // Settings explains the global vs per-task speed limit.
+    w.input_with(mut app, .Activate { id: artery.ui_screen.id_settings() }, artery.ui_screen.draw, on)
+    let _ = w.step_with(app, mut sh, outline, artery.ui_screen.draw)
+    assert w.a11y.node(artery.ui_screen.id_set_speed_hint()) is .Some(_)
+    assert std.text.contains(w.a11y.speak(artery.ui_screen.id_set_speed_hint()), "Global cap; per-task limits are set per download.")
+}
