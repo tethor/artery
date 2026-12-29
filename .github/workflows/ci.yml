@@ -97,12 +97,8 @@ jobs:
           path: ci-shot.png
           if-no-files-found: error
 
-  # Paused while the engine stabilises: Linux/macOS build & tests only run when the repository
-  # variable ARTERY_CROSS_PLATFORM is set to "true" (Settings -> Secrets and variables -> Actions
-  # -> Variables). Job definitions stay intact so they can be re-enabled without a code change.
   linux:
     name: Linux build & tests
-    if: ${{ vars.ARTERY_CROSS_PLATFORM == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -111,7 +107,9 @@ jobs:
       - name: Install system libraries for the Blood UI host
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang libwayland-dev libxkbcommon-dev libx11-dev             libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev             libdbus-1-dev libvulkan-dev
+          sudo apt-get install -y -qq clang patchelf unzip libwayland-dev libxkbcommon-dev libx11-dev \
+            libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev \
+            libdbus-1-dev libvulkan-dev
 
       - name: Install Blood 0.0.23 (Linux)
         run: |
@@ -119,6 +117,13 @@ jobs:
           mkdir -p /tmp/blood && tar -xzf /tmp/blood.tar.gz -C /tmp/blood
           ls -la /tmp/blood | head -8
           echo "/tmp/blood" >> "$GITHUB_PATH"
+
+      - name: Install wgpu-native v29 renderer
+        run: |
+          curl -sSL -o /tmp/wgpu-native.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          sudo unzip -q -o /tmp/wgpu-native.zip -d /usr/local
+          sudo ldconfig
+          ls -la /usr/local/include/webgpu /usr/local/lib/libwgpu_native.so
 
       - name: Configure BLOOD_CC (drop -fno-gnu-inline-asm so the pkg/ui Linux host compiles)
         run: |
@@ -157,27 +162,32 @@ jobs:
       - name: Build app
         run: blood build artery.main -o artery-linux
 
-      - name: Headless UI render (xvfb + software Vulkan, best effort, 45 s cap)
-        continue-on-error: true
+      - name: Headless UI render (xvfb + software Vulkan)
         run: |
           sudo apt-get install -y -qq xvfb mesa-vulkan-drivers libvulkan1
-          set +e
           # Run in its own session/process group and log to a file, so a stuck Xvfb or child
           # cannot keep the step's stdout pipe open after the cap kills the group.
           setsid xvfb-run -a ./artery-linux --headless-render ci-shot-linux.png --frames 8 > render.log 2>&1 &
           pid=$!
-          for i in $(seq 1 45); do
+          for i in $(seq 1 60); do
             kill -0 "$pid" 2>/dev/null || break
             sleep 1
           done
-          kill -TERM -"$pid" 2>/dev/null || true
-          sleep 2
-          kill -KILL -"$pid" 2>/dev/null || true
-          wait "$pid" 2>/dev/null
+          if kill -0 "$pid" 2>/dev/null; then
+            kill -TERM -"$pid" 2>/dev/null || true
+            sleep 2
+            kill -KILL -"$pid" 2>/dev/null || true
+          fi
+          code=0
+          wait "$pid" || code=$?
           echo "--- render.log ---"
           cat render.log 2>/dev/null || true
           echo "--- artifacts ---"
-          ls -la ci-shot-linux.png 2>&1 || true
+          ls -la ci-shot-linux.png
+          if [ "$code" -ne 0 ] || [ ! -s ci-shot-linux.png ]; then
+            echo "Linux headless render failed (exit $code)"
+            exit 1
+          fi
 
       - name: Engine smoke, real download (best effort, 90 s cap)
         continue-on-error: true
@@ -203,10 +213,8 @@ jobs:
           path: ci-shot-linux.png
           if-no-files-found: ignore
 
-  # Paused while the engine stabilises; see the note on the `linux` job above.
   macos:
     name: macOS build & tests
-    if: ${{ vars.ARTERY_CROSS_PLATFORM == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -240,13 +248,15 @@ jobs:
       - name: Build app
         run: blood build artery.main -o artery-macos
 
-      - name: Headless UI render (best effort, 45 s cap)
-        continue-on-error: true
+      - name: Headless UI render (Metal)
         run: |
-          set +e
-          perl -e 'alarm shift; exec @ARGV' 45 ./artery-macos --headless-render ci-shot-macos.png --frames 8
-          echo "render exit: $?"
-          ls -la ci-shot-macos.png 2>&1 || true
+          code=0
+          perl -e 'alarm shift; exec @ARGV' 60 ./artery-macos --headless-render ci-shot-macos.png --frames 8 || code=$?
+          ls -la ci-shot-macos.png
+          if [ "$code" -ne 0 ] || [ ! -s ci-shot-macos.png ]; then
+            echo "macOS headless render failed (exit $code)"
+            exit 1
+          fi
 
       - name: Upload macOS binary
         uses: actions/upload-artifact@v7

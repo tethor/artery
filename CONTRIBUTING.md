@@ -43,16 +43,19 @@ blood build artery.ui_preview.main -o preview.exe
 
 ### Building on Linux
 
-The `linux` job in `.github/workflows/ci.yml` runs exactly this on `ubuntu-latest` (build + tests are
-green, but the job is currently **paused** while the engine stabilises: it only runs when the
-repository variable `ARTERY_CROSS_PLATFORM` is `"true"`). Blood 0.0.23's clang invocation passes
-`-fno-gnu-inline-asm`, but `pkg/ui`'s Linux host uses
-`__asm__` for its `.deplibs` section, so wrap clang in `BLOOD_CC` to strip that flag. Blood's Linux
-tarball extracts `blood`/`blood-dev` at the archive root (no `bin/` directory).
+The `linux` job in `.github/workflows/ci.yml` runs exactly this on `ubuntu-latest`. Blood 0.0.23's
+clang invocation passes `-fno-gnu-inline-asm`, but `pkg/ui`'s Linux host uses `__asm__` for its
+`.deplibs` section, so wrap clang in `BLOOD_CC` to strip that flag. Blood's Linux tarball extracts
+`blood`/`blood-dev` at the archive root (no `bin/` directory). The Vulkan renderer needs
+`wgpu-native` v29 headers and `libwgpu_native.so` in `/usr/local` (the `linux` CI job installs the
+`wgpu-linux-x86_64-release.zip` release asset there); without them the build still compiles and
+passes headless tests, but `--headless-render` and windows cannot render.
 
 ```sh
-sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
+sudo apt-get install -y clang unzip patchelf libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
   libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev libdbus-1-dev libvulkan-dev
+curl -sSL -o /tmp/wgpu-native.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+sudo unzip -q -o /tmp/wgpu-native.zip -d /usr/local && sudo ldconfig
 curl -sSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz \
   | tar -xz -C /tmp/blood && export PATH="/tmp/blood:$PATH"
 cat > /tmp/blood-cc <<'SH'
@@ -63,9 +66,18 @@ exec clang "$@"
 SH
 chmod +x /tmp/blood-cc && export BLOOD_CC=/tmp/blood-cc
 blood pkg lock && blood test artery/engine_tests.blood && blood build artery.main -o artery-linux
+xvfb-run -a ./artery-linux --headless-render ci-shot-linux.png --frames 8
 ```
 
-The Linux GUI runtime (Wayland/X11 + Vulkan) has not been verified yet — see the roadmap below.
+The release tarball rewrites the binary's rpath to `$ORIGIN:/usr/local/lib` with `patchelf` and
+bundles `libwgpu_native.so` next to `artery`.
+
+### Building on macOS
+
+The `macos` job in `.github/workflows/ci.yml` runs on `macos-latest` (Apple Silicon): installs
+`blood-0.0.23-macos-arm64.tar.gz`, sets `BLOOD_CC` to `xcrun --find clang`, then runs `pkg lock`,
+the tests, `check`, `blood build artery.main -o artery-macos` and a Metal headless render. No extra
+native dependencies are needed.
 
 ### Live checks (need internet; not part of CI)
 
@@ -138,10 +150,10 @@ function return `0`/`-1` (failure) safely. Verify with `blood test artery/sys_te
 | Transfer adapters | `artery/rakuten.blood`, `artery/engine.blood` | more host adapters (Mega/Google Drive/OneDrive style links), catalog picker UI on top of `Snapshot.link_catalog`, parallel `/view` prefetch |
 | UI | `artery/ui_screen.blood`, `artery/ui_theme.blood` | column sorting, multi-select, per-row hover tooltips, keyboard navigation in the list, bulk pause/resume |
 | Persistence | `artery/engine.blood` (`PersistState`) | schema version field + migrations, crash-safe journaling, export/import of the queue |
-| Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | **Linux/macOS packages (coming soon):** Linux builds + tests are green (CI jobs paused behind `ARTERY_CROSS_PLATFORM` for now) — remaining: `tar.gz` release artifact and a real Wayland/X11 + Vulkan GUI run; macOS is unverified (Metal host build, release artifact, `open -R` check) |
+| Platform | `artery/ui.blood`, `artery/main.blood`, `.github/workflows` | interactive GUI runs on real Wayland/X11 + Metal desktops, a macOS `.app` bundle with `artery://` registration, Linux arm64 packages, `open -R` check on macOS |
 | Benchmarks | `artery/bench.blood` | parallel host matrix, CSV output, automated comparison against `curl` |
 | Docs | `README.md`, `AGENTS.md`, `docs/` | screenshots/GIFs; keep `docs/API.md`, `docs/CLI.md`, `docs/BROWSER.md`, `docs/HLS.md` and `docs/ENGINE.md` in sync with behavior |
-| Packaging | `.github/workflows/release.yml` | winget/scoop manifest, checksum file, zip bundle with README |
+| Packaging | `.github/workflows/release.yml` | winget/scoop/Homebrew manifests, installer and code signing |
 
 If you are not sure where to start, open an issue with the **Feature request** template or comment on
 an existing one — the autopilot will label it and help scope it.
@@ -150,9 +162,8 @@ an existing one — the autopilot will label it and help scope it.
 
 1. Fork (or branch from `main` if you have write access): `feat/…`, `fix/…`, `docs/…`.
 2. Keep one logical change per PR; follow Conventional Commits.
-3. Run the checks above. CI (`.github/workflows/ci.yml`) currently runs the same on `windows-latest`
-   only; the Linux and macOS jobs are paused behind the `ARTERY_CROSS_PLATFORM` repository variable
-   (set it to `true` in Settings → Secrets and variables → Actions → Variables to re-enable them).
+3. Run the checks above. CI (`.github/workflows/ci.yml`) runs them on `windows-latest`,
+   `ubuntu-latest` and `macos-latest` (including a headless UI render on each platform).
 4. Open the PR using the template. The autopilot will:
    - label it (`size/*`, `area/*`), welcome first-time contributors;
    - post an AI review when the `OPENAI_API_KEY` secret is configured;
@@ -179,8 +190,7 @@ an existing one — the autopilot will label it and help scope it.
 ## Testing expectations
 
 - **Pure tests** (`artery/engine_tests.blood`): no network, no filesystem, deterministic, fast.
-  `blood test artery/engine_tests.blood` must pass offline (and on Windows + Linux when the
-  cross-platform CI jobs are enabled).
+  `blood test artery/engine_tests.blood` must pass offline on Windows, Linux and macOS (CI).
 - **Headless UI tests** (`artery/ui_tests.blood`): drive `artery.ui_screen` with `ui.Scene` +
   `ui.FakeShell`, assert emitted `artery.model.Command`s and visible text.
 - **Live checks** (`bench.exe`, `smoke.exe`): optional, need internet; use them to verify real
@@ -194,12 +204,12 @@ No third-party app or paid bot is required — everything is in `.github/workflo
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `ci.yml` | push to `main`, every PR, manual | Windows job: Blood 0.0.23 + clang → `pkg lock`, engine tests, sys tests, UI tests, type-check, build, headless render, artifacts. Linux and macOS jobs run the same checks on `ubuntu-latest`/`macos-latest` but are **paused** behind the `ARTERY_CROSS_PLATFORM` repository variable (`true` re-enables them) |
+| `ci.yml` | push to `main`, every PR, manual | Windows, Linux and macOS jobs: Blood 0.0.23 + clang → `pkg lock`, engine tests, sys tests, UI tests, type-check, build, headless render, artifacts. The Linux job installs `wgpu-native` v29 so the Vulkan renderer is compiled and exercised under Xvfb + lavapipe |
 | `pr-autopilot.yml` | `pull_request_target`, review submitted | Path/size labels, one-time welcome comment for newcomers, marks owner PRs `automerge`; `changes_requested` review adds `needs-changes` (blocks auto-merge), `approved` clears it |
 | `ai-review.yml` | PR opened/synchronized, manual | Runs an AI reviewer (OpenAI Codex Action, read-only sandbox, `AGENTS.md` as contract), posts/updates one review comment with a verdict, sets/clears `needs-changes` |
 | `agent-commands.yml` | PR comment `/agent …` (owner/collaborator) | `/agent review`, `/agent explain`, `/agent tests` (installs Blood on Linux and runs the checks), `/agent fix` (edits the PR branch, verifies, commits and pushes), or any custom read-only instruction |
 | `automerge.yml` | CI completion, `/merge` comment | Squash-merges green PRs that are owner-authored or labeled `automerge`, with no `needs-changes` / `do-not-merge` labels and not drafts; deletes the branch and comments; `/merge` by a maintainer clears blockers and queues the merge |
-| `release.yml` | tag `v*` | Builds `artery.exe`, packages `artery-<version>-windows-x64.zip` + `SHA256SUMS.txt`, publishes the GitHub release with platform notes |
+| `release.yml` | tag `v*`, manual (`tag` input) | Builds on Windows, Linux and macOS in parallel: `artery-<version>-windows-x64.zip`, `artery-<version>-linux-x64.tar.gz` (bundles `libwgpu_native.so`), `artery-<version>-macos-arm64.tar.gz`, standalone binaries, `SHA256SUMS.txt`; publishes or updates the GitHub release with platform notes |
 | `dependabot.yml` | weekly | Updates GitHub Actions versions |
 
 The agent loop: a PR gets an AI review → `REQUEST_CHANGES` adds `needs-changes` → a maintainer
@@ -229,10 +239,14 @@ Secrets:
 
 1. Make sure `main` is green (`CI` workflow) and `package.blood` version is bumped if needed.
 2. Tag and push: `git tag v0.1.1 && git push origin v0.1.1`.
-3. `release.yml` builds `artery.exe` on Windows, packages `artery-<version>-windows-x64.zip` with
-   `README.md` + `LICENSE` + `CONTRIBUTING.md` + `AGENTS.md`, writes `SHA256SUMS.txt`, and publishes
-   the GitHub release with platform notes (Windows available, Linux/macOS coming soon). Verify the
-   checksums locally with `Get-FileHash artery.exe -Algorithm SHA256`.
+3. `release.yml` builds on Windows, Linux and macOS, packages
+   `artery-<version>-windows-x64.zip`, `artery-<version>-linux-x64.tar.gz` (with
+   `libwgpu_native.so`) and `artery-<version>-macos-arm64.tar.gz`, each including `README.md` +
+   `LICENSE` + `CONTRIBUTING.md` + `AGENTS.md`, writes `SHA256SUMS.txt`, and publishes the GitHub
+   release with platform notes. To add packages to an existing release, run the workflow manually
+   with its `tag` input (`gh workflow run release.yml -f tag=v0.4.0`); it rebuilds every asset and
+   uploads with `--clobber`. Verify checksums with `Get-FileHash artery.exe -Algorithm SHA256` or
+   `sha256sum -c SHA256SUMS.txt`.
 
 ## Security & secrets
 
