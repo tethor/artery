@@ -133,7 +133,8 @@ jobs:
       - name: Build
         run: |
           blood pkg lock
-          blood build artery.main -o artery
+          # Output name must not be "artery": that is the source directory at the repo root (EISDIR).
+          blood build artery.main -o artery-linux
 
       - name: Package Linux x64
         run: |
@@ -141,9 +142,10 @@ jobs:
           ver="${RELEASE_TAG#v}"
           name="artery-${ver}-linux-x64.tar.gz"
           # The binary loads libwgpu_native.so from its own directory (and /usr/local/lib).
-          patchelf --set-rpath '$ORIGIN:/usr/local/lib' artery
+          patchelf --set-rpath '$ORIGIN:/usr/local/lib' artery-linux
           mkdir -p dist/stage
-          cp artery /usr/local/lib/libwgpu_native.so README.md LICENSE CONTRIBUTING.md AGENTS.md dist/stage/
+          cp artery-linux dist/stage/artery
+          cp /usr/local/lib/libwgpu_native.so README.md LICENSE CONTRIBUTING.md AGENTS.md dist/stage/
           tar -czf "dist/$name" -C dist/stage artery libwgpu_native.so README.md LICENSE CONTRIBUTING.md AGENTS.md
           rm -rf dist/stage
           ls -la dist
@@ -176,19 +178,21 @@ jobs:
       - name: Build
         run: |
           blood pkg lock
-          blood build artery.main -o artery
+          # Output name must not be "artery": that is the source directory at the repo root (EISDIR).
+          blood build artery.main -o artery-macos
 
       - name: Package macOS arm64
         run: |
           set -euo pipefail
           ver="${RELEASE_TAG#v}"
           name="artery-${ver}-macos-arm64.tar.gz"
-          codesign --force --sign - artery
+          codesign --force --sign - artery-macos
           mkdir -p dist/stage
-          cp artery README.md LICENSE CONTRIBUTING.md AGENTS.md dist/stage/
+          cp artery-macos dist/stage/artery
+          cp README.md LICENSE CONTRIBUTING.md AGENTS.md dist/stage/
           tar -czf "dist/$name" -C dist/stage artery README.md LICENSE CONTRIBUTING.md AGENTS.md
           rm -rf dist/stage
-          cp artery dist/artery-macos-arm64
+          cp artery-macos dist/artery-macos-arm64
           ls -la dist
 
       - name: Upload package
