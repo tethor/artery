@@ -8,8 +8,7 @@ with a shadcn-style desktop interface on Blood's own retained UI toolkit (`pkg/u
 zero runtime, zero GC, zero `unsafe`.
 
 [![Release](https://img.shields.io/github/v/release/tethor/artery?label=release&color=c81e32)](https://github.com/tethor/artery/releases/latest)
-[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078d4)](#download)
-[![Linux · macOS: coming soon](https://img.shields.io/badge/Linux%20%C2%B7%20macOS-coming%20soon-6b7280)](#download)
+[![Platform: Windows x64 · Linux x64 · macOS arm64](https://img.shields.io/badge/platform-Windows%20x64%20%C2%B7%20Linux%20x64%20%C2%B7%20macOS%20arm64-0078d4)](#download)
 [![CI](https://github.com/tethor/artery/actions/workflows/ci.yml/badge.svg)](https://github.com/tethor/artery/actions/workflows/ci.yml)
 [![AI Review](https://github.com/tethor/artery/actions/workflows/ai-review.yml/badge.svg)](https://github.com/tethor/artery/actions/workflows/ai-review.yml)
 [![License: MITNC-1.1](https://img.shields.io/badge/license-MITNC--1.1-c81e32)](LICENSE)
@@ -19,13 +18,29 @@ zero runtime, zero GC, zero `unsafe`.
 
 | Platform | Status | Package |
 | --- | --- | --- |
-| **Windows x64** (10/11, Direct3D 12) | ✅ **Available — v0.4.0** | [`artery-0.4.0-windows-x64.zip`](https://github.com/tethor/artery/releases/download/v0.4.0/artery-0.4.0-windows-x64.zip) — portable (`artery.exe` + docs) · [`artery.exe`](https://github.com/tethor/artery/releases/download/v0.4.0/artery.exe) · [`SHA256SUMS.txt`](https://github.com/tethor/artery/releases/download/v0.4.0/SHA256SUMS.txt) |
-| **Linux x86_64** | 🚧 **Coming soon** | Builds and passes tests in CI; no release package yet |
-| **macOS arm64** | 🚧 **Coming soon** | Not verified yet — no macOS toolchain or host build tested |
+| **Windows x64** (10/11, Direct3D 12) | ✅ **Available — v0.4.0** | [`artery-0.4.0-windows-x64.zip`](https://github.com/tethor/artery/releases/download/v0.4.0/artery-0.4.0-windows-x64.zip) — portable (`artery.exe` + docs) · [`artery.exe`](https://github.com/tethor/artery/releases/download/v0.4.0/artery.exe) |
+| **Linux x86_64** (Wayland/X11, Vulkan) | ✅ **Available — v0.4.0** | [`artery-0.4.0-linux-x64.tar.gz`](https://github.com/tethor/artery/releases/download/v0.4.0/artery-0.4.0-linux-x64.tar.gz) — `artery` + bundled `libwgpu_native.so` + docs |
+| **macOS arm64** (15+, Metal) | ✅ **Available — v0.4.0** | [`artery-0.4.0-macos-arm64.tar.gz`](https://github.com/tethor/artery/releases/download/v0.4.0/artery-0.4.0-macos-arm64.tar.gz) — `artery` + docs · [`artery-macos-arm64`](https://github.com/tethor/artery/releases/download/v0.4.0/artery-macos-arm64) |
 
-Unzip and run `artery.exe` (~4 MB, no installer, no runtime). Verify the download with
-`SHA256SUMS.txt` (`Get-FileHash artery.exe -Algorithm SHA256`). Downloads go to
+Every package is built natively on its platform in CI (`windows-latest`, `ubuntu-latest`,
+`macos-latest`: unit/UI tests, type-check, build and a headless UI render). Verify downloads with
+[`SHA256SUMS.txt`](https://github.com/tethor/artery/releases/download/v0.4.0/SHA256SUMS.txt)
+(`Get-FileHash artery.exe -Algorithm SHA256` on Windows; compare `sha256sum <file>` with
+`SHA256SUMS.txt` on Linux/macOS).
+
+**Windows:** unzip and run `artery.exe` (~4 MB, no installer, no runtime). Downloads go to
 `%USERPROFILE%\Downloads\Artery`; state lives in `%LOCALAPPDATA%\Artery\state.json`.
+
+**Linux:** extract `artery-<ver>-linux-x64.tar.gz` and run `./artery` (it loads the bundled
+`libwgpu_native.so` from its own directory). Runtime packages on Debian/Ubuntu:
+`sudo apt install libwayland-client0 libxkbcommon0 libx11-6 libxcb1 libxcb-randr0 libharfbuzz0b libfreetype6 libfontconfig1 libdbus-1-3 libvulkan1`
+plus a Vulkan driver (`mesa-vulkan-drivers`). Downloads go to `~/Downloads/Artery`; state lives in
+`~/.artery/state.json`.
+
+**macOS (Apple Silicon, 15+):** extract `artery-<ver>-macos-arm64.tar.gz` and run `./artery` (or
+the standalone `artery-macos-arm64`). It is ad-hoc signed; if Gatekeeper quarantines a
+browser-downloaded copy, run `xattr -dr com.apple.quarantine artery`. Downloads go to
+`~/Downloads/Artery`; state lives in `~/.artery/state.json`.
 
 ## Screenshots
 
@@ -220,8 +235,8 @@ and [browser-extension/README.md](browser-extension/README.md).
 
 ## Roadmap
 
-- **Linux x86_64 / macOS arm64** — release packages and real Wayland/X11 + Vulkan / Metal GUI runs;
-  Linux/macOS CI is behind `ARTERY_CROSS_PLATFORM` while the engine stabilises.
+- **Platforms** — interactive desktop runs on real Wayland/X11 (Vulkan) and Metal desktops, a macOS
+  `.app` bundle with `artery://` registration (needs a bundle), and Linux arm64 packages.
 - **Engine** — proxy support, mirrors/multi-source, keep-alive connection reuse, configurable retry
   policy, queue priorities and reordering.
 - **UI** — tray/background mode and native OS notifications.
@@ -263,16 +278,17 @@ blood pkg lock
 blood build artery.main -o artery.exe
 ```
 
-Linux build steps (clang wrapper workaround for `pkg/ui`'s inline asm), entry points (`bench`,
-`smoke`, `ui_preview`), tests and live checks are documented in
-[`CONTRIBUTING.md`](CONTRIBUTING.md#build-test-and-run) and [`AGENTS.md`](AGENTS.md).
+Linux and macOS build steps (clang wrapper workaround for `pkg/ui`'s inline asm, `wgpu-native` v29
+for the Linux Vulkan renderer), entry points (`bench`, `smoke`, `ui_preview`), tests and live checks
+are documented in [`CONTRIBUTING.md`](CONTRIBUTING.md#build-test-and-run) and [`AGENTS.md`](AGENTS.md).
 
 ## Known limitations
 
-- **Platforms:** Windows x64 is the tested, packaged target. Linux builds and passes tests when
-  cross-platform CI is enabled but has no release package and its Wayland/X11 GUI run is not
-  verified; macOS is unverified. Native-messaging auto-launch is Windows-focused; other platforms
-  write manifests but are not verified.
+- **Platforms:** Windows x64, Linux x86_64 and macOS arm64 build, pass the test suites and render
+  headlessly in CI. Interactive GUI runs on real Linux/macOS desktops are still lightly tested (CI
+  uses Xvfb + software Vulkan on Linux and a headless Metal host on macOS). `artery://` registration
+  returns `false` on macOS because it needs an app bundle; native-messaging auto-launch is
+  Windows-focused; other platforms write manifests but are not verified.
 - No proxy support or HTTP/2 multiplexing (one TCP+TLS connection per chunk, as IDM does). UI
   custom headers are limited to `Referer`, `User-Agent` and `Cookie`; the local API accepts
   arbitrary headers.

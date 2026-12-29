@@ -206,7 +206,17 @@ alignment or overflow before claiming the UI is done.
 - **Linux builds:** Blood 0.0.23 passes `-fno-gnu-inline-asm` to clang, which breaks `pkg/ui`'s
   Linux host (it uses `__asm__` for `.deplibs`). CI wraps clang in `BLOOD_CC` to strip that flag
   (see the `linux` job in `.github/workflows/ci.yml`); reuse that wrapper locally. Blood's Linux
-  tarball extracts `blood`/`blood-dev` at the archive root (no `bin/` dir).
+  tarball extracts `blood`/`blood-dev` at the archive root (no `bin/` dir). The Linux Vulkan
+  renderer needs `wgpu-native` v29 (`wgpu-linux-x86_64-release.zip`) unpacked into `/usr/local`;
+  CI installs it. Without it the build still succeeds and tests pass, but the binary prints
+  `built without the wgpu-native v29 renderer` and cannot open a window or render PNGs.
+- **Cross-platform packaging:** one `package.blood` covers all targets — its `ffi` block already
+  has `windows`, `macos` and `linux` `Link` entries with the matching `native/` sources; there are
+  no per-platform package files. Each OS binary must be built on that OS: `.github/workflows/release.yml`
+  runs `windows-latest`, `ubuntu-latest` (bundles `libwgpu_native.so`, rpath `$ORIGIN`) and
+  `macos-latest` (ad-hoc codesign) jobs, then a `publish` job writes `SHA256SUMS.txt` and creates
+  or updates the release. `workflow_dispatch` with a `tag` input rebuilds all assets for an
+  existing release.
 
 ## Engineering rules
 
@@ -407,8 +417,9 @@ alignment or overflow before claiming the UI is done.
 - **Auto-merge** (`automerge.yml`): when CI is green and the PR is authored by the maintainer (or
   labeled `automerge`), has no `needs-changes` / `do-not-merge` label, and is not a draft, it is
   squash-merged and the branch deleted. A maintainer `/merge` comment forces the same path.
-- **Release** (`release.yml`): pushing a `v*` tag builds `artery.exe` on Windows and publishes a
-  GitHub release with the binary and its SHA-256.
+- **Release** (`release.yml`): pushing a `v*` tag (or manual dispatch with `tag`) builds Windows,
+  Linux and macOS packages in parallel and publishes a GitHub release with the packages,
+  standalone binaries, `SHA256SUMS.txt` and platform notes.
 
 ## Definition of done for a PR
 

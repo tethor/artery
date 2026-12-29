@@ -3,23 +3,35 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.4.0); the workflow checks out that tag"
+        required: true
 
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.23"
+  WGPU_NATIVE_VERSION: "29.0.1.1"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
 jobs:
-  release:
-    name: Build & publish release (Windows x64)
+  windows:
+    name: Build package (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Install Blood 0.0.23
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $ver = "0.0.23"
+          $ver = "${{ env.BLOOD_VERSION }}"
           $zip = "$env:RUNNER_TEMP\blood.zip"
           Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-windows-x86_64.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\blood" -Force
@@ -48,6 +60,7 @@ jobs:
           "BLOOD_CC=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build
+        shell: pwsh
         run: |
           blood pkg lock
           blood build artery.main -o artery.exe
@@ -56,44 +69,210 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $ver = "$env:RELEASE_TAG".TrimStart("v")
           $zipName = "artery-$ver-windows-x64.zip"
-          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Compress-Archive -Path artery.exe,README.md,LICENSE,CONTRIBUTING.md,AGENTS.md -DestinationPath $zipName -Force
-          $lines = @()
-          foreach ($f in @("artery.exe", $zipName)) {
-            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
-            $lines += "$h  $f"
-          }
-          $lines | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stage = "dist\stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item artery.exe,README.md,LICENSE,CONTRIBUTING.md,AGENTS.md $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\$zipName" -Force
+          Remove-Item -Recurse -Force $stage
+          Copy-Item artery.exe "dist\artery.exe" -Force
+          Get-ChildItem dist
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-windows
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Build package (Linux x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Blood 0.0.23 (Linux)
+        run: |
+          curl -sSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          mkdir -p /tmp/blood && tar -xzf /tmp/blood.tar.gz -C /tmp/blood
+          echo "/tmp/blood" >> "$GITHUB_PATH"
+
+      - name: Install system libraries and wgpu-native v29 renderer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang patchelf unzip libwayland-dev libxkbcommon-dev libx11-dev \
+            libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev \
+            libdbus-1-dev libvulkan-dev
+          curl -sSL -o /tmp/wgpu-native.zip "https://github.com/gfx-rs/wgpu-native/releases/download/v${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip"
+          sudo unzip -q -o /tmp/wgpu-native.zip -d /usr/local
+          sudo ldconfig
+
+      - name: Configure BLOOD_CC (drop -fno-gnu-inline-asm so the pkg/ui Linux host compiles)
+        run: |
+          CLANG=$(command -v clang)
+          cat > /tmp/blood-cc <<EOF
+          #!/bin/sh
+          # Blood 0.0.23 passes -fno-gnu-inline-asm to clang; pkg/ui's Linux host uses __asm__
+          # (.deplibs sections), so strip that flag before invoking clang.
+          i=1; n=\$#
+          while [ \$i -le \$n ]; do
+            a=\$1; shift
+            if [ "\$a" != "-fno-gnu-inline-asm" ]; then set -- "\$@" "\$a"; fi
+            i=\$((i+1))
+          done
+          exec "$CLANG" "\$@"
+          EOF
+          chmod +x /tmp/blood-cc
+          echo "BLOOD_CC=/tmp/blood-cc" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          blood pkg lock
+          blood build artery.main -o artery
+
+      - name: Package Linux x64
+        run: |
+          set -euo pipefail
+          ver="${RELEASE_TAG#v}"
+          name="artery-${ver}-linux-x64.tar.gz"
+          # The binary loads libwgpu_native.so from its own directory (and /usr/local/lib).
+          patchelf --set-rpath '$ORIGIN:/usr/local/lib' artery
+          mkdir -p dist/stage
+          cp artery /usr/local/lib/libwgpu_native.so README.md LICENSE CONTRIBUTING.md AGENTS.md dist/stage/
+          tar -czf "dist/$name" -C dist/stage artery libwgpu_native.so README.md LICENSE CONTRIBUTING.md AGENTS.md
+          rm -rf dist/stage
+          ls -la dist
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-linux
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: Build package (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Blood 0.0.23 (macOS arm64)
+        run: |
+          curl -sSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          mkdir -p /tmp/blood && tar -xzf /tmp/blood.tar.gz -C /tmp/blood
+          echo "/tmp/blood" >> "$GITHUB_PATH"
+
+      - name: Configure BLOOD_CC
+        run: echo "BLOOD_CC=$(xcrun --find clang)" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          blood pkg lock
+          blood build artery.main -o artery
+
+      - name: Package macOS arm64
+        run: |
+          set -euo pipefail
+          ver="${RELEASE_TAG#v}"
+          name="artery-${ver}-macos-arm64.tar.gz"
+          codesign --force --sign - artery
+          mkdir -p dist/stage
+          cp artery README.md LICENSE CONTRIBUTING.md AGENTS.md dist/stage/
+          tar -czf "dist/$name" -C dist/stage artery README.md LICENSE CONTRIBUTING.md AGENTS.md
+          rm -rf dist/stage
+          cp artery dist/artery-macos-arm64
+          ls -la dist
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Download Windows package
+        uses: actions/download-artifact@v7
+        with:
+          name: dist-windows
+          path: dist
+
+      - name: Download Linux package
+        uses: actions/download-artifact@v7
+        with:
+          name: dist-linux
+          path: dist
+
+      - name: Download macOS package
+        uses: actions/download-artifact@v7
+        with:
+          name: dist-macos
+          path: dist
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -la
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Write release notes
-        shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart("v")
-          $zipName = "artery-$ver-windows-x64.zip"
-          $notes = @"
-          ## Artery ${{ github.ref_name }} — Windows x64
+          set -euo pipefail
+          ver="${RELEASE_TAG#v}"
+          cat > RELEASE_NOTES.md <<EOF
+          ## Artery ${RELEASE_TAG}
 
-          ### Download
-          - **$zipName** — portable package (artery.exe + README, LICENSE, CONTRIBUTING, AGENTS)
-          - **artery.exe** — standalone executable (~4 MB, no installer, no runtime)
-          - **SHA256SUMS.txt** — checksums for both files
+          ### Packages
 
-          ### Platforms
-          | Platform | Status |
-          | --- | --- |
-          | Windows x64 (10/11, Direct3D 12) | ✅ Available in this release |
-          | Linux x86_64 | 🚧 Coming soon — compiles and passes tests in CI; build from source today |
-          | macOS arm64 | 🚧 Coming soon — not verified yet |
+          | Platform | Package | Notes |
+          | --- | --- | --- |
+          | **Windows x64** (10/11, Direct3D 12) | \`artery-${ver}-windows-x64.zip\` · \`artery.exe\` | Portable; unzip and run \`artery.exe\` |
+          | **Linux x86_64** (Wayland/X11, Vulkan) | \`artery-${ver}-linux-x64.tar.gz\` | Extract and run \`./artery\`; bundles \`libwgpu_native.so\` |
+          | **macOS arm64** (15+, Metal) | \`artery-${ver}-macos-arm64.tar.gz\` · \`artery-macos-arm64\` | Extract and run \`./artery\` (ad-hoc signed) |
 
-          Unzip and run artery.exe. Downloads are saved to %USERPROFILE%\Downloads\Artery by default and the queue is persisted to %LOCALAPPDATA%\Artery\state.json.
-          "@
-          $notes | Out-File -FilePath RELEASE_NOTES.md -Encoding utf8
+          \`SHA256SUMS.txt\` lists the SHA-256 of every asset.
+
+          ### Linux runtime packages (Debian/Ubuntu)
+
+          \`\`\`sh
+          sudo apt install libwayland-client0 libxkbcommon0 libx11-6 libxcb1 libxcb-randr0 libharfbuzz0b libfreetype6 libfontconfig1 libdbus-1-3 libvulkan1
+          \`\`\`
+
+          A Vulkan driver is required (\`mesa-vulkan-drivers\` provides one for most GPUs).
+
+          ### Defaults
+
+          - Windows: downloads go to \`%USERPROFILE%\Downloads\Artery\`; state lives in \`%LOCALAPPDATA%\Artery\state.json\`.
+          - Linux/macOS: downloads go to \`~/Downloads/Artery\`; state lives in \`~/.artery/state.json\`.
+          EOF
 
       - name: Publish release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" artery.exe "$env:ZIP_NAME" SHA256SUMS.txt --title "Artery ${{ github.ref_name }} · Windows x64" --notes-file RELEASE_NOTES.md
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+            gh release edit "$RELEASE_TAG" --title "Artery $RELEASE_TAG" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$RELEASE_TAG" dist/* --title "Artery $RELEASE_TAG" --notes-file RELEASE_NOTES.md --verify-tag
+          fi
